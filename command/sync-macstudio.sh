@@ -78,14 +78,13 @@ scp "${SSH_OPTS[@]}" "$ROOT_DIR/service/housekeeper_policy/"*.py "$HOST:$INSTALL
 scp "${SSH_OPTS[@]}" "$ROOT_DIR/service/comfyui_templates/t2i.json" "$HOST:$INSTALL_DIR/comfyui_templates/t2i.json"
 
 echo "== restart LaunchDaemon $LABEL =="
-restart_remote() {
-  if [[ -n "${GPU_HOUSEKEEPER_MACSTUDIO_SUDO_PASSWORD:-}" ]]; then
-    printf '%s\n' "$GPU_HOUSEKEEPER_MACSTUDIO_SUDO_PASSWORD" | sudo -S launchctl kickstart -k "system/$LABEL"
-  else
-    sudo -n launchctl kickstart -k "system/$LABEL"
-  fi
-}
-ssh "${SSH_OPTS[@]}" "$HOST" "$(declare -f restart_remote); restart_remote" || {
+if [[ -n "${GPU_HOUSEKEEPER_MACSTUDIO_SUDO_PASSWORD:-}" ]]; then
+  # sudo -S reads the password from stdin; feed it through the ssh session.
+  printf '%s\n' "$GPU_HOUSEKEEPER_MACSTUDIO_SUDO_PASSWORD" | \
+    ssh "${SSH_OPTS[@]}" "$HOST" "sudo -S launchctl kickstart -k system/$LABEL"
+else
+  ssh "${SSH_OPTS[@]}" "$HOST" "sudo -n launchctl kickstart -k system/$LABEL"
+fi || {
   echo "restart failed; new files are deployed but the old service is still running" >&2
   echo "restart manually: sudo launchctl kickstart -k system/$LABEL" >&2
   echo "rollback: restore $INSTALL_DIR/server.py.before-sync-$TIMESTAMP and housekeeper_policy.before-sync-$TIMESTAMP" >&2
