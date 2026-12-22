@@ -1,17 +1,58 @@
 # GPU Housekeeper
 
-A host-side service for managed GPU runtimes. A client records a GPU duty
-and submits it to one Housekeeper URL; the Housekeeper checks device
-capacity, manages registered runtimes, runs the job, and returns its
-result. In a multi-host deployment, the entry Housekeeper can route
-eligible work to configured peer Housekeepers.
+**One GPU or many. Let your AI applications share them.**
 
-The Housekeeper is runtime-agnostic: runtimes are declared in a registry
-(container name, URL, model id, begin/stop actions, VRAM floor), not
-hardcoded. The built-in default registry covers Ollama, ComfyUI, Katago,
-Hugging Face, and the PyAC VLIW runtime. llama.cpp is configured through
-`GPU_HOUSEKEEPER_LLAMACPP_*` variables, and Strata, Glimmer, and other
-runtimes through `GPU_HOUSEKEEPER_RUNTIME_REGISTRY`.
+Running Ollama, llama.cpp, ComfyUI and AI coding agents on the same
+hardware? GPU Housekeeper is a host-side GPU resource manager: it records
+GPU duties, checks real device capacity, queues competing work, manages
+model residency, and routes jobs across your machines. No cloud account,
+no Kubernetes, no changes to your models. Standard-library Python, Apache
+2.0.
+
+```text
+       coding agents      image generation
+             │                   │
+             └─────────┬─────────┘
+                       ▼
+              GPU Housekeeper
+           queue · route · admit
+                       │
+          ┌────────────┼────────────┐
+          ▼            ▼            ▼
+       RTX 3090     RTX 3060    Mac Studio
+        24 GB        12 GB      unified RAM
+          │            │            │
+        glimmer       qwen4        qwen4
+        comfyui       ollama       comfyui
+```
+
+## Who it's for
+
+- **People running local models across more than one GPU host.** The entry
+  Housekeeper queues work and forwards it to the idle or fastest peer, so
+  a second host is capacity, not a second manual job queue.
+- **Agents and automation that submit GPU work programmatically.** One HTTP
+  API (`/submit`, `/job/...`, `/v1`) instead of remembering which container
+  is up, which model is loaded, and whether the GPU has room.
+- **Operators of several runtime kinds on one GPU.** Ollama, llama.cpp,
+  ComfyUI and others share one admission decision instead of fighting over
+  VRAM independently.
+- **Small research labs and homelabs** sharing a handful of consumer GPUs.
+
+## Why it helps
+
+- **Admission before execution.** A job is only started when the estimated
+  VRAM (model size, context, runtime overhead) fits what the device actually
+  reports free — oversubscription is rejected at submit time instead of
+  crashing a resident model mid-run.
+- **One queue, best host.** The `llm` pool picks by expected completion time
+  (load time plus call time scaled by queue depth), using measured
+  throughput once a route has three successful samples.
+- **Runtimes managed for you.** The Housekeeper starts, stops and restarts
+  registered containers and keeps warm models loaded, so a client never has
+  to babysit container state.
+- **No extra model calls.** Admission, routing and pruning decisions are
+  deterministic — the Housekeeper itself makes no inference calls.
 
 ## Runtimes
 
@@ -33,37 +74,21 @@ The `qwen4` and `llm` model aliases in the DSH plugin
 ([dsh-gpu-housekeeper](https://github.com/AndriiZvorygin/dsh-gpu-housekeeper))
 route through these kinds.
 
-## Who it's for
+## How it compares
 
-- **People running local models across more than one GPU host.** The
-  entry Housekeeper queues work and forwards it to the idle or fastest
-  peer, so a second host is capacity, not a second manual job queue.
-- **Agents and automation that submit GPU work programmatically.** One
-  HTTP API (`/submit`, `/job/...`, `/v1`) instead of remembering which
-  container is up, which model is loaded, and whether the GPU has room.
-- **Operators of several runtime kinds on one GPU.** Ollama, llama.cpp,
-  ComfyUI, and others share one admission decision instead of fighting
-  over VRAM independently.
-
-## Why it helps
-
-- **Admission before execution.** A job is only started when the
-  estimated VRAM (model size, context, and runtime overhead) fits what
-  the device actually reports free — oversubscription is rejected at
-  submit time instead of crashing a resident model mid-run.
-- **One queue, best host.** The `llm` pool picks by expected completion
-  time (load time plus call time scaled by queue depth), using measured
-  throughput once a route has three successful samples.
-- **Runtimes managed for you.** The Housekeeper starts, stops, and
-  restarts registered containers and keeps warm models loaded, so a
-  client never has to babysit container state.
-- **No extra model calls.** Admission, routing, and pruning decisions
-  are deterministic — the Housekeeper itself makes no inference calls.
+| Tool | Primary purpose |
+| --- | --- |
+| Ollama | local model serving |
+| llama.cpp | efficient inference |
+| LiteLLM | LLM API gateway and routing |
+| llama-swap | on-demand model swapping |
+| Kubernetes | general container orchestration |
+| **GPU Housekeeper** | coordinating GPU resources across different AI runtimes and hosts |
 
 ## Quick start (single host)
 
-Requirements: Docker with NVIDIA GPU support, and Docker runtime
-containers for the models you want managed.
+Requirements: Docker with NVIDIA GPU support, and Docker runtime containers
+for the models you want managed.
 
 ```bash
 cp .env.example .env
@@ -88,13 +113,13 @@ The `/v1` endpoints require a bearer token when
 `GPU_HOUSEKEEPER_OPENAI_API_KEY` is set. Other Housekeeper routes
 (`/submit`, `/job/...`, `/snapshot`, `/queue`, `/runtime/...`) are
 unauthenticated: keep the service on loopback or a trusted private /
-overlay network and restrict inbound access with the host firewall. Do
-not publish it to the public internet.
+overlay network and restrict inbound access with the host firewall. Do not
+publish it to the public internet.
 
 ## Configuration
 
-Copy `.env.example` and edit. Only `GPU_HOUSEKEEPER_HOST_ID` is required
-to start; everything else has a built-in default. The most useful knobs:
+Copy `.env.example` and edit. Only `GPU_HOUSEKEEPER_HOST_ID` is required to
+start; everything else has a built-in default. The most useful knobs:
 
 | Variable | Meaning |
 | --- | --- |
@@ -119,11 +144,25 @@ to start; everything else has a built-in default. The most useful knobs:
 - `POST /maintenance/drain` / `/maintenance/resume` — pause/resume dispatch
   (loopback only).
 
-## Measured behavior
+## Benchmarks
 
-Admission estimates are calibrated against live GPU readings, not
-guessed. Reference measurements from the author's fleet for one Ollama
-model (Qwen 3.5 9B Q4_K_M, same digest on both hosts), read from
+The repo ships a reproducible harness, `benchmarks/bench.py`, that submits
+jobs to a live Housekeeper and reports wall latency, queue wait, runtime
+time and the executing host. Scenarios: the generic `llm` pool, direct
+`glimmer-chat`, and `comfyui-draw` with your own API-format graph. See
+[benchmarks/README.md](benchmarks/README.md) and the real runs recorded in
+[benchmarks/RESULTS.md](benchmarks/RESULTS.md).
+
+The headline experiment it is built for:
+
+> **Can you run a local coding agent and generate images on the same GPU
+> without manually unloading models?**
+
+### Measured behavior
+
+Admission estimates are calibrated against live GPU readings, not guessed.
+Reference measurements from the author's fleet for one Ollama model (Qwen
+3.5 9B Q4_K_M, same digest on both hosts), read from
 `nvidia-smi --query-compute-apps`:
 
 | GPU | Context | Measured `llama-server` VRAM | Admission estimate | Headroom |
@@ -132,19 +171,19 @@ model (Qwen 3.5 9B Q4_K_M, same digest on both hosts), read from
 | RTX 3090, 24 GiB | 32,768 | 7,656 MiB | 8,454 MiB | 10.4% above measured |
 
 The estimate formula is `ceil(model_size_MiB * 1.10 + 256 +
-ceil(context_tokens / 4096) * 160)`. These are two data points for one
-model family, not a universal guarantee — measure your own model with
+ceil(context_tokens / 4096) * 160)`. These are two data points for one model
+family, not a universal guarantee — measure your own model with
 `GET /snapshot` before trusting the estimate for a new quantization.
 
 Throughput is measured by the Housekeeper itself: after three successful
-samples on a route, pool selection uses measured tokens/second instead
-of configured priors. Until then it uses priors or expected-latency
-estimates, so early routing is approximate by design.
+samples on a route, pool selection uses measured tokens/second instead of
+configured priors. Until then it uses priors or expected-latency estimates,
+so early routing is approximate by design.
 
 ## Tests
 
-The service is dependency-free Python (standard library only). Run the
-full suite from this repository:
+The service is dependency-free Python (standard library only). Run the full
+suite from this repository:
 
 ```bash
 python3 -m unittest discover -s service -p '*_test.py'
@@ -156,7 +195,7 @@ This package was extracted from the [Pyash](https://github.com/AndriiZvorygin/py
 repository, where a richer deployment (multi-host peers, Strata context
 switching, ComfyUI, glimmer, VLIW pack uploads) runs on top of the same
 service. The PyAC pack framing in `service/pyac_wire.py` is pure Python
-(magic, struct framing, HMAC verification); the Housekeeper never calls
-the `pyac` binary — clients compile `.pya` sources to packs themselves.
+(magic, struct framing, HMAC verification); the Housekeeper never calls the
+`pyac` binary — clients compile `.pya` sources to packs themselves.
 
 License: Apache-2.0.
