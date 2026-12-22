@@ -1,0 +1,35 @@
+# Single-host GPU Housekeeper. Copy .env.example to .env and edit it first.
+# The housekeeper manages Docker runtime containers itself (begin/stop via
+# the Docker socket), so it needs the Docker runtime and GPU access below.
+services:
+  gpu-housekeeper:
+    container_name: gpu-housekeeper
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gpu-housekeeper:latest
+    entrypoint: ["python3", "/service/server.py"]
+    command: ["--host", "0.0.0.0", "--port", "18886", "--host-id", "${GPU_HOUSEKEEPER_HOST_ID:-gpu-housekeeper}"]
+    env_file:
+      - .env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import json,urllib.request; response=urllib.request.urlopen('http://127.0.0.1:18886/health', timeout=4); assert json.load(response).get('ready') is True"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
+    ports:
+      - "${GPU_HOUSEKEEPER_PUBLISH_PORT:-18886}:18886"
+    runtime: nvidia
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility

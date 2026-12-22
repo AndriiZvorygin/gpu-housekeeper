@@ -1,0 +1,243 @@
+import unittest
+
+from housekeeper_policy import metrics, models, routing
+
+
+class HousekeeperPolicyTests(unittest.TestCase):
+  def test_glimmer_runtime_alias_resolves_to_its_configured_model_id(self):
+    entry = {"openaiModelId": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"}
+    self.assertEqual(models.resolve_glimmer_model("glimmer", entry), entry["openaiModelId"])
+    self.assertEqual(models.resolve_glimmer_model(entry["openaiModelId"], entry), entry["openaiModelId"])
+    self.assertEqual(models.resolve_glimmer_model("other-model", entry), "other-model")
+    self.assertEqual(models.resolve_glimmer_model("glimmer", {}), "glimmer")
+
+  def test_pool_resolution_preserves_provider_id_case_and_rejects_mismatch(self):
+    entry = {"modelAliases": {"Pool": "Local-ID"}}
+    self.assertEqual(models.resolve_strata_model("pool", "", entry), ("Local-ID", ""))
+    model, error = models.resolve_strata_model("pool", "", entry, {"model": "Other"})
+    self.assertEqual(model, "")
+    self.assertIn("Other", error)
+
+  def test_qwen4_pool_alias_is_runtime_independent(self):
+    # The pool alias names a logical model, so any runtime that advertises it is
+    # an eligible pool member: Strata through modelAliases, llama.cpp through its
+    # configured OpenAI model ID.
+    for runtime_name, kind in (("strata", "strata-chat"), ("llama.cpp", "llama.cpp-chat")):
+      job = {
+        "runtimeName": runtime_name,
+        "profileName": "qwen4",
+        "jobSpec": {"kind": kind, "payload": {"model": "qwen4"}}
+      }
+      self.assertTrue(models.is_logical_qwen4_pool_job(job), runtime_name)
+
+  def test_qwen4_pool_alias_is_exact_and_not_a_variant_or_quantization(self):
+    # A host variant or quantization names an exact model, not the logical pool.
+    for name in ("qwen4-iq4-xs", "qwen4-35b-a3b-compact", "qwen"):
+      job = {
+        "runtimeName": "llama.cpp",
+        "profileName": name,
+        "jobSpec": {"kind": "llama.cpp-chat", "payload": {"model": name}}
+      }
+      self.assertFalse(models.is_logical_qwen4_pool_job(job), name)
+    self.assertFalse(models.is_logical_qwen4_pool_job({"runtimeName": "llama.cpp"}))
+    self.assertTrue(models.is_logical_qwen4_pool_job({
+      "runtimeName": "llama.cpp",
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {"model": "QWEN4"}}
+    }))
+
+  def test_llm_pool_alias_is_exact_and_distinct_from_qwen4(self):
+    job = {
+      "runtimeName": "llm",
+      "profileName": "llm",
+      "jobSpec": {"kind": "llm-chat", "payload": {"model": "llm"}}
+    }
+    self.assertTrue(models.is_logical_llm_pool_job(job))
+    self.assertFalse(models.is_logical_qwen4_pool_job(job))
+    self.assertFalse(models.is_logical_llm_pool_job({
+      "runtimeName": "llama.cpp",
+      "profileName": "llm-fast",
+      "jobSpec": {"payload": {"model": "llm-fast"}}
+    }))
+
+  def test_llm_pool_rewrites_the_selected_provider_model_and_glimmer_effort(self):
+    pool_job = {
+      "runtimeName": "llm",
+      "profileName": "llm",
+      "modelAlias": "llm",
+      "modelRoutingName": "llm",
+      "jobSpec": {
+        "kind": "llm-chat",
+        "poolRequirements": {"capabilities": ["text", "tools"], "contextLength": 262144},
+        "payload": {
+          "model": "llm",
+          "reasoning_effort": "xhigh",
+          "messages": [{"role": "user", "content": "hello"}]
+        }
+      }
+    }
+    routed = models.llm_pool_job_for_runtime(
+      pool_job, "glimmer", "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"
+    )
+    self.assertEqual(routed["runtimeName"], "glimmer")
+    self.assertEqual(routed["profileName"], "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K")
+    self.assertEqual(routed["jobSpec"]["kind"], "glimmer-chat")
+    self.assertEqual(routed["jobSpec"]["payload"]["model"], "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K")
+    self.assertEqual(routed["jobSpec"]["payload"]["chat_template_kwargs"], {"reasoning_effort": "xhigh"})
+    self.assertNotIn("reasoning_effort", routed["jobSpec"]["payload"])
+    self.assertNotIn("poolRequirements", routed["jobSpec"])
+    self.assertNotIn("modelAlias", routed)
+    self.assertNotIn("modelRoutingName", routed)
+
+  def test_llm_capabilities_require_positive_evidence_for_tools_and_images(self):
+    qwen = "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF"
+    self.assertEqual(
+      models.llm_pool_capabilities("llama.cpp", qwen, {"runtimeMode": "llama.cpp-openai"}, {"visionAvailable": True}),
+      {"text", "tools", "image"}
+    )
+    self.assertEqual(
+      models.llm_pool_capabilities("llama.cpp", "owner/unknown-model", {"runtimeMode": "llama.cpp-openai"}, {"visionAvailable": False}),
+      {"text"}
+    )
+    self.assertEqual(
+      models.llm_pool_capabilities("llama.cpp", "owner/unknown-model", {
+        "runtimeMode": "llama.cpp-openai", "llmCapabilities": ["text", "tools"]
+      }, {"visionAvailable": False}),
+      {"text", "tools"}
+    )
+
+  def test_llm_pool_members_are_exact_chat_models_not_other_gpu_runtimes(self):
+    glimmer = "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"
+    members = models.llm_pool_member_candidates([
+      {
+        "runtimeName": "llama.cpp", "runtimeMode": "llama.cpp-openai",
+        "openaiModelId": "owner/custom-chat", "contextLength": 65536,
+        "visionAvailable": False
+      },
+      {
+        "runtimeName": "glimmer", "runtimeMode": "llama.cpp-openai",
+        "openaiModelId": glimmer, "contextLength": 262144,
+        "visionAvailable": True
+      },
+      {
+        "runtimeName": "strata", "runtimeMode": "strata-openai",
+        "model": "qwen4-live", "modelAliases": {"qwen4": "qwen4-live"},
+        "contextLength": 262144, "visionAvailable": True
+      },
+      {"runtimeName": "ollama", "runtimeMode": "native-ollama", "defaultContextLength": 32768},
+      {"runtimeName": "comfyui", "runtimeMode": "native-comfyui"}
+    ], [{"name": "local:latest"}])
+    self.assertEqual(
+      {(item["runtimeName"], item["modelName"]) for item in members},
+      {
+        ("llama.cpp", "owner/custom-chat"),
+        ("glimmer", glimmer),
+        ("strata", "qwen4-live"),
+        ("ollama", "local:latest")
+      }
+    )
+    glimmer_member = next(item for item in members if item["runtimeName"] == "glimmer")
+    self.assertEqual(glimmer_member["jobKind"], "glimmer-chat")
+    self.assertEqual(glimmer_member["capabilities"], {"text", "tools", "image"})
+    self.assertTrue(models.llm_pool_member_matches(glimmer_member, ["text", "tools", "image"], 262144))
+    self.assertFalse(models.llm_pool_member_matches(glimmer_member, ["text", "image"], 262145))
+    self.assertFalse(models.llm_pool_member_matches(members[0], ["tools"], 65536))
+
+  def test_decode_metrics_exclude_prefill_rates(self):
+    result = {"eval_count": 20, "eval_duration": 1_000_000_000}
+    self.assertEqual(metrics.ollama_generation_metrics(result)["tokens_per_second"], 20)
+    self.assertEqual(metrics.ollama_generation_metrics(dict(result, eval_duration=1)), {})
+
+  def test_chat_metrics_include_valid_prompt_and_decode_timing(self):
+    result = {
+      "usage": {"prompt_tokens": 80, "completion_tokens": 20},
+      "timings": {"prompt_n": 80, "prompt_ms": 1000, "predicted_n": 20, "predicted_ms": 2000}
+    }
+    self.assertEqual(metrics.chat_generation_metrics(result), {
+      "prompt_tokens": 80,
+      "cached_prompt_tokens": 0,
+      "prompt_seconds": 1.0,
+      "prompt_tokens_per_second": 80.0,
+      "output_tokens": 20,
+      "generation_seconds": 2.0,
+      "tokens_per_second": 10.0
+    })
+    invalid = dict(result, timings={"prompt_n": 80, "prompt_ms": 0, "predicted_n": 20, "predicted_ms": 1})
+    self.assertNotIn("generation_seconds", metrics.chat_generation_metrics(invalid))
+
+  def test_throughput_requires_enough_samples_on_both_hosts(self):
+    local = {"hostId": "a", "throughputSampleCount": 3, "measuredTokensPerSecond": 10}
+    peer = {"hostId": "b", "throughputSampleCount": 2, "measuredTokensPerSecond": 20}
+    choose = routing.select_fastest_route_candidate
+    self.assertEqual(choose([local, peer], "a"), (local, "capacity-score"))
+    peer["throughputSampleCount"] = 3
+    self.assertEqual(choose([local, peer], "a"), (peer, "measured-throughput"))
+
+  def test_llm_pool_prioritizes_qwen4_over_faster_glimmer(self):
+    qwen = {
+      "hostId": "swac", "runtimeName": "llama.cpp", "resolvedModel": "qwen4-swac",
+      "available": True, "immediate": True, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 9, "estimatedLoadSeconds": 0, "routePriority": 100
+    }
+    glimmer = {
+      "hostId": "mriczo", "runtimeName": "glimmer", "resolvedModel": "Glimmer",
+      "available": True, "immediate": True, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 5, "estimatedLoadSeconds": 0, "routePriority": 0
+    }
+    selected, policy = routing.select_llm_pool_candidate([qwen, glimmer], "mriczo")
+    self.assertIs(selected, qwen)
+    self.assertEqual(policy, "llm-expected-latency")
+
+  def test_llm_pool_uses_glimmer_only_when_no_qwen4_destination_is_available(self):
+    unavailable_qwen = {
+      "hostId": "swac", "runtimeName": "llama.cpp", "available": False,
+      "immediate": False, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 3, "estimatedLoadSeconds": 0
+    }
+    glimmer = {
+      "hostId": "mriczo", "runtimeName": "glimmer", "available": True,
+      "immediate": True, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 10, "estimatedLoadSeconds": 0
+    }
+    selected, _policy = routing.select_llm_pool_candidate([unavailable_qwen, glimmer], "mriczo")
+    self.assertIs(selected, glimmer)
+
+  def test_llm_pool_prefers_qwen4_even_when_glimmer_is_immediate_and_qwen_is_queued(self):
+    busy_qwen = {
+      "hostId": "swac", "runtimeName": "llama.cpp", "available": True,
+      "immediate": False, "warm": True, "queueDepth": 1, "estimatedCallSeconds": 3,
+      "estimatedLoadSeconds": 0, "routePriority": 100
+    }
+    cold_glimmer = {
+      "hostId": "mriczo", "runtimeName": "glimmer", "available": True,
+      "immediate": True, "warm": False, "queueDepth": 0, "estimatedCallSeconds": 10,
+      "estimatedLoadSeconds": 20, "routePriority": 0
+    }
+    selected, policy = routing.select_llm_pool_candidate([busy_qwen, cold_glimmer], "mriczo")
+    self.assertIs(selected, busy_qwen)
+    self.assertEqual(policy, "llm-least-loaded")
+
+  def test_llm_pool_does_not_assume_an_unknown_cold_load_is_zero(self):
+    warm = {
+      "hostId": "swac", "available": True, "immediate": True, "warm": True,
+      "queueDepth": 0, "estimatedCallSeconds": 6, "estimatedLoadSeconds": 0
+    }
+    unknown_cold = {
+      "hostId": "mriczo", "available": True, "immediate": True, "warm": False,
+      "queueDepth": 0, "estimatedCallSeconds": 1, "estimatedLoadSeconds": None
+    }
+    selected, _policy = routing.select_llm_pool_candidate([warm, unknown_cold], "mriczo")
+    self.assertIs(selected, warm)
+
+  def test_llm_pool_uses_prompt_and_decode_speed_as_latency_tiebreakers(self):
+    slow = {
+      "hostId": "swac", "available": True, "immediate": True, "warm": True,
+      "queueDepth": 0, "estimatedCallSeconds": 5, "estimatedLoadSeconds": 0,
+      "measuredPromptTokensPerSecond": 300, "measuredTokensPerSecond": 40
+    }
+    fast = {
+      "hostId": "mriczo", "available": True, "immediate": True, "warm": True,
+      "queueDepth": 0, "estimatedCallSeconds": 5, "estimatedLoadSeconds": 0,
+      "measuredPromptTokensPerSecond": 700, "measuredTokensPerSecond": 100
+    }
+    selected, _policy = routing.select_llm_pool_candidate([slow, fast], "mriczo")
+    self.assertIs(selected, fast)

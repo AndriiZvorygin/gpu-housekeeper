@@ -1,0 +1,242 @@
+services:
+  llamampere-qwen4:
+    container_name: llamampere-qwen4
+    profiles: [managed-runtimes]
+    image: liberit/gpu-housekeeper:latest
+    entrypoint: ["/opt/llamampere/llama-server"]
+    command:
+      - --model
+      - /models/qwen4-swift/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw.gguf
+      - --alias
+      - jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF
+      - --ple
+      - /models/qwen4-swift/qwen4_ple_q8_0.gguf
+      - --mmproj
+      - /models/qwen4-swift/mmproj-Qwen4-35B-A3B-BF16.gguf
+      - --preset
+      - auto
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8082"
+      - --ctx-size
+      - "262144"
+      - --kv-tier
+      - auto
+      - --n-gpu-layers
+      - all
+      - --parallel
+      - "1"
+      - --flash-attn
+      - on
+      - --no-webui
+    networks:
+      - default
+    expose:
+      - "8082"
+    restart: unless-stopped
+    runtime: nvidia
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    volumes:
+      - type: bind
+        source: ${GPU_HOUSEKEEPER_LLAMACPP_RUNTIME_DIR:-/tmp}
+        target: /opt/llamampere
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GPU_HOUSEKEEPER_QWEN4_MODEL_DIR:-/tmp}
+        target: /models/qwen4-swift
+        read_only: true
+        bind:
+          create_host_path: false
+  glimmer:
+    container_name: glimmer
+    profiles: [managed-runtimes]
+    build:
+      context: ../../glimmer
+    image: liberit/glimmer:cuda12.8-sm86-7e9975545
+    command:
+      - --model
+      - /models/glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+      - --mmproj
+      - /models/glimmer/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
+      - --model-draft
+      - /models/glimmer/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+      - --spec-type
+      - draft-dflash2
+      - --spec-draft-n-max
+      - "15"
+      - --alias
+      - meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8083"
+      - --ctx-size
+      - "524288"
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - --n-gpu-layers
+      - all
+      - --parallel
+      - "1"
+      - --flash-attn
+      - on
+      - --no-webui
+    networks:
+      - default
+    expose:
+      - "8083"
+    restart: unless-stopped
+    runtime: nvidia
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    volumes:
+      - type: bind
+        source: ${GPU_HOUSEKEEPER_GLIMMER_MODEL_DIR:-/tmp}
+        target: /models/glimmer
+        read_only: true
+        bind:
+          create_host_path: false
+  gpu-housekeeper:
+    container_name: gpu-housekeeper
+    build:
+      context: ../../..
+      dockerfile: container/gpu-housekeeper/Dockerfile
+      network: host
+    image: liberit/gpu-housekeeper:latest
+    entrypoint: ["python3", "/service/server.py"]
+    command: ["--host", "0.0.0.0", "--also-host", "::", "--port", "18886", "--host-id", "${GPU_HOUSEKEEPER_HOST_ID:-gpu-housekeeper}"]
+    networks:
+      - default
+      - ollama
+      - comfyui
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import json,urllib.request; response=urllib.request.urlopen('http://127.0.0.1:18886/health', timeout=4); assert json.load(response).get('ready') is True"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
+    ports:
+      - "${GPU_HOUSEKEEPER_PUBLISH_PORT:-18886}:18886"
+    runtime: nvidia
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - GPU_HOUSEKEEPER_HOST_ID=${GPU_HOUSEKEEPER_HOST_ID:-gpu-housekeeper}
+      - GPU_HOUSEKEEPER_PEERS=${GPU_HOUSEKEEPER_PEERS:-}
+      - GPU_HOUSEKEEPER_PEER_TIMEOUT_MS=${GPU_HOUSEKEEPER_PEER_TIMEOUT_MS:-5000}
+      - GPU_HOUSEKEEPER_SUBMIT_RETRY_SECONDS=${GPU_HOUSEKEEPER_SUBMIT_RETRY_SECONDS:-300}
+      - GPU_HOUSEKEEPER_FORWARD_SUBMIT_RETRY_SECONDS=${GPU_HOUSEKEEPER_FORWARD_SUBMIT_RETRY_SECONDS:-3}
+      - GPU_HOUSEKEEPER_FORWARD_SUBMIT_TIMEOUT_MS=${GPU_HOUSEKEEPER_FORWARD_SUBMIT_TIMEOUT_MS:-1500}
+      - GPU_HOUSEKEEPER_PEER_FAILURE_LIMIT=${GPU_HOUSEKEEPER_PEER_FAILURE_LIMIT:-3}
+      - GPU_HOUSEKEEPER_PEER_COOLDOWN_SEC=${GPU_HOUSEKEEPER_PEER_COOLDOWN_SEC:-60}
+      - GPU_HOUSEKEEPER_PEER_HEALTH_INTERVAL_SEC=${GPU_HOUSEKEEPER_PEER_HEALTH_INTERVAL_SEC:-15}
+      - GPU_HOUSEKEEPER_ACCEPT_FORWARDED=${GPU_HOUSEKEEPER_ACCEPT_FORWARDED:-true}
+      - GPU_HOUSEKEEPER_RUNTIME_REGISTRY=${GPU_HOUSEKEEPER_RUNTIME_REGISTRY:-}
+      - GPU_HOUSEKEEPER_STRATA_MODEL_ALIASES=${GPU_HOUSEKEEPER_STRATA_MODEL_ALIASES:-}
+      - GPU_HOUSEKEEPER_STRATA_DISABLED_MODELS=${GPU_HOUSEKEEPER_STRATA_DISABLED_MODELS:-}
+      - GPU_HOUSEKEEPER_LLAMACPP_RUNTIME_URL=${GPU_HOUSEKEEPER_LLAMACPP_RUNTIME_URL:-}
+      - GPU_HOUSEKEEPER_LLAMACPP_DISABLED_MODELS=${GPU_HOUSEKEEPER_LLAMACPP_DISABLED_MODELS:-}
+      - GPU_HOUSEKEEPER_LLAMACPP_MODEL_ID=${GPU_HOUSEKEEPER_LLAMACPP_MODEL_ID:-jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF}
+      - GPU_HOUSEKEEPER_LLAMACPP_KEEP_WARM=${GPU_HOUSEKEEPER_LLAMACPP_KEEP_WARM:-false}
+      - GPU_HOUSEKEEPER_LLAMACPP_API_KEY=${GPU_HOUSEKEEPER_LLAMACPP_API_KEY:-}
+      - GPU_HOUSEKEEPER_OPENAI_API_KEY=${GPU_HOUSEKEEPER_OPENAI_API_KEY:-}
+      - GPU_HOUSEKEEPER_LLAMACPP_CONTAINER=${GPU_HOUSEKEEPER_LLAMACPP_CONTAINER:-}
+      - GPU_HOUSEKEEPER_LLAMACPP_COMMAND=${GPU_HOUSEKEEPER_LLAMACPP_COMMAND:-}
+      - GPU_HOUSEKEEPER_LLAMACPP_ARGS=${GPU_HOUSEKEEPER_LLAMACPP_ARGS:-[]}
+      - GPU_HOUSEKEEPER_LLAMACPP_VRAM_REQUIRED_MB=${GPU_HOUSEKEEPER_LLAMACPP_VRAM_REQUIRED_MB:-}
+      - GPU_HOUSEKEEPER_LLAMACPP_DEVICE_ID=${GPU_HOUSEKEEPER_LLAMACPP_DEVICE_ID:-gpu0}
+      - GPU_HOUSEKEEPER_LLAMACPP_READY_TIMEOUT_SEC=${GPU_HOUSEKEEPER_LLAMACPP_READY_TIMEOUT_SEC:-60}
+      - GPU_HOUSEKEEPER_LLAMACPP_HELPER_IMAGE=${GPU_HOUSEKEEPER_LLAMACPP_HELPER_IMAGE:-liberit/gpu-housekeeper:latest}
+      - GPU_HOUSEKEEPER_QWEN4_FAST_RUNTIME_URL=${GPU_HOUSEKEEPER_QWEN4_FAST_RUNTIME_URL:-}
+      - GPU_HOUSEKEEPER_QWEN4_FAST_CONTAINER=${GPU_HOUSEKEEPER_QWEN4_FAST_CONTAINER:-}
+      - GPU_HOUSEKEEPER_QWEN4_FAST_CONTEXT_LENGTH=${GPU_HOUSEKEEPER_QWEN4_FAST_CONTEXT_LENGTH:-1048576}
+      - GPU_HOUSEKEEPER_QWEN4_FAST_VRAM_REQUIRED_MB=${GPU_HOUSEKEEPER_QWEN4_FAST_VRAM_REQUIRED_MB:-22500}
+      - GPU_HOUSEKEEPER_QWEN4_FAST_KEEP_WARM=${GPU_HOUSEKEEPER_QWEN4_FAST_KEEP_WARM:-false}
+      - GPU_HOUSEKEEPER_QWEN4_FAST_READY_TIMEOUT_SEC=${GPU_HOUSEKEEPER_QWEN4_FAST_READY_TIMEOUT_SEC:-60}
+      - GPU_HOUSEKEEPER_QWEN4_FAST_DEVICE_ID=${GPU_HOUSEKEEPER_QWEN4_FAST_DEVICE_ID:-gpu0}
+      - OLLAMA_RUNTIME_URL=${OLLAMA_RUNTIME_URL:-http://ollama:11434}
+      - GPU_HOUSEKEEPER_STRATA_RUNTIME_URL=${GPU_HOUSEKEEPER_STRATA_RUNTIME_URL:-}
+      - GPU_HOUSEKEEPER_VLIW_RUNTIME_URL=${GPU_HOUSEKEEPER_VLIW_RUNTIME_URL:-http://pyac-vliw-runtime:18887}
+      - GPU_HOUSEKEEPER_STRATA_HELPER_IMAGE=${GPU_HOUSEKEEPER_STRATA_HELPER_IMAGE:-liberit/gpu-housekeeper:latest}
+      - GPU_HOUSEKEEPER_STRATA_CONTEXT_CONFIG_PATH=${GPU_HOUSEKEEPER_STRATA_CONTEXT_CONFIG_PATH:-}
+      - GPU_HOUSEKEEPER_STRATA_CONTEXT_SYSTEMD_UNIT=${GPU_HOUSEKEEPER_STRATA_CONTEXT_SYSTEMD_UNIT:-}
+      - GPU_HOUSEKEEPER_STRATA_CONTEXT_AGENT_SOCKET=${GPU_HOUSEKEEPER_STRATA_CONTEXT_AGENT_SOCKET:-}
+      - GPU_HOUSEKEEPER_STRATA_CONTEXT_OPTIONS=${GPU_HOUSEKEEPER_STRATA_CONTEXT_OPTIONS:-8192,16384,32768,65536}
+      - GPU_HOUSEKEEPER_STRATA_DEFAULT_CONTEXT_LENGTH=${GPU_HOUSEKEEPER_STRATA_DEFAULT_CONTEXT_LENGTH:-32768}
+      - GPU_HOUSEKEEPER_STRATA_VRAM_REQUIRED_MB=${GPU_HOUSEKEEPER_STRATA_VRAM_REQUIRED_MB:-20000}
+      - GPU_HOUSEKEEPER_STRATA_DEVICE_ID=${GPU_HOUSEKEEPER_STRATA_DEVICE_ID:-gpu0}
+      - GPU_HOUSEKEEPER_STRATA_KEEP_WARM=${GPU_HOUSEKEEPER_STRATA_KEEP_WARM:-false}
+      - GPU_HOUSEKEEPER_STRATA_METRICS_INTERVAL_SEC=${GPU_HOUSEKEEPER_STRATA_METRICS_INTERVAL_SEC:-15}
+      - STRATA_API_KEY=${STRATA_API_KEY:-}
+      - COMFYUI_RUNTIME_URL=${COMFYUI_RUNTIME_URL:-http://comfyui:8188}
+      - GPU_HOUSEKEEPER_IDLE_GRACE_SEC=${GPU_HOUSEKEEPER_IDLE_GRACE_SEC:-300}
+      - GPU_HOUSEKEEPER_ALLOW_MODEL_PULL=${GPU_HOUSEKEEPER_ALLOW_MODEL_PULL:-false}
+      - GPU_HOUSEKEEPER_MODEL_ALLOWLIST=${GPU_HOUSEKEEPER_MODEL_ALLOWLIST:-}
+      - GPU_HOUSEKEEPER_OLLAMA_MODEL_STORE_PATH=${GPU_HOUSEKEEPER_OLLAMA_MODEL_STORE_PATH:-/root/.ollama}
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
+      - VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
+      - GPU_HOUSEKEEPER_OLLAMA_CATALOG_TTL_SEC=${GPU_HOUSEKEEPER_OLLAMA_CATALOG_TTL_SEC:-30}
+      - GPU_HOUSEKEEPER_OLLAMA_GPU_STARTUP_GRACE_SEC=${GPU_HOUSEKEEPER_OLLAMA_GPU_STARTUP_GRACE_SEC:-60}
+      - GPU_HOUSEKEEPER_OLLAMA_GPU_GUARD_POLL_SEC=${GPU_HOUSEKEEPER_OLLAMA_GPU_GUARD_POLL_SEC:-1}
+      - GPU_HOUSEKEEPER_OLLAMA_GPU_WATCHDOG_INTERVAL_SEC=${GPU_HOUSEKEEPER_OLLAMA_GPU_WATCHDOG_INTERVAL_SEC:-300}
+      - GPU_HOUSEKEEPER_OLLAMA_MIN_GPU_MODEL_FRACTION=${GPU_HOUSEKEEPER_OLLAMA_MIN_GPU_MODEL_FRACTION:-0.99}
+      - GPU_HOUSEKEEPER_SOFT_QUEUE_CAP=${GPU_HOUSEKEEPER_SOFT_QUEUE_CAP:-500}
+      - GPU_HOUSEKEEPER_PYA_DIR=/var/lib/pyash/gpu-housekeeper
+      - GPU_HOUSEKEEPER_SECRET_PYA_PATH=/run/pyash/configure/secret.pya
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - type: bind
+        source: ${NVIDIA_VULKAN_ICD_PATH:-/usr/share/vulkan/icd.d/nvidia_icd.json}
+        target: /usr/share/vulkan/icd.d/nvidia_icd.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - ${GPU_HOUSEKEEPER_DATA_DIR:-./state}:/var/lib/pyash/gpu-housekeeper
+      - type: bind
+        source: ../../../configure
+        target: /run/pyash/configure
+        read_only: true
+        bind:
+          create_host_path: false
+      - ${GPU_HOUSEKEEPER_KUBERNETES_CREDENTIALS_DIR:-./state/kubernetes}:/run/kubernetes:ro
+    extra_hosts:
+      - host.docker.internal:host-gateway
+
+networks:
+  default:
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: ${GPU_HOUSEKEEPER_IPV6_SUBNET:?start with command/begin.sh to derive the host IPv6 subnet}
+  ollama:
+    external: true
+    name: ${GPU_HOUSEKEEPER_OLLAMA_DOCKER_NETWORK:-hmas_default}
+  comfyui:
+    external: true
+    name: ${GPU_HOUSEKEEPER_COMFYUI_DOCKER_NETWORK:-comfyui_default}

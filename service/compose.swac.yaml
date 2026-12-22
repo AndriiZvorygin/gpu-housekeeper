@@ -1,0 +1,41 @@
+# SWAC (RTX 3060 12 GB) override for the managed llamampere-qwen4 service.
+#
+# Usage (host env supplies the bind sources):
+#   GPU_HOUSEKEEPER_LLAMACPP_RUNTIME_DIR=/home/htaf/qwen4-12gb-staging/extracted/llamampere-v0.9.0.5-linux-x86_64-cuda12-server \
+#   GPU_HOUSEKEEPER_QWEN4_MODEL_DIR=/home/htaf/qwen4-12gb-staging/models \
+#   docker compose -f compose.gpu.yaml -f compose.swac.yaml --profile managed-runtimes up -d llamampere-qwen4
+#
+# Args follow the jakeatx/Qwen4-35B-A3B-ATX-12GB-3.5bpw-GGUF recipe (rev 8960b5f):
+# 256K context, 4-bit SJ-KVaRN KV, routed experts in system RAM with the
+# automatic VRAM expert cache. The vision projector is loaded but kept off the
+# GPU (--no-mmproj-offload) so image input works on the 12 GB card with the
+# vision tower running on CPU instead of consuming scarce VRAM.
+services:
+  llamampere-qwen4:
+    command:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8082"
+      - --alias
+      - jakeatx/Qwen4-35B-A3B-ATX-12GB-3.5bpw-GGUF
+      - -m
+      - /models/qwen4-swift/Qwen4-35B-A3B-ATX-12GB-3.5bpw.gguf
+      - --ple
+      - /models/qwen4-swift/qwen4_ple_q8_0.gguf
+      - -c
+      - "262144"
+      - -np
+      - "1"
+      - -fa
+      - on
+      - -ctk
+      - sjkvarn4
+      - -ctv
+      - sjkvarn4
+      - --cpu-moe
+      - --moe-cache
+      - auto
+      - --mmproj
+      - /models/qwen4-swift/mmproj-Qwen4-35B-A3B-BF16.gguf
+      - --no-mmproj-offload

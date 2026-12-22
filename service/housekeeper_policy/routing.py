@@ -1,0 +1,139 @@
+"""Rank viable routes by throughput, priors, capacity and latency."""
+from typing import Any, Dict, List
+
+
+MIN_ROUTE_THROUGHPUT_SAMPLES = 3
+
+
+def normalize_runtime(item: Dict[str, Any]) -> str:
+  return str(item.get("runtimeName") or "").strip().lower()
+
+
+def select_fastest_route_candidate(
+  candidates: List[Dict[str, Any]],
+  host_id: str
+) -> tuple[Dict[str, Any], str]:
+  """Prefer measured speed, then matching benchmark priors, then host rank."""
+  measured = len(candidates) > 1 and all(
+    int(item.get("throughputSampleCount") or 0) >= MIN_ROUTE_THROUGHPUT_SAMPLES
+    and isinstance(item.get("measuredTokensPerSecond"), (int, float))
+    and float(item["measuredTokensPerSecond"]) > 0
+    for item in candidates
+  )
+  if measured:
+    return max(candidates, key=lambda item: (
+      float(item["measuredTokensPerSecond"]), int(item.get("score") or 0),
+      item.get("hostId") == host_id, item.get("deviceId") == "gpu0"
+    )), "measured-throughput"
+
+  benchmark = len(candidates) > 1 and all(
+    isinstance(item.get("benchmarkTokensPerSecond"), (int, float))
+    and float(item["benchmarkTokensPerSecond"]) > 0
+    for item in candidates
+  )
+  if benchmark:
+    return max(candidates, key=lambda item: (
+      float(item["benchmarkTokensPerSecond"]), int(item.get("score") or 0),
+      item.get("hostId") == host_id, item.get("deviceId") == "gpu0"
+    )), "benchmark-throughput-prior"
+
+  priorities = [int(item.get("routePriority") or 0) for item in candidates]
+  if len(candidates) > 1 and max(priorities, default=0) != min(priorities, default=0):
+    return max(candidates, key=lambda item: (
+      int(item.get("routePriority") or 0), int(item.get("score") or 0),
+      item.get("hostId") == host_id, item.get("deviceId") == "gpu0"
+    )), "configured-host-priority"
+
+  best_score = max(int(item.get("score") or 0) for item in candidates)
+  equally_viable = [item for item in candidates if int(item.get("score") or 0) == best_score]
+  call_comparable = len(equally_viable) > 1 and all(
+    isinstance(item.get("estimatedCallSeconds"), (int, float))
+    for item in equally_viable
+  )
+  load_comparable = len(equally_viable) > 1 and all(
+    item.get("warm") is True or isinstance(item.get("estimatedLoadSeconds"), (int, float))
+    for item in equally_viable
+  )
+  if call_comparable:
+    return min(equally_viable, key=lambda item: (
+      float(item["estimatedCallSeconds"]), item.get("hostId") != host_id
+    )), "call-duration"
+  if load_comparable:
+    return min(equally_viable, key=lambda item: (
+      float(item.get("estimatedLoadSeconds") or 0), item.get("hostId") != host_id
+    )), "model-load-time"
+  return next((item for item in equally_viable if item.get("hostId") == host_id), equally_viable[0]), "capacity-score"
+
+
+def select_llm_pool_candidate(
+  candidates: List[Dict[str, Any]],
+  host_id: str
+) -> tuple[Any, str]:
+  """Choose an eligible generic LLM route by expected completion time.
+
+  Qwen4 destinations are primary: a glimmer candidate is a fallback and is
+  only selected when no non-glimmer candidate is available. Within a tier,
+  the latency rules below decide.
+  """
+  available = [item for item in candidates if item.get("available")]
+  if not available:
+    return None, "llm-no-compatible-route"
+  primary = [item for item in available if normalize_runtime(item) != "glimmer"]
+  pool = primary or available
+  immediate = [item for item in pool if item.get("immediate")]
+  pool = immediate or pool
+
+  def positive(value: Any) -> Any:
+    return float(value) if isinstance(value, (int, float)) and value > 0 else None
+
+  call_estimates = [positive(item.get("estimatedCallSeconds")) for item in pool]
+  if len(pool) == 1:
+    selected = pool[0]
+  elif all(value is not None for value in call_estimates):
+    def expected_finish(index: int) -> tuple:
+      item = pool[index]
+      call_seconds = call_estimates[index]
+      load_estimate = positive(item.get("estimatedLoadSeconds"))
+      load_seconds = 0.0 if item.get("warm") is True else (load_estimate if load_estimate is not None else float("inf"))
+      queue_depth = max(0, int(item.get("queueDepth") or 0))
+      prompt_speed = positive(item.get("measuredPromptTokensPerSecond")) or 0.0
+      decode_speed = positive(item.get("measuredTokensPerSecond")) or 0.0
+      return (
+        load_seconds + call_seconds * (queue_depth + 1),
+        -(prompt_speed + decode_speed),
+        not bool(item.get("warm")),
+        -int(item.get("score") or 0),
+        item.get("hostId") != host_id,
+        str(item.get("hostId") or "")
+      )
+    selected = min(enumerate(pool), key=lambda pair: expected_finish(pair[0]))[1]
+  else:
+    measured = all(
+      int(item.get("throughputSampleCount") or 0) >= MIN_ROUTE_THROUGHPUT_SAMPLES
+      and positive(item.get("measuredTokensPerSecond")) is not None
+      for item in pool
+    )
+    if measured:
+      selected = max(pool, key=lambda item: (
+        float(item.get("measuredTokensPerSecond") or 0),
+        float(item.get("measuredPromptTokensPerSecond") or 0),
+        bool(item.get("warm")),
+        -int(item.get("queueDepth") or 0),
+        int(item.get("score") or 0),
+        item.get("hostId") == host_id
+      ))
+    else:
+      def fallback(item: Dict[str, Any]) -> tuple:
+        load = 0.0 if item.get("warm") is True else positive(item.get("estimatedLoadSeconds"))
+        return (
+          not bool(item.get("warm")),
+          int(item.get("queueDepth") or 0),
+          float(load) if load is not None else float("inf"),
+          -int(item.get("score") or 0),
+          -int(item.get("routePriority") or 0),
+          item.get("hostId") != host_id,
+          str(item.get("hostId") or "")
+        )
+      selected = min(pool, key=fallback)
+
+  return selected, "llm-expected-latency" if immediate else "llm-least-loaded"
