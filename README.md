@@ -9,8 +9,29 @@ eligible work to configured peer Housekeepers.
 The Housekeeper is runtime-agnostic: runtimes are declared in a registry
 (container name, URL, model id, begin/stop actions, VRAM floor), not
 hardcoded. The built-in default registry covers Ollama, ComfyUI, Katago,
-Hugging Face, the PyAC VLIW runtime, llama.cpp, and Strata; override it
-with `GPU_HOUSEKEEPER_RUNTIME_REGISTRY` for your own runtimes.
+Hugging Face, and the PyAC VLIW runtime. llama.cpp is configured through
+`GPU_HOUSEKEEPER_LLAMACPP_*` variables, and Strata, Glimmer, and other
+runtimes through `GPU_HOUSEKEEPER_RUNTIME_REGISTRY`.
+
+## Runtimes
+
+First-class job kinds, all through the same queue and admission path:
+
+| Runtime | Job kinds | Notes |
+| --- | --- | --- |
+| llama.cpp | `llama.cpp-chat` | OpenAI-compatible chat; the `qwen4` family is the author's primary chat pool across hosts |
+| Glimmer | `glimmer-chat` | Muse Glimmer 30B (llama.cpp-openai); used as the `llm` pool's fallback behind qwen4 destinations |
+| Strata | `strata-chat` | Qwen4-family serving with context-length management |
+| Ollama | `ollama-generate`, `ollama-chat`, `ollama-ensure-model` | Built-in default; admission calibrated against live VRAM readings |
+| ComfyUI | `comfyui-draw`, `comfyui-say`, `comfyui-hear`, `comfyui-prompt` | Image/audio generation and prompt jobs |
+| Hugging Face | `huggingface-generate` | Built-in default |
+| Katago | `katago-analyze`, `katago-begin`, `katago-discharge`, `katago-restart`, `katago-status` | Go engine management |
+| PyAC VLIW | `vliw-*` | Compiled `.pya` packs, submitted as authenticated uploads |
+| Generic pool | `llm-chat` | Capability-aware pool across eligible chat models; qwen4 destinations first, glimmer as fallback |
+
+The `qwen4` and `llm` model aliases in the DSH plugin
+([dsh-gpu-housekeeper](https://github.com/AndriiZvorygin/dsh-gpu-housekeeper))
+route through these kinds.
 
 ## Who it's for
 
