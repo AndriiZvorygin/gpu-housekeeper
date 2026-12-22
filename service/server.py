@@ -67,291 +67,78 @@ from housekeeper_policy.routing import (
   select_llm_pool_candidate
 )
 
-_JOBS: Dict[str, Dict[str, Any]] = {}
-_JOB_CANCEL_EVENTS: Dict[str, threading.Event] = {}
-_JOB_REHOME_EVENTS: Dict[str, threading.Event] = {}
-_JOB_REHOME_TARGETS: Dict[str, Dict[str, Any]] = {}
-_LATENCY_GUIDELINE_STATS: Dict[str, int] = {"requested": 0, "rehomed": 0, "failed": 0}
-_JOB_STATUS_EVENTS: Dict[str, threading.Event] = {}
-# Forwarded proxies still awaiting a terminal peer status. Polling iterates this
-# set instead of every job, so completed records cannot stay "running" unobserved.
-_ACTIVE_FORWARDED_JOB_IDS: set = set()
-_PROFILES: Dict[str, Dict[str, Any]] = {}
-_LOCK = threading.Lock()
-_PEER_ROUTE_LOCK = threading.RLock()
-_PEER_ROUTE_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="gpu-peer-route")
-_PEER_ROUTE_CACHE: Dict[tuple, Dict[str, Any]] = {}
-# Exact Qwen4 model each peer advertised on its last successful probe, keyed by host.
-_PEER_QWEN4_MODELS: Dict[str, str] = {}
-_PEER_QWEN4_MODELS_LOCK = threading.Lock()
-_PEER_ROUTE_INFLIGHT: Dict[tuple, Any] = {}
-_PEER_ROUTE_STATS = {"cacheHits": 0, "probeDeferrals": 0, "completedProbes": 0}
-_QWEN4_ROUTE_LOCK = threading.RLock()
-_QWEN4_ROUTE_RESERVATIONS: Dict[str, list[float]] = {}
-_QWEN4_ROUTE_RESERVATION_SEC = 5.0
-_SESSION_AFFINITY: OrderedDict[str, Dict[str, Any]] = OrderedDict()
-_SESSION_AFFINITY_PERSIST_EVENT = threading.Event()
-_SESSION_AFFINITY_PERSIST_LOCK = threading.Lock()
-_SESSION_AFFINITY_TTL_SEC = 24 * 60 * 60
-_SESSION_AFFINITY_MAX_ENTRIES = 1024
-_PEER_ROUTE_CACHE_TTL_SEC = 1.0
-_PEER_ROUTE_WAIT_SEC = 0.075
-# Give a cold Qwen4 peer probe time to finish its snapshot and capacity preview.
-_QWEN4_PEER_ROUTE_WAIT_SEC = 0.75
-_QWEN4_BUSY_PEER_ROUTE_WAIT_SEC = 0.75
-_PEER_ROUTE_MAX_INFLIGHT = 128
-# Transient no-route states (peer probes still in flight) resolve as the async
-# probe lands and fills the route cache; submissions wait this long, bounded,
-# before reporting retryable instead of failing the turn outright. Keep the
-# budget below the client's 30s /submit timeout.
-_ROUTE_RETRY_BUDGET_SEC = 10.0
-_ROUTE_RETRY_INTERVAL_SEC = 0.25
-_LATENCY_LOCK = threading.Lock()
-_LATENCY_OBSERVATIONS = deque(maxlen=1024)
 
-_STARTUP_LOCK = threading.Lock()
-_STARTUP_STATUS: Dict[str, Any] = {
-  "state": "ready",
-  "ready": True,
-  "restoredJobs": 0,
-  "error": ""
-}
-_JOB_CONTEXT = threading.local()
-
-# Kept for compatibility with older imports; device locks below are the
-# execution boundary used by the current housekeeper.
-_EXECUTION_LOCK = threading.Lock()
-_SUBMISSION_LOCK = threading.Lock()
-_DISPATCH_PAUSED = False
-_RUNNING_JOB_ID: Optional[str] = None
-_RUNNING_JOB_IDS: Dict[str, set] = {}
-_RUNTIME_ACTIVITY: Dict[str, Dict[str, Any]] = {}
-_LAST_QUEUE_OVER_SOFT_CAP = False
-_NATIVE_RUNTIME_PROCESSES: Dict[str, subprocess.Popen] = {}
-_NATIVE_RUNTIME_LOCK = threading.Lock()
-_RUNTIME_PAUSED: set[str] = set()
-_RUNTIME_PAUSE_EVENTS: Dict[str, threading.Event] = {}
-_STARTED_JOB_IDS: set[str] = set()
-_RUNTIME_LIFECYCLE_LOCKS: Dict[str, threading.Lock] = {}
-_OLLAMA_MODEL_CATALOG_CACHE: Dict[str, Any] = {
-  "observedAt": 0.0,
-  "available": False,
-  "models": [],
-  "error": "not observed"
-}
-_STRATA_MODEL_CATALOG_CACHE: Dict[str, Any] = {
-  "observedAt": 0.0,
-  "available": False,
-  "models": [],
-  "error": "not observed"
-}
-_COMFYUI_MODEL_CATALOG_CACHE: Dict[str, Any] = {
-  "observedAt": 0.0,
-  "available": False,
-  "models": {},
-  "error": "not observed"
-}
-_STRATA_CACHE_METRICS_LOCK = threading.Lock()
-_STRATA_CACHE_METRICS: Dict[str, Any] = {
-  "available": False,
-  "observedAt": "",
-  "conversationCache": None,
-  "error": "not sampled"
-}
-_STRATA_STATUS_CACHE_LOCK = threading.Lock()
-_STRATA_STATUS_CACHE: Dict[str, Any] = {"observedAt": 0.0, "status": None}
-_STRATA_STATUS_CACHE_ENABLED = False
-_STRATA_STATUS_REFRESH_EVENT = threading.Event()
-_STRATA_STATUS_CACHE_TTL_SEC = 2.0
-_STRATA_STATUS_CACHE_STALE_SEC = 5.0
-_ROUTING_ESTIMATE_CACHE_LOCK = threading.Lock()
-_ROUTING_ESTIMATE_CACHE: Dict[str, Dict[str, Any]] = {}
-_ROUTING_ESTIMATE_CACHE_TTL_SEC = 5.0
-_PEER_HEALTH: Dict[str, Dict[str, Any]] = {}
-
-
-
-class PeerRequestError(RuntimeError):
-  def __init__(self, message: str, *, status_code: Optional[int] = None, retryable: bool = False) -> None:
-    super().__init__(message)
-    self.status_code = status_code
-    self.retryable = retryable
-
-
-
-class CancelledJobError(RuntimeError):
-  pass
-
-
-class RuntimePausedError(RuntimeError):
-  pass
-
-
-class RehomeRequestedError(RuntimeError):
-  pass
-
-
-def parse_job_priority(value: Any) -> int:
-  if isinstance(value, bool):
-    raise ValueError("priority must be an integer")
-  if isinstance(value, int):
-    parsed = value
-  elif isinstance(value, str) and value.strip():
-    try:
-      parsed = int(value.strip())
-    except ValueError as err:
-      raise ValueError("priority must be an integer") from err
-  else:
-    raise ValueError("priority must be an integer")
-  return max(-100_000, min(100_000, parsed))
-
-
-def job_priority(job: Dict[str, Any]) -> int:
-  try:
-    return parse_job_priority(job.get("priority", 0))
-  except ValueError:
-    return 0
-
-
-class DeviceExecutionGate:
-  """Shared/exclusive admission for one physical device."""
-
-  def __init__(self) -> None:
-    self.condition = threading.Condition()
-    self.shared = 0
-    self.shared_vram_mb = 0
-    self.exclusive = False
-    self.waiters: Dict[str, Dict[str, Any]] = {}
-    self.next_waiter_order = 0
-
-  def acquire(
-    self,
-    shared: bool,
-    vram_required_mb: int = 0,
-    can_share=None,
-    cancel_event=None,
-    pause_event=None,
-    rehome_event=None,
-    waiter_id: str = "",
-    priority: int = 0,
-    submitted_at: str = ""
-  ) -> None:
-    key = normalize_text(waiter_id) or f"thread-{threading.get_ident()}"
-    with self.condition:
-      waiter = self.waiters.get(key)
-      if waiter is None:
-        self.next_waiter_order += 1
-        waiter = {
-          "priority": int(priority),
-          "submittedAt": normalize_text(submitted_at),
-          "order": self.next_waiter_order,
-          "active": True
-        }
-        self.waiters[key] = waiter
-      else:
-        waiter["priority"] = int(priority)
-        waiter["active"] = True
-
-      def remove_waiter() -> None:
-        if self.waiters.pop(key, None) is not None:
-          self.condition.notify_all()
-
-      def is_first_waiter() -> bool:
-        if not self.waiters:
-          return False
-        first = min(
-          self.waiters.items(),
-          key=lambda item: (
-            -int(item[1].get("priority") or 0),
-            normalize_text(item[1].get("submittedAt")),
-            int(item[1].get("order") or 0),
-            item[0]
-          )
-        )[0]
-        return first == key
-
-      def can_acquire() -> bool:
-        if shared:
-          return not self.exclusive and not (
-            self.shared > 0
-            and can_share is not None
-            and not can_share(self.shared_vram_mb)
-          )
-        return not self.exclusive and not self.shared
-
-      while True:
-        if cancel_event is not None and cancel_event.is_set():
-          remove_waiter()
-          raise CancelledJobError("job cancelled while waiting for GPU capacity")
-        if pause_event is not None and pause_event.is_set():
-          remove_waiter()
-          raise RuntimePausedError("runtime dispatch paused for maintenance")
-        if rehome_event is not None and rehome_event.is_set():
-          remove_waiter()
-          raise RehomeRequestedError("job rehomed to another host while waiting for GPU capacity")
-        if is_first_waiter() and can_acquire():
-          remove_waiter()
-          if shared:
-            self.shared += 1
-            self.shared_vram_mb += max(0, int(vram_required_mb or 0))
-          else:
-            self.exclusive = True
-          self.condition.notify_all()
-          return
-        self.condition.wait(timeout=0.1)
-
-  def enqueue_waiter(self, waiter_id: str, priority: int, submitted_at: str = "") -> None:
-    key = normalize_text(waiter_id)
-    with self.condition:
-      waiter = self.waiters.get(key)
-      if waiter is None:
-        self.next_waiter_order += 1
-        self.waiters[key] = {
-          "priority": int(priority),
-          "submittedAt": normalize_text(submitted_at),
-          "order": self.next_waiter_order,
-          "active": False
-        }
-      else:
-        waiter["priority"] = int(priority)
-      self.condition.notify_all()
-
-  def update_waiter_priority(self, waiter_id: str, priority: int) -> None:
-    key = normalize_text(waiter_id)
-    with self.condition:
-      waiter = self.waiters.get(key)
-      if waiter is not None:
-        if int(priority) <= 0 and not waiter.get("active"):
-          self.waiters.pop(key, None)
-        else:
-          waiter["priority"] = int(priority)
-        self.condition.notify_all()
-
-  def remove_waiter(self, waiter_id: str) -> None:
-    key = normalize_text(waiter_id)
-    with self.condition:
-      if self.waiters.pop(key, None) is not None:
-        self.condition.notify_all()
-
-  def release(self, shared: bool, vram_required_mb: int = 0) -> None:
-    with self.condition:
-      if shared:
-        self.shared = max(0, self.shared - 1)
-        self.shared_vram_mb = max(0, self.shared_vram_mb - max(0, int(vram_required_mb or 0)))
-      else:
-        self.exclusive = False
-      self.condition.notify_all()
-
-  def try_acquire_exclusive(self) -> bool:
-    """Acquire the device only when no managed job is using it."""
-    with self.condition:
-      if self.exclusive or self.shared:
-        return False
-      self.exclusive = True
-      return True
-
-
-_EXECUTION_GATES: Dict[str, DeviceExecutionGate] = {}
+import state
+from state import (
+  _ACTIVE_FORWARDED_JOB_IDS,
+  _COMFYUI_MODEL_CATALOG_CACHE,
+  _EXECUTION_GATES,
+  _EXECUTION_LOCK,
+  _JOB_CANCEL_EVENTS,
+  _JOB_CONTEXT,
+  _JOB_REHOME_EVENTS,
+  _JOB_REHOME_TARGETS,
+  _JOB_STATUS_EVENTS,
+  _JOBS,
+  _LATENCY_GUIDELINE_STATS,
+  _LATENCY_LOCK,
+  _LATENCY_OBSERVATIONS,
+  _LOCK,
+  _NATIVE_RUNTIME_LOCK,
+  _NATIVE_RUNTIME_PROCESSES,
+  _OLLAMA_MODEL_CATALOG_CACHE,
+  _PEER_HEALTH,
+  _PEER_QWEN4_MODELS,
+  _PEER_QWEN4_MODELS_LOCK,
+  _PEER_ROUTE_CACHE,
+  _PEER_ROUTE_CACHE_TTL_SEC,
+  _PEER_ROUTE_EXECUTOR,
+  _PEER_ROUTE_INFLIGHT,
+  _PEER_ROUTE_LOCK,
+  _PEER_ROUTE_MAX_INFLIGHT,
+  _PEER_ROUTE_STATS,
+  _PEER_ROUTE_WAIT_SEC,
+  _PROFILES,
+  _QWEN4_BUSY_PEER_ROUTE_WAIT_SEC,
+  _QWEN4_PEER_ROUTE_WAIT_SEC,
+  _QWEN4_ROUTE_LOCK,
+  _QWEN4_ROUTE_RESERVATION_SEC,
+  _QWEN4_ROUTE_RESERVATIONS,
+  _ROUTE_RETRY_BUDGET_SEC,
+  _ROUTE_RETRY_INTERVAL_SEC,
+  _ROUTING_ESTIMATE_CACHE,
+  _ROUTING_ESTIMATE_CACHE_LOCK,
+  _ROUTING_ESTIMATE_CACHE_TTL_SEC,
+  _RUNNING_JOB_IDS,
+  _RUNTIME_ACTIVITY,
+  _RUNTIME_LIFECYCLE_LOCKS,
+  _RUNTIME_PAUSED,
+  _RUNTIME_PAUSE_EVENTS,
+  _SESSION_AFFINITY,
+  _SESSION_AFFINITY_MAX_ENTRIES,
+  _SESSION_AFFINITY_PERSIST_EVENT,
+  _SESSION_AFFINITY_PERSIST_LOCK,
+  _SESSION_AFFINITY_TTL_SEC,
+  _STARTED_JOB_IDS,
+  _STARTUP_LOCK,
+  _STARTUP_STATUS,
+  _STRATA_CACHE_METRICS,
+  _STRATA_CACHE_METRICS_LOCK,
+  _STRATA_MODEL_CATALOG_CACHE,
+  _STRATA_STATUS_CACHE,
+  _STRATA_STATUS_CACHE_LOCK,
+  _STRATA_STATUS_CACHE_STALE_SEC,
+  _STRATA_STATUS_CACHE_TTL_SEC,
+  _STRATA_STATUS_REFRESH_EVENT,
+  _SUBMISSION_LOCK,
+  CancelledJobError,
+  DeviceExecutionGate,
+  PeerRequestError,
+  RehomeRequestedError,
+  RuntimePausedError,
+  job_priority,
+  parse_job_priority,
+)
 
 DEFAULT_IDLE_GRACE_SECONDS = 300
 DEFAULT_IDLE_REAPER_INTERVAL_SECONDS = 30
@@ -1230,13 +1017,12 @@ def queue_metrics(observations: Optional[List[Dict[str, Any]]] = None) -> Dict[s
 
 
 def record_queue_transition(host_id: str, event: str) -> Optional[Dict[str, Any]]:
-  global _LAST_QUEUE_OVER_SOFT_CAP
   counts = local_queue_counts()
   cap = soft_queue_cap()
   over = counts["queuedCount"] > cap
   with _LOCK:
-    crossed = over and not _LAST_QUEUE_OVER_SOFT_CAP
-    _LAST_QUEUE_OVER_SOFT_CAP = over
+    crossed = over and not state._LAST_QUEUE_OVER_SOFT_CAP
+    state._LAST_QUEUE_OVER_SOFT_CAP = over
   record = {
     "schema version": 1,
     "observation id": str(uuid.uuid4()),
@@ -1604,7 +1390,7 @@ def queue_depth() -> int:
   running_jobs = int(counts.get("runningCount") or 0)
   with _LOCK:
     active = sum(len(job_ids) for job_ids in _RUNNING_JOB_IDS.values())
-    if _RUNNING_JOB_ID and not active:
+    if state._RUNNING_JOB_ID and not active:
       active = 1
   return queued + max(running_jobs, active)
 
@@ -1863,7 +1649,7 @@ def queue_view() -> Dict[str, Any]:
   cap = soft_queue_cap()
   local_queued = local_counts["queuedCount"]
   with _LOCK:
-    dispatch_paused = _DISPATCH_PAUSED
+    dispatch_paused = state._DISPATCH_PAUSED
   return {
     "queueDepth": queue_depth(),
     "queuedCount": sum(1 for job in jobs if job.get("status") == "queued"),
@@ -1880,15 +1666,14 @@ def queue_view() -> Dict[str, Any]:
 
 
 def set_dispatch_paused(paused: bool) -> Dict[str, Any]:
-  global _DISPATCH_PAUSED
   with _LOCK:
-    _DISPATCH_PAUSED = bool(paused)
+    state._DISPATCH_PAUSED = bool(paused)
   return queue_view()
 
 
 def dispatch_paused() -> bool:
   with _LOCK:
-    return _DISPATCH_PAUSED
+    return state._DISPATCH_PAUSED
 
 
 def wait_for_dispatch_resume(cancel_event: threading.Event) -> None:
@@ -8177,14 +7962,14 @@ def request_strata_status() -> Dict[str, Any]:
   now = time.monotonic()
   cached_status = None
   cached_age = float("inf")
-  if _STRATA_STATUS_CACHE_ENABLED:
+  if state._STRATA_STATUS_CACHE_ENABLED:
     with _STRATA_STATUS_CACHE_LOCK:
       cached_status = _STRATA_STATUS_CACHE.get("status")
       observed_at = float(_STRATA_STATUS_CACHE.get("observedAt") or 0)
       cached_age = max(0.0, now - observed_at) if observed_at else float("inf")
   if isinstance(cache, dict) and "result" not in cache:
     if (
-      _STRATA_STATUS_CACHE_ENABLED
+      state._STRATA_STATUS_CACHE_ENABLED
       and isinstance(cached_status, dict)
       and cached_age <= _STRATA_STATUS_CACHE_TTL_SEC
       and cached_status.get("loaded") is True
@@ -8200,7 +7985,7 @@ def request_strata_status() -> Dict[str, Any]:
       except Exception as err:
         cache["result"] = (None, err)
   elif not isinstance(cache, dict):
-    if _STRATA_STATUS_CACHE_ENABLED and isinstance(cached_status, dict):
+    if state._STRATA_STATUS_CACHE_ENABLED and isinstance(cached_status, dict):
       if cached_age > _STRATA_STATUS_CACHE_TTL_SEC:
         _STRATA_STATUS_REFRESH_EVENT.set()
       if cached_age <= _STRATA_STATUS_CACHE_STALE_SEC:
@@ -11422,7 +11207,6 @@ def runtime_lifecycle_lock(runtime_name: str) -> threading.Lock:
 
 
 def hold_job_for_runtime_maintenance(remote_job_id: str) -> None:
-  global _RUNNING_JOB_ID
   with _LOCK:
     job = _JOBS.get(remote_job_id)
     if not job or normalize_text(job.get("status")).lower() in {"success", "fail", "cancelled"}:
@@ -11446,7 +11230,7 @@ def hold_job_for_runtime_maintenance(remote_job_id: str) -> None:
     running.discard(remote_job_id)
     if not running:
       _RUNNING_JOB_IDS.pop(device_id, None)
-    _RUNNING_JOB_ID = first_running_job_id()
+    state._RUNNING_JOB_ID = first_running_job_id()
 
 
 def pause_runtime_dispatch(runtime_name: str, timeout_seconds: float = 1800) -> Dict[str, Any]:
@@ -11499,7 +11283,6 @@ def resume_runtime_dispatch(runtime_name: str, runtime_registry: Dict[str, Dict[
 
 
 def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[str, Any]]) -> None:
-  global _RUNNING_JOB_ID
   execution_host_id = ""
   call_identity: Dict[str, str] = {}
   execution_started: Optional[float] = None
@@ -11580,7 +11363,7 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
         job = _JOBS.get(remote_job_id)
         if not job:
           return
-        if _DISPATCH_PAUSED:
+        if state._DISPATCH_PAUSED:
           pause_before_start = True
         else:
           pause_before_start = False
@@ -11608,7 +11391,7 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
             print(f"[gpu-housekeeper] refusing to run uncheckpointed job {remote_job_id}: {normalize_text(err)}", flush=True)
             return
           _RUNNING_JOB_IDS.setdefault(device_id, set()).add(remote_job_id)
-          _RUNNING_JOB_ID = remote_job_id
+          state._RUNNING_JOB_ID = remote_job_id
           runtime_name = normalize_text(job.get("runtimeName"))
           call_identity = job_call_identity(job)
           execution_host_id = normalize_text(job.get("executionHostId"))
@@ -11648,7 +11431,6 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
 
     def wait_for_capacity(_error: BaseException) -> None:
       nonlocal gate_held, last_capacity_reaper_check
-      global _RUNNING_JOB_ID
       if pause_event.is_set():
         raise RuntimePausedError("runtime dispatch paused for maintenance")
       if cancel_event.is_set():
@@ -11673,7 +11455,7 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
           _RUNNING_JOB_IDS.get(device_id, set()).discard(remote_job_id)
           if not _RUNNING_JOB_IDS.get(device_id):
             _RUNNING_JOB_IDS.pop(device_id, None)
-          _RUNNING_JOB_ID = first_running_job_id()
+          state._RUNNING_JOB_ID = first_running_job_id()
           record_transition = True
         else:
           record_transition = False
@@ -11732,7 +11514,7 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
               current = _JOBS.get(remote_job_id)
               if not current:
                 raise RuntimeError(f"job disappeared while resuming capacity check: {remote_job_id}")
-              if _DISPATCH_PAUSED:
+              if state._DISPATCH_PAUSED:
                 pause_before_capacity_check = True
               else:
                 pause_before_capacity_check = False
@@ -11751,7 +11533,7 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
                     f"could not checkpoint resumed capacity check for {remote_job_id}: {normalize_text(persist_error)}"
                   ) from persist_error
                 _RUNNING_JOB_IDS.setdefault(device_id, set()).add(remote_job_id)
-                _RUNNING_JOB_ID = remote_job_id
+                state._RUNNING_JOB_ID = remote_job_id
             if not pause_before_capacity_check:
               break
             gate.release(shared, vram_required_mb)
@@ -11759,7 +11541,6 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
 
     def capacity_ready() -> None:
       nonlocal execution_started
-      global _RUNNING_JOB_ID
       if pause_event.is_set():
         raise RuntimePausedError("runtime dispatch paused for maintenance")
       with _LOCK:
@@ -11781,7 +11562,7 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
             f"could not checkpoint GPU execution for {remote_job_id}: {normalize_text(persist_error)}"
           ) from persist_error
         _RUNNING_JOB_IDS.setdefault(device_id, set()).add(remote_job_id)
-        _RUNNING_JOB_ID = remote_job_id
+        state._RUNNING_JOB_ID = remote_job_id
       record_queue_transition(execution_host_id, "started")
       execution_started = time.monotonic()
 
@@ -11879,7 +11660,7 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
         running_on_device.discard(remote_job_id)
         if not running_on_device:
           _RUNNING_JOB_IDS.pop(device_id, None)
-        _RUNNING_JOB_ID = first_running_job_id()
+        state._RUNNING_JOB_ID = first_running_job_id()
         if execution_started is not None and outcome in {"success", "fail", "cancelled"}:
           current = _JOBS.get(remote_job_id)
           if current:
@@ -12770,8 +12551,7 @@ def main() -> None:
             refresh_strata_runtime_status_once(Handler.runtime_registry)
           except Exception as err:
             print(f"[gpu-housekeeper] initial Strata status poll failed: {normalize_text(err)}", flush=True)
-          global _STRATA_STATUS_CACHE_ENABLED
-          _STRATA_STATUS_CACHE_ENABLED = True
+          state._STRATA_STATUS_CACHE_ENABLED = True
           threading.Thread(
             target=strata_runtime_status_cache_loop,
             args=(Handler.runtime_registry,),

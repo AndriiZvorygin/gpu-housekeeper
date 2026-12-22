@@ -2498,7 +2498,7 @@ class HousekeeperOllamaTests(unittest.TestCase):
       server.execute_job = original_execute_job
       server._JOBS.clear()
       server._RUNNING_JOB_IDS.clear()
-      server._RUNNING_JOB_ID = None
+      server.state._RUNNING_JOB_ID = None
 
   def test_same_device_overlap_requires_concurrency_safe_runtime(self):
     server._JOBS["safe-running"] = {
@@ -2584,7 +2584,7 @@ class HousekeeperOllamaTests(unittest.TestCase):
       server.parse_nvidia_smi = original_parse_nvidia_smi
       server._JOBS.clear()
       server._RUNNING_JOB_IDS.clear()
-      server._RUNNING_JOB_ID = None
+      server.state._RUNNING_JOB_ID = None
 
   def test_custom_runtime_registry_parses_concurrency_safely(self):
     original_registry = os.environ.get("GPU_HOUSEKEEPER_RUNTIME_REGISTRY")
@@ -6136,7 +6136,7 @@ class HousekeeperFederationTests(unittest.TestCase):
       server.execute_job = original_execute_job
       server._JOBS.clear()
       server._RUNNING_JOB_IDS.clear()
-      server._RUNNING_JOB_ID = None
+      server.state._RUNNING_JOB_ID = None
 
     self.assertEqual(completed, "success")
     self.assertEqual(estimate["sampleCount"], 1)
@@ -6149,8 +6149,8 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertGreater(timings["runtimeMs"], 0)
 
   def test_soft_queue_cap_is_observational_and_queue_metrics_are_event_sampled(self):
-    original_over = server._LAST_QUEUE_OVER_SOFT_CAP
-    server._LAST_QUEUE_OVER_SOFT_CAP = False
+    original_over = server.state._LAST_QUEUE_OVER_SOFT_CAP
+    server.state._LAST_QUEUE_OVER_SOFT_CAP = False
     with tempfile.TemporaryDirectory() as observation_dir, patch.dict(os.environ, {
       "GPU_HOUSEKEEPER_PYA_DIR": observation_dir,
       "GPU_HOUSEKEEPER_SOFT_QUEUE_CAP": "1"
@@ -6167,7 +6167,7 @@ class HousekeeperFederationTests(unittest.TestCase):
       view = server.queue_view()
       samples = server.queue_observations()
 
-    server._LAST_QUEUE_OVER_SOFT_CAP = original_over
+    server.state._LAST_QUEUE_OVER_SOFT_CAP = original_over
     self.assertTrue(all(item["accepted"] for item in accepted))
     self.assertEqual(view["localQueuedCount"], 3)
     self.assertEqual(view["softQueueCap"], 1)
@@ -7084,10 +7084,10 @@ class HousekeeperVliwRuntimeMaintenanceTests(unittest.TestCase):
 class HousekeeperLatencyAndAffinityTests(unittest.TestCase):
   def setUp(self):
     self.original_pya_dir = os.environ.get("GPU_HOUSEKEEPER_PYA_DIR")
-    self.original_strata_status_cache_enabled = server._STRATA_STATUS_CACHE_ENABLED
+    self.original_strata_status_cache_enabled = server.state._STRATA_STATUS_CACHE_ENABLED
     self.temp_dir = tempfile.TemporaryDirectory(prefix="gpu-housekeeper-affinity-")
     os.environ["GPU_HOUSEKEEPER_PYA_DIR"] = self.temp_dir.name
-    server._STRATA_STATUS_CACHE_ENABLED = False
+    server.state._STRATA_STATUS_CACHE_ENABLED = False
     with server._STRATA_STATUS_CACHE_LOCK:
       server._STRATA_STATUS_CACHE.update({"observedAt": 0.0, "status": None})
     server._JOBS.clear()
@@ -7120,7 +7120,7 @@ class HousekeeperLatencyAndAffinityTests(unittest.TestCase):
       server._QWEN4_ROUTE_RESERVATIONS.clear()
     server._PEER_ROUTE_STATS.update({"cacheHits": 0, "probeDeferrals": 0, "completedProbes": 0})
     server._LATENCY_OBSERVATIONS.clear()
-    server._STRATA_STATUS_CACHE_ENABLED = self.original_strata_status_cache_enabled
+    server.state._STRATA_STATUS_CACHE_ENABLED = self.original_strata_status_cache_enabled
     server._STRATA_STATUS_REFRESH_EVENT.clear()
     with server._STRATA_CACHE_METRICS_LOCK:
       server._STRATA_CACHE_METRICS.update({
@@ -7153,9 +7153,9 @@ class HousekeeperLatencyAndAffinityTests(unittest.TestCase):
       server.session_affinity_id({**payload, "sessionAffinityKey": "x" * 2049})
 
   def test_qwen4_queue_depth_counts_waiting_and_running_local_jobs(self):
-    previous_running_id = server._RUNNING_JOB_ID
+    previous_running_id = server.state._RUNNING_JOB_ID
     previous_running_ids = {key: set(value) for key, value in server._RUNNING_JOB_IDS.items()}
-    server._RUNNING_JOB_ID = None
+    server.state._RUNNING_JOB_ID = None
     server._RUNNING_JOB_IDS.clear()
     server._JOBS.update({
       "queued-local-1": {"status": "queued", "forwarded": False},
@@ -7167,7 +7167,7 @@ class HousekeeperLatencyAndAffinityTests(unittest.TestCase):
     finally:
       server._RUNNING_JOB_IDS.clear()
       server._RUNNING_JOB_IDS.update(previous_running_ids)
-      server._RUNNING_JOB_ID = previous_running_id
+      server.state._RUNNING_JOB_ID = previous_running_id
 
   def test_session_affinity_remembers_host_and_expires_old_entries(self):
     server.remember_session_affinity("a" * 64, "SWAC")
@@ -7829,7 +7829,7 @@ class HousekeeperLatencyAndAffinityTests(unittest.TestCase):
     status = {"service": "strata", "loaded": True, "context": {"max_positions": 262144}}
     with server._STRATA_STATUS_CACHE_LOCK:
       server._STRATA_STATUS_CACHE.update({"observedAt": time.monotonic(), "status": status})
-    server._STRATA_STATUS_CACHE_ENABLED = True
+    server.state._STRATA_STATUS_CACHE_ENABLED = True
     server._JOB_CONTEXT.strata_status_cache = {}
     try:
       with patch.object(server, "request_strata_json") as request:
