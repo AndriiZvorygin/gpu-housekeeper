@@ -12,6 +12,33 @@ hardcoded. The built-in default registry covers Ollama, ComfyUI, Katago,
 Hugging Face, the PyAC VLIW runtime, llama.cpp, and Strata; override it
 with `GPU_HOUSEKEEPER_RUNTIME_REGISTRY` for your own runtimes.
 
+## Who it's for
+
+- **People running local models across more than one GPU host.** The
+  entry Housekeeper queues work and forwards it to the idle or fastest
+  peer, so a second host is capacity, not a second manual job queue.
+- **Agents and automation that submit GPU work programmatically.** One
+  HTTP API (`/submit`, `/job/...`, `/v1`) instead of remembering which
+  container is up, which model is loaded, and whether the GPU has room.
+- **Operators of several runtime kinds on one GPU.** Ollama, llama.cpp,
+  ComfyUI, and others share one admission decision instead of fighting
+  over VRAM independently.
+
+## Why it helps
+
+- **Admission before execution.** A job is only started when the
+  estimated VRAM (model size, context, and runtime overhead) fits what
+  the device actually reports free — oversubscription is rejected at
+  submit time instead of crashing a resident model mid-run.
+- **One queue, best host.** The `llm` pool picks by expected completion
+  time (load time plus call time scaled by queue depth), using measured
+  throughput once a route has three successful samples.
+- **Runtimes managed for you.** The Housekeeper starts, stops, and
+  restarts registered containers and keeps warm models loaded, so a
+  client never has to babysit container state.
+- **No extra model calls.** Admission, routing, and pruning decisions
+  are deterministic — the Housekeeper itself makes no inference calls.
+
 ## Quick start (single host)
 
 Requirements: Docker with NVIDIA GPU support, and Docker runtime
@@ -70,6 +97,28 @@ to start; everything else has a built-in default. The most useful knobs:
 - `POST /cancel`, `POST /prioritize` — job control.
 - `POST /maintenance/drain` / `/maintenance/resume` — pause/resume dispatch
   (loopback only).
+
+## Measured behavior
+
+Admission estimates are calibrated against live GPU readings, not
+guessed. Reference measurements from the author's fleet for one Ollama
+model (Qwen 3.5 9B Q4_K_M, same digest on both hosts), read from
+`nvidia-smi --query-compute-apps`:
+
+| GPU | Context | Measured `llama-server` VRAM | Admission estimate | Headroom |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 3060, 12 GiB | 4,096 | 6,448 MiB | 7,334 MiB | 13.7% above measured |
+| RTX 3090, 24 GiB | 32,768 | 7,656 MiB | 8,454 MiB | 10.4% above measured |
+
+The estimate formula is `ceil(model_size_MiB * 1.10 + 256 +
+ceil(context_tokens / 4096) * 160)`. These are two data points for one
+model family, not a universal guarantee — measure your own model with
+`GET /snapshot` before trusting the estimate for a new quantization.
+
+Throughput is measured by the Housekeeper itself: after three successful
+samples on a route, pool selection uses measured tokens/second instead
+of configured priors. Until then it uses priors or expected-latency
+estimates, so early routing is approximate by design.
 
 ## Tests
 
