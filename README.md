@@ -123,12 +123,16 @@ publish it to the public internet.
 An agent should not need to learn this API. Start with `/v1` and model
 `llm` — it is a normal OpenAI chat request, and the Housekeeper picks the
 best model and host. Copy-paste payloads are in `examples/` (`chat-llm.json`,
-`chat-glimmer.json`, `submit-llm-chat.json`, `submit-comfyui-draw.json`).
-For images, `comfyui-draw` accepts a simple prompt spec
-(`positive`, `width`, `height`, `steps`, `seed`) that the Housekeeper
-expands into a graph from `service/comfyui_templates/t2i.json` (override
-with `GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE`); a full API-format graph
-still works. The full agent-facing contract — when to use the raw
+`chat-glimmer.json`, `submit-llm-chat.json`, `submit-comfyui-draw.json`,
+`submit-comfyui-say.json`, `submit-comfyui-hear.json`). ComfyUI kinds
+accept simple prompt specs expanded from operator templates: `comfyui-draw`
+(`positive`, `width`, `height`, `steps`, `seed`) from
+`service/comfyui_templates/t2i.json`
+(`GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE`), `comfyui-say` (`text`,
+`instruct` for tone/style, `voice`, …) from
+`GPU_HOUSEKEEPER_COMFYUI_TTS_TEMPLATE`, and `comfyui-hear` (empty spec
+plus `audioInput`) from `GPU_HOUSEKEEPER_COMFYUI_STT_TEMPLATE`. Full
+API-format graphs still work for every kind. The full agent-facing contract — when to use the raw
 `/submit` API, how to poll, and what every error means — is
 [docs/agent-guide.md](docs/agent-guide.md). In DSH, the
 `pyash-gpu-housekeeper` plugin exposes the same models as a dropdown and

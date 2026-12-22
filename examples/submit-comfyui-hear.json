@@ -1,0 +1,14 @@
+{
+  "handleId": "hear-1",
+  "runtimeName": "comfyui",
+  "profileName": "comfyui-hear",
+  "jobSpec": {
+    "kind": "comfyui-hear",
+    "prompt": {},
+    "audioInput": {
+      "filename": "meeting.opus",
+      "contentType": "audio/ogg",
+      "dataBase64": "<base64 of the audio bytes>"
+    }
+  }
+}

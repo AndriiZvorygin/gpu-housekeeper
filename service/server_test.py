@@ -8594,7 +8594,7 @@ class HousekeeperComfyuiModelPlacementTests(unittest.TestCase):
         graph = server.build_comfyui_prompt_from_spec({
           "positive": "a red kite in the sky",
           "width": 768, "height": 432, "steps": 8, "seed": 42, "cfg": 3.5
-        })
+        }, "comfyui-draw")
     self.assertEqual(graph["3"]["inputs"]["text"], "a red kite in the sky")
     self.assertEqual(graph["4"]["inputs"]["width"], 768)
     self.assertEqual(graph["4"]["inputs"]["height"], 432)
@@ -8610,17 +8610,21 @@ class HousekeeperComfyuiModelPlacementTests(unittest.TestCase):
     with tempfile.TemporaryDirectory() as directory:
       template = self._fixture_t2i_template(directory)
       with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE": template}):
-        graph = server.normalize_comfyui_prompt({"prompt": {"positive": "a lantern", "width": 640}})
+        graph = server.normalize_comfyui_prompt({"kind": "comfyui-draw", "prompt": {"positive": "a lantern", "width": 640}})
     self.assertEqual(graph["3"]["inputs"]["text"], "a lantern")
     self.assertEqual(graph["4"]["inputs"]["width"], 640)
     self.assertEqual(graph["4"]["inputs"]["height"], 512)
 
   def test_simple_comfyui_prompt_detection_and_positive_required(self):
-    self.assertTrue(server.is_simple_comfyui_prompt({"positive": "x"}))
-    self.assertFalse(server.is_simple_comfyui_prompt({"1": {"class_type": "UNETLoader", "inputs": {}}}))
-    self.assertFalse(server.is_simple_comfyui_prompt({"positive": ""}))
+    self.assertTrue(server.is_simple_comfyui_prompt({"positive": "x"}, "comfyui-draw"))
+    self.assertFalse(server.is_simple_comfyui_prompt({"1": {"class_type": "UNETLoader", "inputs": {}}}, "comfyui-draw"))
+    self.assertFalse(server.is_simple_comfyui_prompt({"positive": ""}, "comfyui-draw"))
+    self.assertFalse(server.is_simple_comfyui_prompt({"positive": "x"}, "comfyui-prompt"))
+    self.assertTrue(server.is_simple_comfyui_prompt({}, "comfyui-hear"))
+    self.assertTrue(server.is_simple_comfyui_prompt({"text": "hello"}, "comfyui-say"))
+    self.assertFalse(server.is_simple_comfyui_prompt({"text": ""}, "comfyui-say"))
     with self.assertRaisesRegex(RuntimeError, "positive"):
-      server.build_comfyui_prompt_from_spec({"positive": ""})
+      server.build_comfyui_prompt_from_spec({"positive": ""}, "comfyui-draw")
 
   def test_comfyui_required_model_requests_resolves_simple_spec(self):
     with tempfile.TemporaryDirectory() as directory:
@@ -8635,7 +8639,47 @@ class HousekeeperComfyuiModelPlacementTests(unittest.TestCase):
   def test_simple_comfyui_prompt_missing_template_errors(self):
     with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE": "/nonexistent/t2i.json"}):
       with self.assertRaisesRegex(RuntimeError, "GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE"):
-        server.build_comfyui_prompt_from_spec({"positive": "a lantern"})
+        server.build_comfyui_prompt_from_spec({"positive": "a lantern"}, "comfyui-draw")
+
+  def _fixture_tts_template(self, directory):
+    path = pathlib.Path(directory) / "tts.json"
+    path.write_text(json.dumps({
+      "18": {"class_type": "Qwen3TTSScriptProcessor", "inputs": {"script": "placeholder", "default_instruct": ""}},
+      "21": {"class_type": "Qwen3TTSLoader", "inputs": {"model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base", "voice": "default"}},
+      "19": {"class_type": "Qwen3TTSRoleBank", "inputs": {"role": ["18", 0]}}
+    }))
+    return str(path)
+
+  def test_say_spec_substitutes_script_instruct_and_voice(self):
+    with tempfile.TemporaryDirectory() as directory:
+      template = self._fixture_tts_template(directory)
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMFYUI_TTS_TEMPLATE": template}):
+        graph = server.build_comfyui_prompt_from_spec(
+          {"text": "Hello, world.", "instruct": "cheerful, bright tone", "voice": "andrii"},
+          "comfyui-say",
+        )
+    self.assertEqual(graph["18"]["inputs"]["script"], "Hello, world.")
+    self.assertEqual(graph["18"]["inputs"]["default_instruct"], "cheerful, bright tone")
+    self.assertEqual(graph["21"]["inputs"]["voice"], "andrii")
+    # Linked inputs stay wired.
+    self.assertEqual(graph["19"]["inputs"]["role"], ["18", 0])
+
+  def test_say_spec_requires_text(self):
+    with self.assertRaisesRegex(RuntimeError, "text"):
+      server.build_comfyui_prompt_from_spec({"instruct": "sad"}, "comfyui-say")
+
+  def test_hear_spec_expands_to_template_and_audio_path_detects(self):
+    with tempfile.TemporaryDirectory() as directory:
+      path = pathlib.Path(directory) / "stt.json"
+      path.write_text(json.dumps({
+        "4": {"class_type": "LoadAudio", "inputs": {"audio": ""}},
+        "2": {"class_type": "Qwen3ASR", "inputs": {"audio": ["4", 0]}}
+      }))
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMFYUI_STT_TEMPLATE": str(path)}):
+        graph = server.build_comfyui_prompt_from_spec({}, "comfyui-hear")
+    self.assertEqual(graph["4"]["inputs"]["audio"], "")
+    self.assertEqual(server.comfyui_audio_input_path(graph), "4.inputs.audio")
+    self.assertEqual(server.comfyui_audio_input_path({"1": {"class_type": "LoadAudio", "inputs": {}}, "2": {"class_type": "LoadAudio", "inputs": {}}}), "")
 
   def test_comfyui_missing_models_flags_only_absent_files(self):
     catalog = {"available": True, "models": {

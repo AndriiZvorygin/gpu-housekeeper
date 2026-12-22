@@ -10589,36 +10589,56 @@ def execute_huggingface_job(job: Dict[str, Any], runtime_registry: Dict[str, Dic
   return result
 
 
-def is_simple_comfyui_prompt(prompt: Any) -> bool:
-  """A flat prompt spec (positive/negative/size/...) rather than a graph.
+COMFYUI_SPEC_TEMPLATES: Dict[str, tuple[str, str]] = {
+  # job kind -> (env override, shipped default filename)
+  "comfyui-draw": ("GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE", "t2i.json"),
+  "comfyui-say": ("GPU_HOUSEKEEPER_COMFYUI_TTS_TEMPLATE", "tts.json"),
+  "comfyui-hear": ("GPU_HOUSEKEEPER_COMFYUI_STT_TEMPLATE", "stt.json"),
+}
 
-  A ComfyUI API graph has node-shaped values (dicts with `class_type`); a
-  spec is flat and carries a `positive` prompt string.
+
+def is_simple_comfyui_prompt(prompt: Any, kind: str = "") -> bool:
+  """A flat prompt spec rather than a ComfyUI API graph.
+
+  A graph has node-shaped values (dicts with `class_type`); a spec is flat
+  and carries the kind's required field: `positive` for draw, `text` for
+  say, and nothing required for hear (the audio arrives via audioInput).
+  `comfyui-prompt` jobs always take a full graph.
   """
-  if not isinstance(prompt, dict) or not prompt:
+  if not isinstance(prompt, dict):
     return False
-  if not normalize_text(prompt.get("positive")):
+  # A graph maps node ids to node dicts; a spec only carries scalar values.
+  if any(isinstance(value, dict) for value in prompt.values()):
     return False
-  return not any(isinstance(value, dict) and "class_type" in value for value in prompt.values())
+  kind = normalize_text(kind).lower()
+  if kind == "comfyui-draw":
+    return bool(normalize_text(prompt.get("positive")))
+  if kind == "comfyui-say":
+    return bool(normalize_text(prompt.get("text")))
+  if kind == "comfyui-hear":
+    return True
+  return False
 
 
-def comfyui_t2i_template_path() -> str:
-  return normalize_text(os.environ.get("GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE")) or str(
-    Path(__file__).resolve().parent / "comfyui_templates" / "t2i.json"
+def comfyui_template_path(kind: str) -> str:
+  env_name, default_file = COMFYUI_SPEC_TEMPLATES[normalize_text(kind).lower()]
+  return normalize_text(os.environ.get(env_name)) or str(
+    Path(__file__).resolve().parent / "comfyui_templates" / default_file
   )
 
 
-def load_comfyui_t2i_template() -> Dict[str, Any]:
-  path = comfyui_t2i_template_path()
+def load_comfyui_template(kind: str) -> Dict[str, Any]:
+  env_name, _default_file = COMFYUI_SPEC_TEMPLATES[normalize_text(kind).lower()]
+  path = comfyui_template_path(kind)
   try:
     template = json.loads(Path(path).read_text(encoding="utf-8"))
   except (OSError, ValueError) as err:
     raise RuntimeError(
-      f"comfyui-draw prompt spec needs a t2i template at {path} "
-      f"(set GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE): {normalize_text(err)}"
+      f"{kind} prompt spec needs a template at {path} "
+      f"(set {env_name} to a ComfyUI API-format graph): {normalize_text(err)}"
     ) from err
   if not isinstance(template, dict) or not template:
-    raise RuntimeError(f"comfyui t2i template at {path} must be a non-empty graph map")
+    raise RuntimeError(f"{kind} template at {path} must be a non-empty graph map")
   return template
 
 
@@ -10629,17 +10649,26 @@ def _set_literal(node_inputs: Dict[str, Any], key: str, value: Any) -> None:
   node_inputs[key] = value
 
 
-def build_comfyui_prompt_from_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
-  """Build a ComfyUI API graph from a simple prompt spec using the template.
+def _set_first_literal(graph: Dict[str, Any], input_names: List[str], value: Any) -> bool:
+  """Set the first literal input matching any of input_names; False if none."""
+  for node in graph.values():
+    if not isinstance(node, dict):
+      continue
+    inputs = node.get("inputs")
+    if not isinstance(inputs, dict):
+      continue
+    for name in input_names:
+      if name in inputs and not isinstance(inputs[name], list):
+        inputs[name] = value
+        return True
+  return False
 
-  Substitutes positive/negative text, width, height, and KSampler fields
-  into literal inputs of the matching node types; linked inputs are left
-  wired. The template carries the operator's model names.
-  """
+
+def _build_draw_graph(spec: Dict[str, Any]) -> Dict[str, Any]:
   positive = normalize_text(spec.get("positive"))
   if not positive:
     raise RuntimeError("comfyui prompt spec requires a non-empty 'positive' prompt")
-  graph = copy.deepcopy(load_comfyui_t2i_template())
+  graph = copy.deepcopy(load_comfyui_template("comfyui-draw"))
   clip_nodes: List[Dict[str, Any]] = []
   for node in graph.values():
     if not isinstance(node, dict):
@@ -10677,11 +10706,55 @@ def build_comfyui_prompt_from_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
         if key in spec:
           _set_literal(inputs, key, normalize_text(spec[key]))
   if not clip_nodes:
-    raise RuntimeError("comfyui t2i template has no CLIPTextEncode node to receive the prompt")
+    raise RuntimeError("comfyui-draw template has no CLIPTextEncode node to receive the prompt")
   _set_literal(clip_nodes[0], "text", positive)
   if len(clip_nodes) > 1 and normalize_text(spec.get("negative")):
     _set_literal(clip_nodes[1], "text", normalize_text(spec.get("negative")))
   return graph
+
+
+def _build_say_graph(spec: Dict[str, Any]) -> Dict[str, Any]:
+  text = normalize_text(spec.get("text"))
+  if not text:
+    raise RuntimeError("comfyui-say prompt spec requires a non-empty 'text' field")
+  graph = copy.deepcopy(load_comfyui_template("comfyui-say"))
+  # Script text and tone/style instruction use different input names
+  # across TTS nodes (e.g. `script`/`default_instruct` on Qwen3-TTS).
+  if not _set_first_literal(graph, ["text", "script"], text):
+    raise RuntimeError("comfyui-say template has no literal 'text'/'script' input to receive the script")
+  if normalize_text(spec.get("instruct")):
+    _set_first_literal(graph, ["instruct", "default_instruct"], normalize_text(spec.get("instruct")))
+  for key, value in spec.items():
+    if key in {"text", "instruct"}:
+      continue
+    _set_first_literal(graph, [key], value)
+  return graph
+
+
+def build_comfyui_prompt_from_spec(spec: Dict[str, Any], kind: str = "") -> Dict[str, Any]:
+  """Build a ComfyUI API graph from a simple prompt spec using the template.
+
+  The template carries the operator's model and voice names; linked
+  inputs stay wired. `comfyui-hear` specs expand to the template as-is
+  (the audio is injected by audioInput handling at execution).
+  """
+  kind = normalize_text(kind).lower()
+  if kind == "comfyui-draw":
+    return _build_draw_graph(spec)
+  if kind == "comfyui-say":
+    return _build_say_graph(spec)
+  if kind == "comfyui-hear":
+    return copy.deepcopy(load_comfyui_template("comfyui-hear"))
+  raise RuntimeError(f"comfyui prompt specs are not supported for kind {kind or 'missing'}")
+
+
+def comfyui_audio_input_path(prompt: Dict[str, Any]) -> str:
+  """`{nodeId}.inputs.audio` for the unique LoadAudio node, else ""."""
+  matches = [
+    node_id for node_id, node in prompt.items()
+    if isinstance(node, dict) and normalize_text(node.get("class_type")) == "LoadAudio"
+  ]
+  return f"{matches[0]}.inputs.audio" if len(matches) == 1 else ""
 
 
 def comfyui_resolved_prompt(job_spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -10689,9 +10762,9 @@ def comfyui_resolved_prompt(job_spec: Dict[str, Any]) -> Dict[str, Any]:
   prompt = job_spec.get("prompt") if isinstance(job_spec.get("prompt"), dict) else job_spec.get("workflow")
   if not isinstance(prompt, dict):
     return {}
-  if is_simple_comfyui_prompt(prompt):
+  if is_simple_comfyui_prompt(prompt, job_spec.get("kind")):
     try:
-      return build_comfyui_prompt_from_spec(prompt)
+      return build_comfyui_prompt_from_spec(prompt, job_spec.get("kind"))
     except RuntimeError:
       return {}
   return prompt
@@ -10701,8 +10774,8 @@ def normalize_comfyui_prompt(job_spec: Dict[str, Any]) -> Dict[str, Any]:
   prompt = job_spec.get("prompt") if isinstance(job_spec.get("prompt"), dict) else job_spec.get("workflow")
   if not isinstance(prompt, dict):
     raise RuntimeError("comfyui prompt is required")
-  if is_simple_comfyui_prompt(prompt):
-    return build_comfyui_prompt_from_spec(prompt)
+  if is_simple_comfyui_prompt(prompt, job_spec.get("kind")):
+    return build_comfyui_prompt_from_spec(prompt, job_spec.get("kind"))
   return prompt
 
 
@@ -10853,6 +10926,13 @@ def execute_comfyui_job_once(job: Dict[str, Any], runtime_registry: Dict[str, Di
     if kind != "comfyui-hear":
       raise RuntimeError("comfyui audioInput is only supported for comfyui-hear")
     prompt_path = normalize_text(audio_input.get("promptPath")) if isinstance(audio_input, dict) else ""
+    if not prompt_path:
+      prompt_path = comfyui_audio_input_path(prompt)
+    if not prompt_path:
+      raise RuntimeError(
+        "comfyui-hear needs audioInput.promptPath (for example '4.inputs.audio'), "
+        "or a graph with exactly one LoadAudio node to auto-detect it"
+      )
     uploaded_audio = upload_comfyui_audio(audio_input)
     set_nested_value(prompt, prompt_path, uploaded_audio)
   client_id = normalize_text(job_spec.get("clientId")) or f"pyash-{uuid.uuid4().hex[:12]}"

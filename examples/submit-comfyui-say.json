@@ -1,0 +1,13 @@
+{
+  "handleId": "say-1",
+  "runtimeName": "comfyui",
+  "profileName": "comfyui-say",
+  "jobSpec": {
+    "kind": "comfyui-say",
+    "prompt": {
+      "text": "Welcome back to the show.",
+      "instruct": "cheerful, bright tone",
+      "voice": "andrii"
+    }
+  }
+}

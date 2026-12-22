@@ -91,6 +91,57 @@ Rules that matter:
 | Job stuck on `queued` | Waiting for VRAM or a peer | Wait. The queue is fair; resubmitting only duplicates work |
 | Job `fail` | Runtime error | Read `error`/`message`; if it says the model does not fit, pick a smaller model or use `llm` |
 
+## Speech with ComfyUI: `comfyui-say` and `comfyui-hear`
+
+TTS and STT also go through `/submit`. Both take a simple prompt spec
+expanded from an operator template (`GPU_HOUSEKEEPER_COMFYUI_TTS_TEMPLATE`
+/ `GPU_HOUSEKEEPER_COMFYUI_STT_TEMPLATE`, API-format graphs exported
+from ComfyUI). A full graph works too, as with draw.
+
+**Say (text to speech)** — `text` is the script, `instruct` is the
+tone/style instruction (for example `"cheerful, bright tone"` or
+`"calm, slow narration"`), and other literal template inputs are set by
+matching spec key (`voice`, `language`, …):
+
+```json
+{
+  "handleId": "say-1",
+  "runtimeName": "comfyui",
+  "profileName": "comfyui-say",
+  "jobSpec": {
+    "kind": "comfyui-say",
+    "prompt": {
+      "text": "Welcome back to the show.",
+      "instruct": "cheerful, bright tone",
+      "voice": "andrii"
+    }
+  }
+}
+```
+
+**Hear (speech to text)** — the prompt spec is empty (`{}`); the audio
+arrives in `audioInput` as base64. The Housekeeper uploads it and injects
+the uploaded name into the template's `LoadAudio` node (auto-detected when
+the graph has exactly one; otherwise set `audioInput.promptPath` to
+`"<nodeId>.inputs.audio"`):
+
+```json
+{
+  "handleId": "hear-1",
+  "runtimeName": "comfyui",
+  "profileName": "comfyui-hear",
+  "jobSpec": {
+    "kind": "comfyui-hear",
+    "prompt": {},
+    "audioInput": {
+      "filename": "meeting.opus",
+      "contentType": "audio/ogg",
+      "dataBase64": "<base64 of the audio bytes>"
+    }
+  }
+}
+```
+
 ## Generating an image with ComfyUI
 
 ComfyUI jobs go through `/submit` (kind `comfyui-draw`). You have two
