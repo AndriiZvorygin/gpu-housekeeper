@@ -1,0 +1,62 @@
+{
+  "scenario": "llm",
+  "model": "qwen4",
+  "jobs": 6,
+  "url": "http://localhost:18886",
+  "records": [
+    {
+      "handleId": "bench-llm-c034c2df",
+      "status": "success",
+      "wallMs": 2622.2,
+      "queueWaitMs": null,
+      "runtimeMs": 1867.055,
+      "host": "swac",
+      "error": "completed"
+    },
+    {
+      "handleId": "bench-llm-f889a9f4",
+      "status": "success",
+      "wallMs": 48629.9,
+      "queueWaitMs": null,
+      "runtimeMs": 1884.019,
+      "host": "swac",
+      "error": "completed"
+    },
+    {
+      "handleId": "bench-llm-5eda8021",
+      "status": "success",
+      "wallMs": 1251.9,
+      "queueWaitMs": null,
+      "runtimeMs": 454.391,
+      "host": "swac",
+      "error": "completed"
+    },
+    {
+      "handleId": "bench-llm-a7ad2df4",
+      "status": "success",
+      "wallMs": 1119.5,
+      "queueWaitMs": null,
+      "runtimeMs": 377.661,
+      "host": "swac",
+      "error": "completed"
+    },
+    {
+      "handleId": "bench-llm-296b2376",
+      "status": "success",
+      "wallMs": 505.4,
+      "queueWaitMs": null,
+      "runtimeMs": 358.692,
+      "host": "swac",
+      "error": "completed"
+    },
+    {
+      "handleId": "bench-llm-1e8fe2b0",
+      "status": "success",
+      "wallMs": 495.5,
+      "queueWaitMs": null,
+      "runtimeMs": 357.234,
+      "host": "swac",
+      "error": "completed"
+    }
+  ]
+}

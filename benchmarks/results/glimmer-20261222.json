@@ -1,0 +1,35 @@
+{
+  "scenario": "glimmer",
+  "model": "qwen4",
+  "jobs": 3,
+  "url": "http://localhost:18886",
+  "records": [
+    {
+      "handleId": "bench-glimmer-f9672e2c",
+      "status": "success",
+      "wallMs": 5385.5,
+      "queueWaitMs": 191.051,
+      "runtimeMs": 5167.234,
+      "host": "mriczo",
+      "error": "completed"
+    },
+    {
+      "handleId": "bench-glimmer-2a8b2775",
+      "status": "success",
+      "wallMs": 4097.0,
+      "queueWaitMs": 111.506,
+      "runtimeMs": 3967.776,
+      "host": "mriczo",
+      "error": "completed"
+    },
+    {
+      "handleId": "bench-glimmer-08df82c3",
+      "status": "success",
+      "wallMs": 2072.4,
+      "queueWaitMs": 44.467,
+      "runtimeMs": 2010.435,
+      "host": "mriczo",
+      "error": "completed"
+    }
+  ]
+}
