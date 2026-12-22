@@ -30,6 +30,7 @@ class HousekeeperServerConfigTests(unittest.TestCase):
   def test_macos_installer_copies_local_server_imports(self):
     installer = pathlib.Path(__file__).parents[1] / "command" / "install-macos.sh"
     source = installer.read_text()
+    self.assertIn('install -m 644 "$SOURCE_STATE" "$INSTALL_DIR/state.py"', source)
     self.assertIn('install -m 644 "$SOURCE_KUBERNETES_RUNTIME" "$INSTALL_DIR/kubernetes_runtime.py"', source)
     self.assertIn('install -m 644 "$SOURCE_PYAC_WIRE" "$INSTALL_DIR/pyac_wire.py"', source)
     self.assertIn('install -m 644 "$ROOT_DIR/service/housekeeper_policy/"*.py "$INSTALL_DIR/housekeeper_policy/"', source)
@@ -258,9 +259,9 @@ class HousekeeperServerConfigTests(unittest.TestCase):
 
 class HousekeeperOpenAIEndpointTests(unittest.TestCase):
   def setUp(self):
-    self.previous_registry = server.Handler.runtime_registry
-    self.previous_host_id = server.Handler.host_id
-    server.Handler.runtime_registry = {
+    self.previous_registry = server.state.RUNTIME_REGISTRY
+    self.previous_host_id = server.state.HOST_ID
+    server.state.RUNTIME_REGISTRY = {
       "llama.cpp": {
         "runtimeName": "llama.cpp",
         "runtimeUrl": "http://llamampere-qwen4:8082",
@@ -270,7 +271,7 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
         "deviceId": "gpu0"
       }
     }
-    server.Handler.host_id = "mriczo"
+    server.state.HOST_ID = "mriczo"
     self.listener = server.create_housekeeper_server("127.0.0.1", 0)
     self.thread = threading.Thread(target=self.listener.serve_forever, daemon=True)
     self.thread.start()
@@ -280,8 +281,8 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
     self.listener.shutdown()
     self.listener.server_close()
     self.thread.join(timeout=2)
-    server.Handler.runtime_registry = self.previous_registry
-    server.Handler.host_id = self.previous_host_id
+    server.state.RUNTIME_REGISTRY = self.previous_registry
+    server.state.HOST_ID = self.previous_host_id
 
   def test_models_and_chat_completion_use_the_managed_queue(self):
     completion = {
@@ -327,7 +328,7 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
     self.assertEqual(submitted["jobSpec"]["payload"]["model"], "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF")
     self.assertFalse(submitted["jobSpec"]["payload"]["stream"])
     self.assertEqual(submitted["jobSpec"]["payload"]["temperature"], 0.2)
-    start_job.assert_called_once_with("job-openai", server.Handler.runtime_registry)
+    start_job.assert_called_once_with("job-openai", server.state.RUNTIME_REGISTRY)
     wait_job.assert_called_once_with("job-openai", timeout_ms=25000)
 
   def test_openai_aliases_route_through_pool_runtimes(self):
@@ -337,7 +338,7 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
       "model": "backend-name",
       "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]
     }
-    server.Handler.runtime_registry = {
+    server.state.RUNTIME_REGISTRY = {
       "llama.cpp": {
         "runtimeName": "llama.cpp",
         "runtimeUrl": "http://llamampere-qwen4:8082",
@@ -497,7 +498,7 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
     submit_job.assert_not_called()
 
   def test_embeddings_route_proxies_installed_ollama_model(self):
-    server.Handler.runtime_registry = {
+    server.state.RUNTIME_REGISTRY = {
       "ollama": {
         "runtimeName": "ollama",
         "runtimeMode": "native-ollama",
@@ -528,7 +529,7 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
     self.assertEqual(request_ollama.call_args.args[1]["model"], "mxbai-embed-large")
 
   def test_embeddings_route_rejects_models_missing_from_ollama_catalog(self):
-    server.Handler.runtime_registry = {
+    server.state.RUNTIME_REGISTRY = {
       "ollama": {
         "runtimeName": "ollama",
         "runtimeMode": "native-ollama",
@@ -3541,7 +3542,7 @@ class HousekeeperCapacityTests(unittest.TestCase):
       "executionHostId": "swac", "forwarded": True
     }
     server.run_docker = lambda *_args, **_kwargs: {"success": True, "stdout": "quiet"}
-    with patch.object(server.Handler, "host_id", "mriczo"):
+    with patch.object(server.state, "HOST_ID", "mriczo"):
       activity = server.observe_runtime_activity("ollama", server.DEFAULT_RUNTIME_REGISTRY["ollama"])
     self.assertEqual(activity["state"], "idle")
 
@@ -3549,7 +3550,7 @@ class HousekeeperCapacityTests(unittest.TestCase):
       "runtimeName": "ollama", "status": "running", "message": "running"
     }
     server.run_docker = lambda *_args, **_kwargs: self.fail("active execution must be checked before logs")
-    with patch.object(server.Handler, "host_id", "mriczo"):
+    with patch.object(server.state, "HOST_ID", "mriczo"):
       activity = server.observe_runtime_activity("ollama", server.DEFAULT_RUNTIME_REGISTRY["ollama"])
     self.assertEqual(activity["state"], "active")
 
@@ -4975,7 +4976,7 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.orig_capacity_plan_for_job = server.capacity_plan_for_job
     self.orig_local_execution_slot_busy = server.local_execution_slot_busy
     self.orig_persist_durable_job = server.persist_durable_job
-    self.orig_host_id = server.Handler.host_id
+    self.orig_host_id = server.state.HOST_ID
     self.orig_peer_health = {key: dict(value) for key, value in server._PEER_HEALTH.items()}
     self.orig_accept_forwarded = os.environ.get("GPU_HOUSEKEEPER_ACCEPT_FORWARDED")
     self.orig_peer_failure_limit = os.environ.get("GPU_HOUSEKEEPER_PEER_FAILURE_LIMIT")
@@ -4984,7 +4985,7 @@ class HousekeeperFederationTests(unittest.TestCase):
     server._PEER_HEALTH.clear()
     server._PEER_ROUTE_CACHE.clear()
     server._PEER_ROUTE_INFLIGHT.clear()
-    server.Handler.host_id = "mriczo"
+    server.state.HOST_ID = "mriczo"
     # Keep the federation fixtures synchronous and drive them through the same
     # capacity responses that the production async candidate cache consumes.
     def quick_candidate(host_id, urls, job, *, wait_seconds=None):
@@ -5013,7 +5014,7 @@ class HousekeeperFederationTests(unittest.TestCase):
     server.capacity_plan_for_job = self.orig_capacity_plan_for_job
     server.local_execution_slot_busy = self.orig_local_execution_slot_busy
     server.persist_durable_job = self.orig_persist_durable_job
-    server.Handler.host_id = self.orig_host_id
+    server.state.HOST_ID = self.orig_host_id
     server._PEER_HEALTH.clear()
     server._PEER_HEALTH.update(self.orig_peer_health)
     if self.orig_accept_forwarded is None:
@@ -7038,14 +7039,14 @@ class HousekeeperVliwRuntimeMaintenanceTests(unittest.TestCase):
         return json.loads(response.read().decode("utf-8"))
 
     try:
-      with patch.object(server.Handler, "runtime_registry", registry), \
+      with patch.object(server.state, "RUNTIME_REGISTRY", registry), \
            patch.object(server, "runtime_action", return_value={"success": True, "status": "stopped"}) as action:
         stopped = post("/runtime/stop")
         self.assertTrue(server.runtime_pause_event("vliw").is_set())
         self.assertIn("remains held", stopped["message"])
         action.assert_called_once_with(registry, "vliw", "stopAction")
 
-      with patch.object(server.Handler, "runtime_registry", registry), \
+      with patch.object(server.state, "RUNTIME_REGISTRY", registry), \
            patch.object(server, "ensure_runtime_ready"):
         begun = post("/runtime/begin")
         self.assertEqual(begun["status"], "running")
@@ -7057,7 +7058,7 @@ class HousekeeperVliwRuntimeMaintenanceTests(unittest.TestCase):
 
   def test_idle_vliw_discharge_stops_only_service_and_reopens_dispatch(self):
     registry = {"vliw": dict(server.DEFAULT_RUNTIME_REGISTRY["vliw"])}
-    with patch.object(server.Handler, "runtime_registry", registry), \
+    with patch.object(server.state, "RUNTIME_REGISTRY", registry), \
          patch.object(server, "observe_runtime_activity", return_value={"state": "idle"}), \
          patch.object(server, "runtime_action", return_value={"success": True, "status": "stopped"}) as action:
       result = server.discharge_runtime("vliw", registry["vliw"])
@@ -7070,7 +7071,7 @@ class HousekeeperVliwRuntimeMaintenanceTests(unittest.TestCase):
   def test_idle_reaper_manages_the_vliw_service_as_its_own_runtime(self):
     registry = {"vliw": dict(server.DEFAULT_RUNTIME_REGISTRY["vliw"])}
     gate = server.DeviceExecutionGate()
-    with patch.object(server.Handler, "runtime_registry", registry), \
+    with patch.object(server.state, "RUNTIME_REGISTRY", registry), \
          patch.object(server, "observe_runtime_activity", return_value={"state": "idle"}), \
          patch.object(server, "runtime_gpu_residency", return_value={"state": "resident"}), \
          patch.object(server, "execution_gate_for", return_value=gate), \
@@ -7986,7 +7987,7 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.orig_local_capacity_wait_active = server.local_capacity_wait_active
     self.orig_forward_job_to_peer = server.forward_job_to_peer
     self.orig_persist_durable_job = server.persist_durable_job
-    self.orig_host_id = server.Handler.host_id
+    self.orig_host_id = server.state.HOST_ID
     self.orig_max_wait = os.environ.get("GPU_HOUSEKEEPER_MAX_QUEUE_WAIT_SEC")
     server._JOBS.clear()
     server._JOB_REHOME_EVENTS.clear()
@@ -7995,7 +7996,7 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
       server._LATENCY_GUIDELINE_STATS[key] = 0
     server._residence_preferences_cache["key"] = None
     server._residence_preferences_cache["value"] = {}
-    server.Handler.host_id = "mriczo"
+    server.state.HOST_ID = "mriczo"
 
   def tearDown(self):
     self.temp_dir.cleanup()
@@ -8009,7 +8010,7 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     server.local_capacity_wait_active = self.orig_local_capacity_wait_active
     server.forward_job_to_peer = self.orig_forward_job_to_peer
     server.persist_durable_job = self.orig_persist_durable_job
-    server.Handler.host_id = self.orig_host_id
+    server.state.HOST_ID = self.orig_host_id
     if self.orig_max_wait is None:
       os.environ.pop("GPU_HOUSEKEEPER_MAX_QUEUE_WAIT_SEC", None)
     else:
@@ -8315,11 +8316,11 @@ class HousekeeperQwen4HostAliasTests(unittest.TestCase):
   """`qwen4-<host>` names let a caller pin Qwen4 to one enrolled host."""
 
   def setUp(self):
-    self.orig_host_id = server.Handler.host_id
-    server.Handler.host_id = "mriczo"
+    self.orig_host_id = server.state.HOST_ID
+    server.state.HOST_ID = "mriczo"
 
   def tearDown(self):
-    server.Handler.host_id = self.orig_host_id
+    server.state.HOST_ID = self.orig_host_id
 
   def test_enrolled_host_names_are_exact_strata_models(self):
     self.assertEqual(
@@ -8360,9 +8361,9 @@ class HousekeeperQwen4HostAliasTests(unittest.TestCase):
 
   def test_snapshot_reports_pins_from_observed_peer_models(self):
     self.orig_peers = server.configured_peers
-    self.orig_registry = getattr(server.Handler, "runtime_registry", None)
+    self.orig_registry = getattr(server.state, "RUNTIME_REGISTRY", None)
     server.configured_peers = lambda: {"swac": "http://swac:18886", "macstudio": "http://mac:18886"}
-    server.Handler.runtime_registry = {
+    server.state.RUNTIME_REGISTRY = {
       "strata": {"modelAliases": {"qwen4": "qwen4-35b-a3b-ud-iq4-xs"}}
     }
     server._PEER_QWEN4_MODELS.clear()
@@ -8374,7 +8375,7 @@ class HousekeeperQwen4HostAliasTests(unittest.TestCase):
       })
     finally:
       server.configured_peers = self.orig_peers
-      server.Handler.runtime_registry = self.orig_registry
+      server.state.RUNTIME_REGISTRY = self.orig_registry
       server._PEER_QWEN4_MODELS.clear()
 
   def test_pin_to_unenrolled_host_is_refused_not_rerouted(self):
@@ -8894,20 +8895,20 @@ class HousekeeperQwen4SwiftRoutingTests(unittest.TestCase):
     self.assertEqual(job["jobSpec"]["kind"], "strata-chat")
 
   def test_disabled_local_strata_runtime_does_not_advertise_its_qwen4_alias(self):
-    previous_registry = server.Handler.runtime_registry
-    server.Handler.runtime_registry = {"llama.cpp": {"runtimeName": "llama.cpp"}}
+    previous_registry = server.state.RUNTIME_REGISTRY
+    server.state.RUNTIME_REGISTRY = {"llama.cpp": {"runtimeName": "llama.cpp"}}
     try:
       with patch.object(server, "request_strata_status", return_value={
         "status": "running", "loaded": True, "model": "qwen4-35b-a3b-ud-iq4-xs"
       }):
         self.assertEqual(server.local_qwen4_model(), "")
     finally:
-      server.Handler.runtime_registry = previous_registry
+      server.state.RUNTIME_REGISTRY = previous_registry
 
   def test_disabled_strata_model_is_not_routable_or_advertised(self):
-    previous_registry = server.Handler.runtime_registry
+    previous_registry = server.state.RUNTIME_REGISTRY
     registry = {"strata": {"runtimeName": "strata", "dischargeKind": "strata"}}
-    server.Handler.runtime_registry = registry
+    server.state.RUNTIME_REGISTRY = registry
     status = {"status": "running", "loaded": True, "model": "qwen4-35b-a3b-ud-iq4-xs"}
     job = {
       "runtimeName": "strata",
@@ -8925,7 +8926,7 @@ class HousekeeperQwen4SwiftRoutingTests(unittest.TestCase):
         route = server.local_route_state(job, registry, "mriczo")
         self.assertEqual(server.local_qwen4_model(), "")
     finally:
-      server.Handler.runtime_registry = previous_registry
+      server.state.RUNTIME_REGISTRY = previous_registry
 
     self.assertFalse(route["available"])
     self.assertIn("Strata model disabled", route["reason"])
@@ -9090,16 +9091,16 @@ class HousekeeperQwen4PoolRuntimeTests(unittest.TestCase):
 
   def setUp(self):
     self.jobs = dict(server._JOBS)
-    self.host_id = server.Handler.host_id
-    self.registry = server.Handler.runtime_registry
+    self.host_id = server.state.HOST_ID
+    self.registry = server.state.RUNTIME_REGISTRY
     server._JOBS.clear()
-    server.Handler.host_id = "mriczo"
+    server.state.HOST_ID = "mriczo"
 
   def tearDown(self):
     server._JOBS.clear()
     server._JOBS.update(self.jobs)
-    server.Handler.host_id = self.host_id
-    server.Handler.runtime_registry = self.registry
+    server.state.HOST_ID = self.host_id
+    server.state.RUNTIME_REGISTRY = self.registry
 
   def qwen4_job(self):
     return {
@@ -9563,15 +9564,15 @@ class HousekeeperGlimmerRuntimeTests(unittest.TestCase):
 
   def setUp(self):
     self.jobs = dict(server._JOBS)
-    self.host_id = server.Handler.host_id
-    self.registry = server.Handler.runtime_registry
+    self.host_id = server.state.HOST_ID
+    self.registry = server.state.RUNTIME_REGISTRY
     server._JOBS.clear()
-    server.Handler.host_id = "mriczo"
+    server.state.HOST_ID = "mriczo"
 
   def tearDown(self):
     server._JOBS.clear()
-    server.Handler.host_id = self.host_id
-    server.Handler.runtime_registry = self.registry
+    server.state.HOST_ID = self.host_id
+    server.state.RUNTIME_REGISTRY = self.registry
 
   def glimmer_entry(self):
     return {

@@ -122,6 +122,108 @@ _ROUTING_ESTIMATE_CACHE: Dict[str, Dict[str, Any]] = {}
 _ROUTING_ESTIMATE_CACHE_TTL_SEC = 5.0
 _PEER_HEALTH: Dict[str, Dict[str, Any]] = {}
 
+DEFAULT_OLLAMA_MODEL_STORE_PATH = "/root/.ollama"
+DEFAULT_OLLAMA_GPU_STARTUP_GRACE_SECONDS = 60
+DEFAULT_OLLAMA_MIN_GPU_MODEL_FRACTION = 0.99
+DEFAULT_OLLAMA_GPU_WATCHDOG_INTERVAL_SECONDS = 300
+MAX_VLIW_PACK_BYTES = 0xFFFF_FFFF
+MAX_PYAC_UPLOAD_BYTES = MAX_VLIW_PACK_BYTES + 64 * 1024 + 64
+VLIW_PACK_HEADER_BYTES = 32
+VLIW_PACK_CODELET_BYTES = 32
+OLLAMA_VRAM_DEFAULT_WEIGHT_HEADROOM = 1.20
+OLLAMA_VRAM_DEFAULT_FIXED_HEADROOM_MB = 512
+OLLAMA_VRAM_DEFAULT_PER_4K_CONTEXT_MB = 512
+OLLAMA_VRAM_NVIDIA_WEIGHT_HEADROOM = 1.10
+OLLAMA_VRAM_NVIDIA_FIXED_HEADROOM_MB = 256
+OLLAMA_VRAM_NVIDIA_PER_4K_CONTEXT_MB = 160
+OLLAMA_VRAM_CONTEXT_BASE_TOKENS = 4096
+OLLAMA_MODEL_PULL_DISK_BUFFER_RATIO = 0.25
+OLLAMA_MODEL_PULL_MIN_DISK_BUFFER_MB = 1024
+OLLAMA_MODEL_PULL_DEFAULT_RAM_REQUIRED_MB = 2048
+DEFAULT_PYA_LOADING_DIR = "/var/lib/pyash/gpu-housekeeper"
+MODEL_LOADING_OBSERVATION_ROOT = "gpu runtime loading observation"
+MODEL_CALL_OBSERVATION_ROOT = "gpu runtime call observation"
+QUEUE_OBSERVATION_ROOT = "gpu housekeeper queue observation"
+JOB_RECORD_ROOT = "gpu housekeeper durable job"
+ROUTING_CONFIG_ROOT = "gpu housekeeper routing configuration"
+SESSION_AFFINITY_STATE_ROOT = "gpu housekeeper session affinity state"
+DEFAULT_SOFT_QUEUE_CAP = 500
+METRIC_OBSERVATION_RETENTION = 500
+DEFAULT_LLAMACPP_MODEL_ID = "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF"
+LEGACY_LLAMACPP_MODEL_IDS = {"jakeatx-coding"}
+
+
+DEFAULT_RUNTIME_REGISTRY = {
+  "ollama": {
+    "runtimeName": "ollama",
+    "containerName": "ollama",
+    "defaultContextLength": 32768,
+    "gpuExpected": True,
+    "beginAction": ["start", "ollama"],
+    "stopAction": ["stop", "ollama"],
+    "restartAction": ["restart", "ollama"],
+    "activityProbe": "ollama-access-log",
+    "dischargeKind": "ollama",
+    "concurrencySafe": False,
+    "modelStorePath": DEFAULT_OLLAMA_MODEL_STORE_PATH
+  },
+  "comfyui": {
+    "runtimeName": "comfyui",
+    "containerName": "comfyui",
+    "gpuExpected": True,
+    "beginAction": ["start", "comfyui"],
+    "stopAction": ["stop", "comfyui"],
+    "restartAction": ["restart", "comfyui"],
+    "activityProbe": "comfyui-queue",
+    "dischargeKind": "comfyui",
+    "concurrencySafe": False
+  },
+  "katago": {
+    "runtimeName": "katago",
+    "containerName": "katago",
+    "gpuExpected": True,
+    "beginAction": ["start", "katago"],
+    "stopAction": ["stop", "katago"],
+    "restartAction": ["restart", "katago"],
+    "activityProbe": "provider-owned",
+    "dischargeKind": "",
+    "concurrencySafe": False
+  },
+  "huggingface": {
+    "runtimeName": "huggingface",
+    "containerName": "criterion-huggingface",
+    "gpuExpected": True,
+    "beginAction": ["start", "criterion-huggingface"],
+    "stopAction": ["stop", "criterion-huggingface"],
+    "restartAction": ["restart", "criterion-huggingface"],
+    "activityProbe": "provider-owned",
+    "dischargeKind": "huggingface",
+    "concurrencySafe": False
+  },
+  "vliw": {
+    "runtimeName": "vliw",
+    "containerName": "pyac-vliw-runtime",
+    "runtimeMode": "rust-vliw-http",
+    "runtimeUrl": "http://pyac-vliw-runtime:18887",
+    "gpuExpected": True,
+    "deviceId": "",
+    "minimumVramRequiredMb": 64,
+    "runtimeReadyTimeoutSec": 90,
+    "runtimeActionTimeoutSec": 1800,
+    "beginAction": ["start", "pyac-vliw-runtime"],
+    "stopAction": ["stop", "pyac-vliw-runtime"],
+    "restartAction": ["restart", "pyac-vliw-runtime"],
+    "activityProbe": "housekeeper-vliw",
+    "dischargeKind": "vliw",
+    "concurrencySafe": False
+  }
+}
+
+# Server identity set by main() at startup. Kept in state (not on the
+# Handler class) so any module can read them without importing server.
+HOST_ID: str = "gpu-housekeeper"
+RUNTIME_REGISTRY: Dict[str, Any] = DEFAULT_RUNTIME_REGISTRY
+
 
 
 class PeerRequestError(RuntimeError):

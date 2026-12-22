@@ -130,7 +130,37 @@ from state import (
   _STRATA_STATUS_CACHE_STALE_SEC,
   _STRATA_STATUS_CACHE_TTL_SEC,
   _STRATA_STATUS_REFRESH_EVENT,
+  DEFAULT_LLAMACPP_MODEL_ID,
+  DEFAULT_OLLAMA_MODEL_STORE_PATH,
+  DEFAULT_RUNTIME_REGISTRY,
+  DEFAULT_SOFT_QUEUE_CAP,
+  LEGACY_LLAMACPP_MODEL_IDS,
+  METRIC_OBSERVATION_RETENTION,
   _SUBMISSION_LOCK,
+  DEFAULT_OLLAMA_GPU_STARTUP_GRACE_SECONDS,
+  DEFAULT_OLLAMA_GPU_WATCHDOG_INTERVAL_SECONDS,
+  DEFAULT_OLLAMA_MIN_GPU_MODEL_FRACTION,
+  DEFAULT_PYA_LOADING_DIR,
+  JOB_RECORD_ROOT,
+  MAX_PYAC_UPLOAD_BYTES,
+  MAX_VLIW_PACK_BYTES,
+  MODEL_CALL_OBSERVATION_ROOT,
+  MODEL_LOADING_OBSERVATION_ROOT,
+  OLLAMA_MODEL_PULL_DEFAULT_RAM_REQUIRED_MB,
+  OLLAMA_MODEL_PULL_DISK_BUFFER_RATIO,
+  OLLAMA_MODEL_PULL_MIN_DISK_BUFFER_MB,
+  OLLAMA_VRAM_CONTEXT_BASE_TOKENS,
+  OLLAMA_VRAM_DEFAULT_FIXED_HEADROOM_MB,
+  OLLAMA_VRAM_DEFAULT_PER_4K_CONTEXT_MB,
+  OLLAMA_VRAM_DEFAULT_WEIGHT_HEADROOM,
+  OLLAMA_VRAM_NVIDIA_FIXED_HEADROOM_MB,
+  OLLAMA_VRAM_NVIDIA_PER_4K_CONTEXT_MB,
+  OLLAMA_VRAM_NVIDIA_WEIGHT_HEADROOM,
+  QUEUE_OBSERVATION_ROOT,
+  ROUTING_CONFIG_ROOT,
+  SESSION_AFFINITY_STATE_ROOT,
+  VLIW_PACK_CODELET_BYTES,
+  VLIW_PACK_HEADER_BYTES,
   CancelledJobError,
   DeviceExecutionGate,
   PeerRequestError,
@@ -162,102 +192,6 @@ DEFAULT_FORWARDED_JOB_WATCHDOG_INTERVAL_SECONDS = 5
 DEFAULT_FORWARDED_JOB_WATCHDOG_CONCURRENCY = 8
 DEFAULT_FORWARDED_JOB_MISSING_GRACE_SECONDS = 120
 DEFAULT_FORWARDED_JOB_MAX_LIFETIME_SECONDS = 6 * 60 * 60
-DEFAULT_OLLAMA_MODEL_STORE_PATH = "/root/.ollama"
-DEFAULT_OLLAMA_GPU_STARTUP_GRACE_SECONDS = 60
-DEFAULT_OLLAMA_MIN_GPU_MODEL_FRACTION = 0.99
-DEFAULT_OLLAMA_GPU_WATCHDOG_INTERVAL_SECONDS = 300
-MAX_VLIW_PACK_BYTES = 0xFFFF_FFFF
-MAX_PYAC_UPLOAD_BYTES = MAX_VLIW_PACK_BYTES + 64 * 1024 + 64
-VLIW_PACK_HEADER_BYTES = 32
-VLIW_PACK_CODELET_BYTES = 32
-OLLAMA_VRAM_DEFAULT_WEIGHT_HEADROOM = 1.20
-OLLAMA_VRAM_DEFAULT_FIXED_HEADROOM_MB = 512
-OLLAMA_VRAM_DEFAULT_PER_4K_CONTEXT_MB = 512
-OLLAMA_VRAM_NVIDIA_WEIGHT_HEADROOM = 1.10
-OLLAMA_VRAM_NVIDIA_FIXED_HEADROOM_MB = 256
-OLLAMA_VRAM_NVIDIA_PER_4K_CONTEXT_MB = 160
-OLLAMA_VRAM_CONTEXT_BASE_TOKENS = 4096
-OLLAMA_MODEL_PULL_DISK_BUFFER_RATIO = 0.25
-OLLAMA_MODEL_PULL_MIN_DISK_BUFFER_MB = 1024
-OLLAMA_MODEL_PULL_DEFAULT_RAM_REQUIRED_MB = 2048
-DEFAULT_PYA_LOADING_DIR = "/var/lib/pyash/gpu-housekeeper"
-MODEL_LOADING_OBSERVATION_ROOT = "gpu runtime loading observation"
-MODEL_CALL_OBSERVATION_ROOT = "gpu runtime call observation"
-QUEUE_OBSERVATION_ROOT = "gpu housekeeper queue observation"
-JOB_RECORD_ROOT = "gpu housekeeper durable job"
-ROUTING_CONFIG_ROOT = "gpu housekeeper routing configuration"
-SESSION_AFFINITY_STATE_ROOT = "gpu housekeeper session affinity state"
-DEFAULT_SOFT_QUEUE_CAP = 500
-METRIC_OBSERVATION_RETENTION = 500
-DEFAULT_LLAMACPP_MODEL_ID = "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF"
-LEGACY_LLAMACPP_MODEL_IDS = {"jakeatx-coding"}
-
-
-DEFAULT_RUNTIME_REGISTRY = {
-  "ollama": {
-    "runtimeName": "ollama",
-    "containerName": "ollama",
-    "defaultContextLength": 32768,
-    "gpuExpected": True,
-    "beginAction": ["start", "ollama"],
-    "stopAction": ["stop", "ollama"],
-    "restartAction": ["restart", "ollama"],
-    "activityProbe": "ollama-access-log",
-    "dischargeKind": "ollama",
-    "concurrencySafe": False,
-    "modelStorePath": DEFAULT_OLLAMA_MODEL_STORE_PATH
-  },
-  "comfyui": {
-    "runtimeName": "comfyui",
-    "containerName": "comfyui",
-    "gpuExpected": True,
-    "beginAction": ["start", "comfyui"],
-    "stopAction": ["stop", "comfyui"],
-    "restartAction": ["restart", "comfyui"],
-    "activityProbe": "comfyui-queue",
-    "dischargeKind": "comfyui",
-    "concurrencySafe": False
-  },
-  "katago": {
-    "runtimeName": "katago",
-    "containerName": "katago",
-    "gpuExpected": True,
-    "beginAction": ["start", "katago"],
-    "stopAction": ["stop", "katago"],
-    "restartAction": ["restart", "katago"],
-    "activityProbe": "provider-owned",
-    "dischargeKind": "",
-    "concurrencySafe": False
-  },
-  "huggingface": {
-    "runtimeName": "huggingface",
-    "containerName": "criterion-huggingface",
-    "gpuExpected": True,
-    "beginAction": ["start", "criterion-huggingface"],
-    "stopAction": ["stop", "criterion-huggingface"],
-    "restartAction": ["restart", "criterion-huggingface"],
-    "activityProbe": "provider-owned",
-    "dischargeKind": "huggingface",
-    "concurrencySafe": False
-  },
-  "vliw": {
-    "runtimeName": "vliw",
-    "containerName": "pyac-vliw-runtime",
-    "runtimeMode": "rust-vliw-http",
-    "runtimeUrl": "http://pyac-vliw-runtime:18887",
-    "gpuExpected": True,
-    "deviceId": "",
-    "minimumVramRequiredMb": 64,
-    "runtimeReadyTimeoutSec": 90,
-    "runtimeActionTimeoutSec": 1800,
-    "beginAction": ["start", "pyac-vliw-runtime"],
-    "stopAction": ["stop", "pyac-vliw-runtime"],
-    "restartAction": ["restart", "pyac-vliw-runtime"],
-    "activityProbe": "housekeeper-vliw",
-    "dischargeKind": "vliw",
-    "concurrencySafe": False
-  }
-}
 
 
 def utc_now_iso() -> str:
@@ -801,10 +735,10 @@ def llama_cpp_model_is_disabled(model_id: Any, disabled_models: Any = None) -> b
 def local_qwen4_model() -> str:
   """This host's exact Qwen4 model, from the configured alias or the live runtime status."""
   entry = {}
-  if "Handler" in globals() and isinstance(getattr(Handler, "runtime_registry", None), dict):
-    if "strata" not in Handler.runtime_registry:
+  if isinstance(state.RUNTIME_REGISTRY, dict):
+    if "strata" not in state.RUNTIME_REGISTRY:
       return ""
-    entry = Handler.runtime_registry.get("strata") or {}
+    entry = state.RUNTIME_REGISTRY.get("strata") or {}
   aliases = normalize_model_aliases(entry.get("modelAliases"))
   aliases.update(normalize_model_aliases(os.environ.get("GPU_HOUSEKEEPER_STRATA_MODEL_ALIASES", "{}")))
   model = normalize_text(aliases.get("qwen4"))
@@ -818,7 +752,7 @@ def local_qwen4_model() -> str:
 
 def qwen4_host_alias_report() -> Dict[str, str]:
   """Enrolled `qwen4-<host>` names, so callers can pick a host instead of the pool."""
-  local_host_id = normalize_text(getattr(Handler, "host_id", "")).lower() if "Handler" in globals() else ""
+  local_host_id = normalize_text(state.HOST_ID).lower()
   local_host_id = local_host_id or normalize_text(os.environ.get("COMPUTERNAME") or os.uname().nodename).lower()
   host_models = [{"hostId": local_host_id, "model": local_qwen4_model()}]
   for peer_host_id in configured_peers():
@@ -3647,7 +3581,7 @@ def latency_guideline_peer_target(
   if is_logical_qwen4_pool_job(job) and eligible_candidates:
     immediate_candidates = [candidate for candidate in eligible_candidates if candidate.get("immediate")]
     if immediate_candidates:
-      selected, _policy = select_fastest_route_candidate(immediate_candidates, Handler.host_id)
+      selected, _policy = select_fastest_route_candidate(immediate_candidates, state.HOST_ID)
       return selected
     return min(eligible_candidates, key=lambda candidate: (
       int(candidate.get("queueDepth") or 0),
@@ -4358,11 +4292,7 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
 
 def make_snapshot(host_id: str) -> Dict[str, Any]:
   telemetry = parse_nvidia_smi()
-  process_view = managed_gpu_processes(Handler.runtime_registry) if "Handler" in globals() else {
-    "available": False,
-    "runtimes": {},
-    "unmanagedProcesses": []
-  }
+  process_view = managed_gpu_processes(state.RUNTIME_REGISTRY)
   ollama_residency = annotate_ollama_process_vram(
     ollama_running_model_status(),
     process_view,
@@ -4370,7 +4300,7 @@ def make_snapshot(host_id: str) -> Dict[str, Any]:
   )
   if ollama_residency.get("available"):
     sync_ollama_profiles(ollama_residency.get("models", []))
-  runtime_statuses = list_runtime_statuses(Handler.runtime_registry) if "Handler" in globals() else []
+  runtime_statuses = list_runtime_statuses(state.RUNTIME_REGISTRY)
   gpu_reservations = [
     {
       "runtimeName": normalize_text(item.get("runtimeName")).lower(),
@@ -4404,15 +4334,15 @@ def make_snapshot(host_id: str) -> Dict[str, Any]:
       "pyacVliwRuntimeProtocol": 1 if any(
         normalize_text(item.get("runtimeName")).lower() == "vliw"
         and normalize_text(item.get("runtimeMode")).lower() == "rust-vliw-http"
-        for item in (list(Handler.runtime_registry.values()) if "Handler" in globals() else [])
+        for item in (list(state.RUNTIME_REGISTRY.values()))
       ) else None,
       "kubernetesRuntimeControl": any(
         normalize_text(item.get("actionDriver")).lower() == "kubernetes"
-        for item in (list(Handler.runtime_registry.values()) if "Handler" in globals() else [])
+        for item in (list(state.RUNTIME_REGISTRY.values()))
       ),
       "nativeOllamaRuntime": any(
         normalize_text(item.get("runtimeMode")).lower() == "native-ollama"
-        for item in (list(Handler.runtime_registry.values()) if "Handler" in globals() else [])
+        for item in (list(state.RUNTIME_REGISTRY.values()))
       ),
       "strataModelAliases": 1,
       "comfyuiModelCatalog": 1
@@ -4437,7 +4367,7 @@ def make_snapshot(host_id: str) -> Dict[str, Any]:
     "gpuReservations": gpu_reservations,
     "gpuProcesses": process_view,
     "executionSlotBusy": local_execution_slot_busy(),
-    "executionSlots": execution_slots(Handler.runtime_registry) if "Handler" in globals() else execution_slots(),
+    "executionSlots": execution_slots(state.RUNTIME_REGISTRY),
     "federation": {
       "enabled": bool(configured_peers()),
       "acceptsForwarded": parse_bool_env("GPU_HOUSEKEEPER_ACCEPT_FORWARDED", True),
@@ -4463,7 +4393,7 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
   visited = route_visited_hosts(payload)
   origin = normalize_text((payload.get("routing") or {}).get("originHostId")) if isinstance(payload.get("routing"), dict) else ""
   if not origin:
-    origin = normalize_text(Handler.host_id)
+    origin = normalize_text(state.HOST_ID)
   # The Qwen4 pool is runtime-independent: when the peer executes it on its own
   # llama.cpp runtime, forward the llama.cpp envelope carrying that exact model.
   forwarded_job = job
@@ -4480,7 +4410,7 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
     forwarded_job = qwen4_pool_job_for_llama_cpp(
       job,
       normalize_text(selected.get("resolvedModel"))
-      or qwen4_pool_llama_cpp_model(Handler.runtime_registry)
+      or qwen4_pool_llama_cpp_model(state.RUNTIME_REGISTRY)
     )
   if is_logical_qwen4_pool_job(forwarded_job):
     forwarded_job = qwen4_pool_job_for_peer_device(forwarded_job, selected_device)
@@ -4505,7 +4435,7 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
     "routing": {
       "originHostId": origin,
       "forwardDepth": route_forward_depth(payload) + 1,
-      "visitedHosts": list(dict.fromkeys([*visited, normalize_text(Handler.host_id)]))
+      "visitedHosts": list(dict.fromkeys([*visited, normalize_text(state.HOST_ID)]))
     }
   }
   upload_stream = payload.get("_pyac_upload_stream")
@@ -4615,7 +4545,7 @@ def validate_vliw_pack_bytes(pack: bytes) -> bytes:
 
 
 def vliw_runtime_url(runtime_registry: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
-  entry = (runtime_registry or Handler.runtime_registry).get("vliw") or {}
+  entry = (runtime_registry or state.RUNTIME_REGISTRY).get("vliw") or {}
   configured = normalize_text(os.environ.get("GPU_HOUSEKEEPER_VLIW_RUNTIME_URL"))
   return (configured or normalize_text(entry.get("runtimeUrl")) or "http://pyac-vliw-runtime:18887").rstrip("/")
 
@@ -4963,8 +4893,8 @@ def submit_job(
     except (RuntimeError, ValueError) as err:
       return {"accepted": False, "error": normalize_text(err)}
 
-  runtime_registry = runtime_registry or Handler.runtime_registry
-  selected_host = normalize_text(host_id) or normalize_text(Handler.host_id)
+  runtime_registry = runtime_registry or state.RUNTIME_REGISTRY
+  selected_host = normalize_text(host_id) or normalize_text(state.HOST_ID)
   strata_entry = runtime_registry.get("strata") or {}
   strata_aliases = normalize_model_aliases(strata_entry.get("modelAliases"))
   payload_object = job_spec.get("payload") if isinstance(job_spec, dict) and isinstance(job_spec.get("payload"), dict) else {}
@@ -6339,7 +6269,7 @@ def comfyui_queue_has_work(queue: Dict[str, Any]) -> bool:
 
 def job_runs_on_this_housekeeper(job: Dict[str, Any]) -> bool:
   execution_host_id = normalize_text(job.get("executionHostId")).lower()
-  local_host_id = normalize_text(getattr(Handler, "host_id", "")).lower() if "Handler" in globals() else ""
+  local_host_id = normalize_text(state.HOST_ID).lower()
   if execution_host_id and local_host_id:
     return execution_host_id == local_host_id
   return not bool(job.get("forwarded", False))
@@ -7258,13 +7188,13 @@ def discharge_runtime(runtime_name: str, runtime_entry: Dict[str, Any]) -> Dict[
         }
       paused = pause_runtime_dispatch(runtime_name, float(runtime_entry.get("runtimeActionTimeoutSec") or 1800))
       if not paused.get("success"):
-        resume_runtime_dispatch(runtime_name, Handler.runtime_registry)
+        resume_runtime_dispatch(runtime_name, state.RUNTIME_REGISTRY)
         return {"success": False, "runtimeName": runtime_name, "reason": paused.get("message") or "VLIW jobs did not drain"}
-      stopped = runtime_action(Handler.runtime_registry, runtime_name, "stopAction")
+      stopped = runtime_action(state.RUNTIME_REGISTRY, runtime_name, "stopAction")
       if not stopped.get("success"):
-        resume_runtime_dispatch(runtime_name, Handler.runtime_registry)
+        resume_runtime_dispatch(runtime_name, state.RUNTIME_REGISTRY)
         return {"success": False, "runtimeName": runtime_name, "reason": stopped.get("message") or "VLIW runtime stop failed"}
-      resume_runtime_dispatch(runtime_name, Handler.runtime_registry)
+      resume_runtime_dispatch(runtime_name, state.RUNTIME_REGISTRY)
       with _LOCK:
         _RUNTIME_ACTIVITY[runtime_name] = {"lastActivityAt": "", "idleSince": time.time()}
       return {
@@ -10078,7 +10008,7 @@ def execute_ollama_job(
     try:
       metadata = ollama_model_entry(target_model, ollama_model_catalog()) or {}
       record_model_loading(
-        host_id=normalize_text(Handler.host_id) if "Handler" in globals() else "",
+        host_id=normalize_text(state.HOST_ID),
         runtime_name=runtime_name,
         model_name=target_model,
         model_digest=normalize_text(metadata.get("digest")),
@@ -10141,7 +10071,7 @@ def execute_strata_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[str
     payload_model = resolved_model or normalize_text(payload.get("model")) or profile_name
     try:
       record_model_loading(
-        host_id=normalize_text(Handler.host_id) if "Handler" in globals() else "",
+        host_id=normalize_text(state.HOST_ID),
         runtime_name="strata",
         model_name=payload_model,
         loading_seconds=loading_seconds,
@@ -10391,7 +10321,7 @@ def execute_huggingface_job(job: Dict[str, Any], runtime_registry: Dict[str, Dic
       if math.isfinite(load_ms) and load_ms > 0:
         loaded_at = normalize_text(metadata.get("loadedAt"))
         record_model_loading(
-          host_id=normalize_text(Handler.host_id) if "Handler" in globals() else "",
+          host_id=normalize_text(state.HOST_ID),
           runtime_name=runtime_name,
           model_name=normalize_text(payload.get("model")) or profile_name,
           model_digest=normalize_text(metadata.get("modelDigest")),
@@ -11828,7 +11758,7 @@ class Handler(BaseHTTPRequestHandler):
       outgoing["id"] = completion_id
       outgoing["object"] = "chat.completion.chunk"
       outgoing["created"] = created
-      outgoing["model"] = model or openai_model_id(self.runtime_registry)
+      outgoing["model"] = model or openai_model_id(state.RUNTIME_REGISTRY)
       return self.write_openai_sse(outgoing)
 
     if not write_chunk({
@@ -11849,9 +11779,9 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(chunk, dict) and not write_chunk(chunk):
           return
 
-      state = normalize_text(status.get("status")).lower()
-      if state in {"success", "fail", "cancelled"}:
-        if state == "success":
+      runtime_state = normalize_text(status.get("status")).lower()
+      if runtime_state in {"success", "fail", "cancelled"}:
+        if runtime_state == "success":
           if cursor == 0:
             result = status.get("result") if isinstance(status.get("result"), dict) else {}
             choices = result.get("choices") if isinstance(result.get("choices"), list) else []
@@ -11866,7 +11796,7 @@ class Handler(BaseHTTPRequestHandler):
           self.write_openai_sse("[DONE]")
         else:
           message = normalize_text(status.get("error", {}).get("message") if isinstance(status.get("error"), dict) else "")
-          self.write_openai_sse(openai_error_payload(message or status.get("message") or f"job {state}", "server_error"))
+          self.write_openai_sse(openai_error_payload(message or status.get("message") or f"job {runtime_state}", "server_error"))
           self.write_openai_sse("[DONE]")
         return
       if not chunks and not self.write_openai_sse_comment("keep-alive"):
@@ -11891,8 +11821,8 @@ class Handler(BaseHTTPRequestHandler):
 
     payload = read_json_body(self)
     model = normalize_text(payload.get("model"))
-    model_id = openai_model_id(self.runtime_registry)
-    alias_route = openai_alias_route(model, self.runtime_registry)
+    model_id = openai_model_id(state.RUNTIME_REGISTRY)
+    alias_route = openai_alias_route(model, state.RUNTIME_REGISTRY)
     if alias_route is None:
       if llama_cpp_model_is_disabled(model_id):
         json_response(
@@ -11915,15 +11845,15 @@ class Handler(BaseHTTPRequestHandler):
     if alias_route is not None:
       runtime_name, job_kind, profile_name = alias_route
       if runtime_name == "llm" and not any(
-        name in self.runtime_registry
+        name in state.RUNTIME_REGISTRY
         for name in ("llama.cpp", "strata", "glimmer", "qwen4_fast")
       ):
         json_response(self, 503, openai_error_payload("llm pool is not configured", "server_error", "runtime_unavailable"))
         return
-      if runtime_name in {"glimmer", "strata"} and runtime_name not in self.runtime_registry:
+      if runtime_name in {"glimmer", "strata"} and runtime_name not in state.RUNTIME_REGISTRY:
         json_response(self, 503, openai_error_payload(f"{runtime_name} runtime is not configured", "server_error", "runtime_unavailable"))
         return
-    elif "llama.cpp" not in self.runtime_registry:
+    elif "llama.cpp" not in state.RUNTIME_REGISTRY:
       json_response(self, 503, openai_error_payload("JakeATX coding runtime is not configured", "server_error", "runtime_unavailable"))
       return
 
@@ -11933,7 +11863,7 @@ class Handler(BaseHTTPRequestHandler):
       response_model = model
       request_payload = dict(payload)
       request_payload["stream"] = stream
-      runtime_entry = self.runtime_registry.get(runtime_name) or {}
+      runtime_entry = state.RUNTIME_REGISTRY.get(runtime_name) or {}
     else:
       runtime_name = "llama.cpp"
       job_kind = "llama.cpp-chat"
@@ -11942,7 +11872,7 @@ class Handler(BaseHTTPRequestHandler):
       request_payload = dict(payload)
       request_payload["model"] = model_id
       request_payload["stream"] = stream
-      runtime_entry = self.runtime_registry.get("llama.cpp") or {}
+      runtime_entry = state.RUNTIME_REGISTRY.get("llama.cpp") or {}
     try:
       vram_required_mb = max(0, int(runtime_entry.get("minimumVramRequiredMb") or 0))
     except (TypeError, ValueError):
@@ -11962,11 +11892,11 @@ class Handler(BaseHTTPRequestHandler):
       "profileName": profile_name,
       # Alias routes must not pin a host: the pool picks one, and a
       # `qwen4-<host>` pin is derived from the profile name at routing time.
-      **({"targetHostId": self.host_id} if alias_route is None else {}),
+      **({"targetHostId": state.HOST_ID} if alias_route is None else {}),
       "priority": 100,
       "jobSpec": job_spec
     }
-    accepted = submit_job(job_payload, self.runtime_registry, self.host_id, self.client_address[0])
+    accepted = submit_job(job_payload, state.RUNTIME_REGISTRY, state.HOST_ID, self.client_address[0])
     if not accepted.get("accepted"):
       code = 503 if accepted.get("retryable") else 400
       json_response(self, code, openai_error_payload(accepted.get("error") or "Housekeeper rejected the completion", "server_error" if code == 503 else "invalid_request_error"), headers={"Retry-After": "1"} if code == 503 else None)
@@ -11977,7 +11907,7 @@ class Handler(BaseHTTPRequestHandler):
       json_response(self, 502, openai_error_payload("Housekeeper accepted a completion without a job id", "server_error"))
       return
     if not accepted.get("forwarded"):
-      start_registered_job(remote_job_id, self.runtime_registry)
+      start_registered_job(remote_job_id, state.RUNTIME_REGISTRY)
     if stream:
       self.stream_openai_job(remote_job_id, model=response_model)
       return
@@ -11987,15 +11917,15 @@ class Handler(BaseHTTPRequestHandler):
       if status is None:
         json_response(self, 502, openai_error_payload("Housekeeper lost the queued completion", "server_error"))
         return
-      state = normalize_text(status.get("status")).lower()
-      if state in {"success", "fail", "cancelled"}:
-        if state == "success" and isinstance(status.get("result"), dict):
+      runtime_state = normalize_text(status.get("status")).lower()
+      if runtime_state in {"success", "fail", "cancelled"}:
+        if runtime_state == "success" and isinstance(status.get("result"), dict):
           result = dict(status["result"])
           result["model"] = response_model
           json_response(self, 200, result)
         else:
           error = status.get("error") if isinstance(status.get("error"), dict) else {}
-          message = normalize_text(error.get("message") or status.get("message") or f"job {state}")
+          message = normalize_text(error.get("message") or status.get("message") or f"job {runtime_state}")
           json_response(self, 502, openai_error_payload(message, "server_error"))
         return
 
@@ -12023,7 +11953,7 @@ class Handler(BaseHTTPRequestHandler):
     if "input" not in payload:
       json_response(self, 400, openai_error_payload("input is required"))
       return
-    if "ollama" not in self.runtime_registry:
+    if "ollama" not in state.RUNTIME_REGISTRY:
       json_response(self, 503, openai_error_payload("Ollama runtime is not configured", "server_error", "runtime_unavailable"))
       return
     try:
@@ -12057,15 +11987,15 @@ class Handler(BaseHTTPRequestHandler):
           headers={"WWW-Authenticate": "Bearer"}
         )
         return
-      json_response(self, 200, openai_model_catalog(self.runtime_registry))
+      json_response(self, 200, openai_model_catalog(state.RUNTIME_REGISTRY))
       return
 
     if self.path == "/health":
       startup = startup_status()
       if not startup["ready"]:
-        state = startup.get("state") or "starting"
+        runtime_state = startup.get("runtime_state") or "starting"
         json_response(self, 503, {
-          "status": state,
+          "status": runtime_state,
           "ready": False,
           "startup": startup,
           "timestamp": utc_now_iso()
@@ -12084,7 +12014,7 @@ class Handler(BaseHTTPRequestHandler):
       return
 
     if self.path == "/snapshot":
-      json_response(self, 200, make_snapshot(self.host_id))
+      json_response(self, 200, make_snapshot(state.HOST_ID))
       return
 
     if self.path == "/queue":
@@ -12093,7 +12023,7 @@ class Handler(BaseHTTPRequestHandler):
 
     if self.path == "/runtime":
       json_response(self, 200, {
-        "runtimes": list_runtime_statuses(self.runtime_registry)
+        "runtimes": list_runtime_statuses(state.RUNTIME_REGISTRY)
       })
       return
 
@@ -12102,20 +12032,20 @@ class Handler(BaseHTTPRequestHandler):
       return
 
     if self.path == "/runtime/strata/models":
-      json_response(self, 200, strata_model_catalog(self.runtime_registry))
+      json_response(self, 200, strata_model_catalog(state.RUNTIME_REGISTRY))
       return
 
     if self.path == "/runtime/llama.cpp/models":
-      json_response(self, 200, llama_cpp_model_catalog(self.runtime_registry))
+      json_response(self, 200, llama_cpp_model_catalog(state.RUNTIME_REGISTRY))
       return
 
     if self.path == "/runtime/qwen4_fast/models":
-      json_response(self, 200, qwen4_fast_model_catalog(self.runtime_registry))
+      json_response(self, 200, qwen4_fast_model_catalog(state.RUNTIME_REGISTRY))
       return
 
     if self.path == "/runtime/strata/context":
       try:
-        json_response(self, 200, strata_context_status(self.runtime_registry))
+        json_response(self, 200, strata_context_status(state.RUNTIME_REGISTRY))
       except Exception as err:
         json_response(self, 503, {"error": normalize_text(err) or "Strata context status unavailable"})
       return
@@ -12125,7 +12055,7 @@ class Handler(BaseHTTPRequestHandler):
       if not runtime_name:
         json_response(self, 400, {"error": "runtime name required"})
         return
-      entry = self.runtime_registry.get(runtime_name)
+      entry = state.RUNTIME_REGISTRY.get(runtime_name)
       if not entry:
         json_response(self, 404, {"error": f"runtime not managed: {runtime_name}"})
         return
@@ -12214,12 +12144,12 @@ class Handler(BaseHTTPRequestHandler):
       payload = read_json_body(self)
       try:
         # Fail before attempting a mutation if this Housekeeper has no configured restart path.
-        strata_context_status(self.runtime_registry)
+        strata_context_status(state.RUNTIME_REGISTRY)
       except Exception as err:
         json_response(self, 503, {"error": normalize_text(err) or "Strata context control unavailable"})
         return
       try:
-        result = change_strata_context(payload.get("contextLength"), self.runtime_registry)
+        result = change_strata_context(payload.get("contextLength"), state.RUNTIME_REGISTRY)
       except Exception as err:
         message = normalize_text(err) or "Strata context change failed"
         code = 400 if "unsupported Strata context" in message or "contextLength must" in message else 503
@@ -12230,12 +12160,12 @@ class Handler(BaseHTTPRequestHandler):
 
     if self.path == "/capacity/preview":
       payload = read_json_body(self)
-      json_response(self, 200, preview_capacity(payload, self.runtime_registry))
+      json_response(self, 200, preview_capacity(payload, state.RUNTIME_REGISTRY))
       return
 
     if self.path == "/capacity/prepare":
       payload = read_json_body(self)
-      result = prepare_capacity(payload, self.runtime_registry)
+      result = prepare_capacity(payload, state.RUNTIME_REGISTRY)
       json_response(self, 200 if result.get("prepared") else (409 if result.get("busy") else 503), result)
       return
 
@@ -12279,8 +12209,8 @@ class Handler(BaseHTTPRequestHandler):
             "workerId": self.headers.get("X-Pyash-Worker-Id", ""),
             "routing": routing
           },
-          runtime_registry=self.runtime_registry,
-          host_id=self.host_id,
+          runtime_registry=state.RUNTIME_REGISTRY,
+          host_id=state.HOST_ID,
           source_address=self.client_address[0]
         )
       except pyac_wire.PyacWireError as err:
@@ -12293,7 +12223,7 @@ class Handler(BaseHTTPRequestHandler):
         return
       if result.get("accepted"):
         if not result.get("forwarded"):
-          start_registered_job(normalize_text(result.get("remoteJobId")), self.runtime_registry)
+          start_registered_job(normalize_text(result.get("remoteJobId")), state.RUNTIME_REGISTRY)
         json_response(self, 200, result)
       else:
         status = 503 if result.get("retryable") else 400
@@ -12308,7 +12238,7 @@ class Handler(BaseHTTPRequestHandler):
     if self.path == "/submit":
       startup = startup_status()
       if not startup["ready"]:
-        state = startup.get("state") or "starting"
+        runtime_state = startup.get("runtime_state") or "starting"
         json_response(self, 503, {
           "accepted": False,
           "code": "housekeeper_starting",
@@ -12318,10 +12248,10 @@ class Handler(BaseHTTPRequestHandler):
         }, headers={"Retry-After": "2"})
         return
       payload = read_json_body(self)
-      result = submit_job(payload, self.runtime_registry, self.host_id, self.client_address[0])
+      result = submit_job(payload, state.RUNTIME_REGISTRY, state.HOST_ID, self.client_address[0])
       if result.get("accepted"):
         if not result.get("forwarded"):
-          start_registered_job(normalize_text(result.get("remoteJobId")), self.runtime_registry)
+          start_registered_job(normalize_text(result.get("remoteJobId")), state.RUNTIME_REGISTRY)
         json_response(self, 200, result)
       else:
         status = 503 if result.get("retryable") else 400
@@ -12341,7 +12271,7 @@ class Handler(BaseHTTPRequestHandler):
 
     if self.path == "/discharge":
       payload = read_json_body(self)
-      json_response(self, 200, discharge(payload, self.runtime_registry))
+      json_response(self, 200, discharge(payload, state.RUNTIME_REGISTRY))
       return
 
     if self.path == "/runtime/begin":
@@ -12350,11 +12280,11 @@ class Handler(BaseHTTPRequestHandler):
       if not runtime_name:
         json_response(self, 400, {"success": False, "status": "invalid", "message": "runtimeName required"})
         return
-      if normalize_text((self.runtime_registry.get(runtime_name) or {}).get("runtimeMode")).lower() == "rust-vliw-http":
+      if normalize_text((state.RUNTIME_REGISTRY.get(runtime_name) or {}).get("runtimeMode")).lower() == "rust-vliw-http":
         with runtime_lifecycle_lock(runtime_name):
           try:
-            ensure_runtime_ready(self.runtime_registry, runtime_name)
-            resumed = resume_runtime_dispatch(runtime_name, self.runtime_registry)
+            ensure_runtime_ready(state.RUNTIME_REGISTRY, runtime_name)
+            resumed = resume_runtime_dispatch(runtime_name, state.RUNTIME_REGISTRY)
             result = {
               "success": True,
               "status": "running",
@@ -12364,7 +12294,7 @@ class Handler(BaseHTTPRequestHandler):
           except Exception as err:
             result = {"success": False, "status": "defective", "message": normalize_text(err)}
       else:
-        result = runtime_action(self.runtime_registry, runtime_name, "beginAction")
+        result = runtime_action(state.RUNTIME_REGISTRY, runtime_name, "beginAction")
       json_response(self, 200 if result.get("success") else 400, result)
       return
 
@@ -12374,8 +12304,8 @@ class Handler(BaseHTTPRequestHandler):
       if not runtime_name:
         json_response(self, 400, {"success": False, "status": "invalid", "message": "runtimeName required"})
         return
-      if normalize_text((self.runtime_registry.get(runtime_name) or {}).get("runtimeMode")).lower() == "rust-vliw-http":
-        entry = self.runtime_registry[runtime_name]
+      if normalize_text((state.RUNTIME_REGISTRY.get(runtime_name) or {}).get("runtimeMode")).lower() == "rust-vliw-http":
+        entry = state.RUNTIME_REGISTRY[runtime_name]
         with runtime_lifecycle_lock(runtime_name):
           try:
             timeout_sec = max(1, float(entry.get("runtimeActionTimeoutSec") or 1800))
@@ -12383,16 +12313,16 @@ class Handler(BaseHTTPRequestHandler):
             timeout_sec = 1800
           paused = pause_runtime_dispatch(runtime_name, timeout_sec)
           if not paused.get("success"):
-            resume_runtime_dispatch(runtime_name, self.runtime_registry)
+            resume_runtime_dispatch(runtime_name, state.RUNTIME_REGISTRY)
             result = {"success": False, "status": "timeout", "message": paused.get("message")}
           else:
-            result = runtime_action(self.runtime_registry, runtime_name, "stopAction")
+            result = runtime_action(state.RUNTIME_REGISTRY, runtime_name, "stopAction")
             if not result.get("success"):
-              resume_runtime_dispatch(runtime_name, self.runtime_registry)
+              resume_runtime_dispatch(runtime_name, state.RUNTIME_REGISTRY)
             else:
               result["message"] = "VLIW jobs drained; Rust runtime stopped and dispatch remains held until /runtime/begin"
       else:
-        result = runtime_action(self.runtime_registry, runtime_name, "stopAction")
+        result = runtime_action(state.RUNTIME_REGISTRY, runtime_name, "stopAction")
       json_response(self, 200 if result.get("success") else 400, result)
       return
 
@@ -12402,8 +12332,8 @@ class Handler(BaseHTTPRequestHandler):
       if not runtime_name:
         json_response(self, 400, {"success": False, "status": "invalid", "message": "runtimeName required"})
         return
-      if normalize_text((self.runtime_registry.get(runtime_name) or {}).get("runtimeMode")).lower() == "rust-vliw-http":
-        entry = self.runtime_registry[runtime_name]
+      if normalize_text((state.RUNTIME_REGISTRY.get(runtime_name) or {}).get("runtimeMode")).lower() == "rust-vliw-http":
+        entry = state.RUNTIME_REGISTRY[runtime_name]
         with runtime_lifecycle_lock(runtime_name):
           try:
             timeout_sec = max(1, float(entry.get("runtimeActionTimeoutSec") or 1800))
@@ -12411,21 +12341,21 @@ class Handler(BaseHTTPRequestHandler):
             timeout_sec = 1800
           paused = pause_runtime_dispatch(runtime_name, timeout_sec)
           if not paused.get("success"):
-            resume_runtime_dispatch(runtime_name, self.runtime_registry)
+            resume_runtime_dispatch(runtime_name, state.RUNTIME_REGISTRY)
             result = {"success": False, "status": "timeout", "message": paused.get("message")}
           else:
-            result = runtime_action(self.runtime_registry, runtime_name, "restartAction")
+            result = runtime_action(state.RUNTIME_REGISTRY, runtime_name, "restartAction")
             if result.get("success"):
               try:
-                ensure_runtime_ready(self.runtime_registry, runtime_name)
-                resumed = resume_runtime_dispatch(runtime_name, self.runtime_registry)
+                ensure_runtime_ready(state.RUNTIME_REGISTRY, runtime_name)
+                resumed = resume_runtime_dispatch(runtime_name, state.RUNTIME_REGISTRY)
                 result["status"] = "running"
                 result["message"] = "Rust VLIW runtime restarted and healthy; queued jobs resumed"
                 result["resumedJobs"] = resumed
               except Exception as err:
                 result = {"success": False, "status": "unhealthy", "message": normalize_text(err)}
             else:
-              resume_runtime_dispatch(runtime_name, self.runtime_registry)
+              resume_runtime_dispatch(runtime_name, state.RUNTIME_REGISTRY)
       json_response(self, 200 if result.get("success") else 400, result)
       return
 
@@ -12512,7 +12442,7 @@ def main() -> None:
   args = parse_server_args()
 
   raise_open_file_limit()
-  Handler.host_id = normalize_text(args.host_id) or "gpu-housekeeper"
+  state.HOST_ID = normalize_text(args.host_id) or "gpu-housekeeper"
   set_startup_status("starting", restored_jobs=0)
 
   listen_hosts = list(dict.fromkeys([args.host, *args.also_host]))
@@ -12539,35 +12469,35 @@ def main() -> None:
     def initialize_housekeeper() -> None:
       set_startup_status("restoring")
       try:
-        Handler.runtime_registry = load_runtime_registry()
+        state.RUNTIME_REGISTRY = load_runtime_registry()
         restore_session_affinity_state()
         threading.Thread(
           target=session_affinity_persistence_loop,
           name="gpu-session-affinity-state",
           daemon=True
         ).start()
-        if "strata" in Handler.runtime_registry:
+        if "strata" in state.RUNTIME_REGISTRY:
           try:
-            refresh_strata_runtime_status_once(Handler.runtime_registry)
+            refresh_strata_runtime_status_once(state.RUNTIME_REGISTRY)
           except Exception as err:
             print(f"[gpu-housekeeper] initial Strata status poll failed: {normalize_text(err)}", flush=True)
           state._STRATA_STATUS_CACHE_ENABLED = True
           threading.Thread(
             target=strata_runtime_status_cache_loop,
-            args=(Handler.runtime_registry,),
+            args=(state.RUNTIME_REGISTRY,),
             name="gpu-strata-status-cache",
             daemon=True
           ).start()
         restored_job_ids = restore_persisted_jobs()
         threading.Thread(
           target=ollama_gpu_watchdog_loop,
-          args=(Handler.runtime_registry,),
+          args=(state.RUNTIME_REGISTRY,),
           name="ollama-gpu-residency-watchdog",
           daemon=True
         ).start()
         threading.Thread(
           target=idle_runtime_reaper_loop,
-          args=(Handler.runtime_registry,),
+          args=(state.RUNTIME_REGISTRY,),
           name="gpu-idle-runtime-reaper",
           daemon=True
         ).start()
@@ -12583,7 +12513,7 @@ def main() -> None:
         ).start()
         threading.Thread(
           target=strata_cache_metrics_loop,
-          args=(Handler.runtime_registry,),
+          args=(state.RUNTIME_REGISTRY,),
           name="gpu-strata-cache-metrics",
           daemon=True
         ).start()
@@ -12593,13 +12523,13 @@ def main() -> None:
           daemon=True
         ).start()
         for remote_job_id in restored_job_ids:
-          start_registered_job(remote_job_id, Handler.runtime_registry)
+          start_registered_job(remote_job_id, state.RUNTIME_REGISTRY)
         set_startup_status("ready", restored_jobs=len(minimal_jobs()))
-        ollama_entry = Handler.runtime_registry.get("ollama") or {}
+        ollama_entry = state.RUNTIME_REGISTRY.get("ollama") or {}
         if normalize_text(ollama_entry.get("runtimeMode")).lower() == "native-ollama":
           threading.Thread(
             target=ensure_runtime_ready,
-            args=(Handler.runtime_registry, "ollama"),
+            args=(state.RUNTIME_REGISTRY, "ollama"),
             name="gpu-housekeeper-native-ollama-startup",
             daemon=True
           ).start()

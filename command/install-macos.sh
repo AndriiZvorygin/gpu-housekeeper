@@ -8,6 +8,7 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SOURCE_SERVER="$ROOT_DIR/service/server.py"
+SOURCE_STATE="$ROOT_DIR/service/state.py"
 SOURCE_KUBERNETES_RUNTIME="$ROOT_DIR/service/kubernetes_runtime.py"
 SOURCE_PYAC_WIRE="$ROOT_DIR/service/pyac_wire.py"
 APP_DIR="$HOME/Applications/Ollama.app"
@@ -87,6 +88,7 @@ if [[ ! -x "$OLLAMA_BIN" ]]; then
 fi
 
 install -m 755 "$SOURCE_SERVER" "$SERVER_PATH"
+install -m 644 "$SOURCE_STATE" "$INSTALL_DIR/state.py"
 install -m 644 "$SOURCE_KUBERNETES_RUNTIME" "$INSTALL_DIR/kubernetes_runtime.py"
 install -m 644 "$SOURCE_PYAC_WIRE" "$INSTALL_DIR/pyac_wire.py"
 mkdir -p "$INSTALL_DIR/housekeeper_policy"
