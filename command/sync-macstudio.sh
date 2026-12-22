@@ -4,8 +4,8 @@
 # This repo is the single source of truth for the housekeeper service.
 # Macstudio runs a native copy under /Library/LaunchDaemons, so a plain
 # restart there never picks up repo changes. This script copies
-# service/server.py, service/housekeeper_policy/*.py and
-# service/comfyui_templates/ atomically, then restarts the daemon.
+# service/server.py, service/state.py, service/housekeeper_policy/*.py
+# and service/comfyui_templates/ atomically, then restarts the daemon.
 #
 # Safety: refuses to run unless the macstudio queue is idle, backs up the
 # previous files first, and verifies health after the restart. server.py
@@ -29,6 +29,7 @@ SSH_OPTS=(-o IdentitiesOnly=yes -i ~/.ssh/id_ed25519 -o ConnectTimeout=15)
 TIMESTAMP="$(date +%Y%m%dT%H%M%S)"
 
 for f in "$ROOT_DIR/service/server.py" \
+         "$ROOT_DIR/service/state.py" \
          "$ROOT_DIR/service/housekeeper_policy/__init__.py" \
          "$ROOT_DIR/service/housekeeper_policy/models.py" \
          "$ROOT_DIR/service/housekeeper_policy/routing.py" \
@@ -65,6 +66,9 @@ echo "queue idle (running=0 queued=0)"
 echo "== back up current files on macstudio =="
 ssh "${SSH_OPTS[@]}" "$HOST" "set -euo pipefail
 cp $INSTALL_DIR/server.py $INSTALL_DIR/server.py.before-sync-$TIMESTAMP
+if [[ -f $INSTALL_DIR/state.py ]]; then
+  cp $INSTALL_DIR/state.py $INSTALL_DIR/state.py.before-sync-$TIMESTAMP
+fi
 cp -r $INSTALL_DIR/housekeeper_policy $INSTALL_DIR/housekeeper_policy.before-sync-$TIMESTAMP
 mkdir -p $INSTALL_DIR/comfyui_templates
 if [[ -f $INSTALL_DIR/comfyui_templates/t2i.json ]]; then
@@ -74,6 +78,7 @@ echo "backup: server.py.before-sync-$TIMESTAMP, housekeeper_policy.before-sync-$
 
 echo "== copy new files =="
 scp "${SSH_OPTS[@]}" "$ROOT_DIR/service/server.py" "$HOST:$INSTALL_DIR/server.py"
+scp "${SSH_OPTS[@]}" "$ROOT_DIR/service/state.py" "$HOST:$INSTALL_DIR/state.py"
 scp "${SSH_OPTS[@]}" "$ROOT_DIR/service/housekeeper_policy/"*.py "$HOST:$INSTALL_DIR/housekeeper_policy/"
 scp "${SSH_OPTS[@]}" "$ROOT_DIR/service/comfyui_templates/t2i.json" "$HOST:$INSTALL_DIR/comfyui_templates/t2i.json"
 
