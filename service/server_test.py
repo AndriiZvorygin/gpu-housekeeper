@@ -10008,5 +10008,85 @@ class HousekeeperGlimmerRuntimeTests(unittest.TestCase):
       server._PROFILES.update(previous_profiles)
 
 
+class HousekeeperChatRoleNormalizationTests(unittest.TestCase):
+  def test_system_of_rules_role_becomes_system(self):
+    payload = {"model": "m", "messages": [
+      {"role": "systemOfRules", "content": "rules"},
+      {"role": "user", "content": "hi"},
+    ]}
+    result = server.normalize_chat_message_roles(payload)
+    self.assertEqual(result["messages"][0], {"role": "system", "content": "rules"})
+    self.assertEqual(result["messages"][1], {"role": "user", "content": "hi"})
+    # The caller's payload is not mutated.
+    self.assertEqual(payload["messages"][0]["role"], "systemOfRules")
+
+  def test_standard_roles_and_unknown_roles_are_untouched(self):
+    payload = {"messages": [
+      {"role": "system", "content": "s"},
+      {"role": "developer", "content": "d"},
+      {"role": "assistant", "content": "a"},
+      {"role": "tool", "content": "t", "tool_call_id": "1"},
+      {"role": "custom-role", "content": "c"},
+      "not-a-dict",
+    ]}
+    result = server.normalize_chat_message_roles(payload)
+    self.assertEqual(result["messages"], payload["messages"])
+
+  def test_missing_or_non_list_messages_are_noops(self):
+    self.assertEqual(server.normalize_chat_message_roles({"model": "m"}), {"model": "m"})
+    self.assertEqual(
+      server.normalize_chat_message_roles({"messages": "hi"}), {"messages": "hi"}
+    )
+
+  def test_llama_cpp_request_normalizes_roles_before_sending(self):
+    class FakeResponse:
+      def __enter__(self):
+        return self
+
+      def __exit__(self, *_args):
+        return None
+
+      def read(self):
+        return b'{"choices":[]}'
+
+    runtime_entry = {
+      "runtimeName": "llama.cpp",
+      "runtimeUrl": "http://127.0.0.1:18082",
+      "containerName": "",
+      "actionDriver": "native-process"
+    }
+    with patch.dict(os.environ, {"GPU_HOUSEKEEPER_LLAMACPP_API_KEY": ""}), \
+         patch.object(server, "urlopen", return_value=FakeResponse()) as urlopen:
+      server.request_llama_cpp_json(
+        "/v1/chat/completions",
+        {"model": "m", "messages": [{"role": "systemOfRules", "content": "rules"}]},
+        runtime_entry=runtime_entry,
+      )
+    body = json.loads(urlopen.call_args.args[0].data.decode("utf-8"))
+    self.assertEqual(body["messages"][0]["role"], "system")
+
+  def test_strata_request_normalizes_roles_before_sending(self):
+    class FakeResponse:
+      def __enter__(self):
+        return self
+
+      def __exit__(self, *_args):
+        return None
+
+      def read(self):
+        return b'{"choices":[]}'
+
+    with patch.dict(os.environ, {
+      "GPU_HOUSEKEEPER_STRATA_RUNTIME_URL": "http://127.0.0.1:8080",
+      "GPU_HOUSEKEEPER_DEVICE_BACKEND": "apple-unified"
+    }), patch.object(server, "urlopen", return_value=FakeResponse()) as urlopen:
+      server.request_strata_json(
+        "/v1/chat/completions",
+        {"model": "m", "messages": [{"role": "systemOfRules", "content": "rules"}]},
+      )
+    body = json.loads(urlopen.call_args.args[0].data.decode("utf-8"))
+    self.assertEqual(body["messages"][0]["role"], "system")
+
+
 if __name__ == "__main__":
   unittest.main()

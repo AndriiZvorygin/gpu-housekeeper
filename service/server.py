@@ -7938,6 +7938,29 @@ def openai_stream_response(lines, on_chunk, runtime_name: str = "OpenAI") -> Dic
   return response
 
 
+def normalize_chat_message_roles(payload: Dict[str, Any]) -> Dict[str, Any]:
+  """Map non-standard `system*` message roles to `system` before llama.cpp.
+
+  Some clients (pyac) send a distinct `systemOfRules` role. llama.cpp's
+  Jinja chat template only accepts system/developer/user/assistant/tool
+  and raises a template error (HTTP 500) on anything else, so the
+  housekeeper surfaced those jobs as 502s. The content is system-level
+  instruction in both cases, so rewriting the label preserves semantics.
+  Other unknown roles are left alone so their template errors stay visible.
+  """
+  messages = payload.get("messages")
+  if not isinstance(messages, list):
+    return payload
+  normalized = []
+  for message in messages:
+    role = normalize_text(message.get("role")) if isinstance(message, dict) else ""
+    if role and role.lower().startswith("system") and role != "system":
+      normalized.append({**message, "role": "system"})
+    else:
+      normalized.append(message)
+  return {**payload, "messages": normalized}
+
+
 def request_strata_json(pathname: str, payload: Optional[Dict[str, Any]] = None, timeout_sec: int = 30) -> Dict[str, Any]:
   """Reach loopback-only Strata directly on Apple Silicon or via the Linux helper."""
   base = normalize_text(os.environ.get("GPU_HOUSEKEEPER_STRATA_RUNTIME_URL")) or "http://127.0.0.1:8081"
@@ -7945,6 +7968,8 @@ def request_strata_json(pathname: str, payload: Optional[Dict[str, Any]] = None,
   callback = getattr(_JOB_CONTEXT, "on_chunk", None)
   streaming = bool(payload and payload.get("stream") is True and callable(callback))
   request_payload = dict(payload) if isinstance(payload, dict) else payload
+  if isinstance(request_payload, dict):
+    request_payload = normalize_chat_message_roles(request_payload)
   if request_payload is not None:
     if streaming:
       stream_options = request_payload.get("stream_options")
@@ -8218,6 +8243,8 @@ def request_llama_cpp_json(
   )
   callback = getattr(_JOB_CONTEXT, "on_chunk", None)
   request_payload = dict(payload) if isinstance(payload, dict) else payload
+  if isinstance(request_payload, dict):
+    request_payload = normalize_chat_message_roles(request_payload)
   streaming = bool(
     request_payload
     and request_payload.get("stream") is True
