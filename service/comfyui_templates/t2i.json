@@ -11,10 +11,6 @@
     "class_type": "VAELoader",
     "inputs": {"vae_name": "qwen_image_vae.safetensors"}
   },
-  "4": {
-    "class_type": "LoraLoaderModelOnly",
-    "inputs": {"lora_name": "krea2_darkbrush.safetensors", "strength_model": 0.8, "model": ["1", 0]}
-  },
   "5": {
     "class_type": "CLIPTextEncode",
     "inputs": {"text": "", "clip": ["2", 0]}
@@ -29,7 +25,7 @@
   },
   "8": {
     "class_type": "KSampler",
-    "inputs": {"seed": 0, "steps": 8, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0, "model": ["4", 0], "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["7", 0]}
+    "inputs": {"seed": 0, "steps": 8, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0, "model": ["1", 0], "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["7", 0]}
   },
   "9": {
     "class_type": "VAEDecode",
