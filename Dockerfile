@@ -17,6 +17,7 @@ RUN apt-get update \
 WORKDIR /service
 
 COPY service/server.py /service/server.py
+COPY service/state.py /service/state.py
 COPY service/housekeeper_policy/ /service/housekeeper_policy/
 COPY service/pyac_wire.py /service/pyac_wire.py
 COPY service/kubernetes_runtime.py /service/kubernetes_runtime.py

@@ -44,6 +44,7 @@ class HousekeeperServerConfigTests(unittest.TestCase):
   def test_docker_image_includes_policy_package(self):
     dockerfile = pathlib.Path(__file__).parents[1] / "Dockerfile"
     self.assertIn("COPY service/housekeeper_policy/ /service/housekeeper_policy/", dockerfile.read_text())
+    self.assertIn("COPY service/state.py /service/state.py", dockerfile.read_text())
 
   def test_server_defaults_to_port_18886_and_allows_explicit_override(self):
     self.assertEqual(server.parse_server_args([]).port, 18886)
