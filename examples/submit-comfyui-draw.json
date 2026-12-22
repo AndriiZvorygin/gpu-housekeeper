@@ -1,0 +1,15 @@
+{
+  "handleId": "img-1",
+  "runtimeName": "comfyui",
+  "profileName": "comfyui-draw",
+  "jobSpec": {
+    "kind": "comfyui-draw",
+    "prompt": {
+      "positive": "a red kite against a clear sky",
+      "width": 768,
+      "height": 432,
+      "steps": 8,
+      "seed": 42
+    }
+  }
+}

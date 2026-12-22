@@ -8576,6 +8576,67 @@ class HousekeeperComfyuiModelPlacementTests(unittest.TestCase):
       {"classType": "CLIPLoader", "input": "clip_name", "value": "qwen_3_4b.safetensors"}
     ], required)
 
+  def _fixture_t2i_template(self, directory):
+    path = pathlib.Path(directory) / "t2i.json"
+    path.write_text(json.dumps({
+      "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "fixture-unet.safetensors"}},
+      "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "fixture-clip.safetensors"}},
+      "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "placeholder", "clip": ["2", 0]}},
+      "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 1}},
+      "5": {"class_type": "KSampler", "inputs": {"seed": 1, "steps": 4, "cfg": 1.0, "model": ["1", 0], "positive": ["3", 0], "latent_image": ["4", 0]}}
+    }))
+    return str(path)
+
+  def test_simple_comfyui_prompt_builds_graph_from_template(self):
+    with tempfile.TemporaryDirectory() as directory:
+      template = self._fixture_t2i_template(directory)
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE": template}):
+        graph = server.build_comfyui_prompt_from_spec({
+          "positive": "a red kite in the sky",
+          "width": 768, "height": 432, "steps": 8, "seed": 42, "cfg": 3.5
+        })
+    self.assertEqual(graph["3"]["inputs"]["text"], "a red kite in the sky")
+    self.assertEqual(graph["4"]["inputs"]["width"], 768)
+    self.assertEqual(graph["4"]["inputs"]["height"], 432)
+    self.assertEqual(graph["5"]["inputs"]["steps"], 8)
+    self.assertEqual(graph["5"]["inputs"]["seed"], 42)
+    self.assertEqual(graph["5"]["inputs"]["cfg"], 3.5)
+    # Linked inputs stay wired.
+    self.assertEqual(graph["5"]["inputs"]["model"], ["1", 0])
+    self.assertEqual(graph["3"]["inputs"]["clip"], ["2", 0])
+    self.assertEqual(graph["1"]["inputs"]["unet_name"], "fixture-unet.safetensors")
+
+  def test_normalize_comfyui_prompt_expands_simple_spec(self):
+    with tempfile.TemporaryDirectory() as directory:
+      template = self._fixture_t2i_template(directory)
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE": template}):
+        graph = server.normalize_comfyui_prompt({"prompt": {"positive": "a lantern", "width": 640}})
+    self.assertEqual(graph["3"]["inputs"]["text"], "a lantern")
+    self.assertEqual(graph["4"]["inputs"]["width"], 640)
+    self.assertEqual(graph["4"]["inputs"]["height"], 512)
+
+  def test_simple_comfyui_prompt_detection_and_positive_required(self):
+    self.assertTrue(server.is_simple_comfyui_prompt({"positive": "x"}))
+    self.assertFalse(server.is_simple_comfyui_prompt({"1": {"class_type": "UNETLoader", "inputs": {}}}))
+    self.assertFalse(server.is_simple_comfyui_prompt({"positive": ""}))
+    with self.assertRaisesRegex(RuntimeError, "positive"):
+      server.build_comfyui_prompt_from_spec({"positive": ""})
+
+  def test_comfyui_required_model_requests_resolves_simple_spec(self):
+    with tempfile.TemporaryDirectory() as directory:
+      template = self._fixture_t2i_template(directory)
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE": template}):
+        job = {"runtimeName": "comfyui", "jobSpec": {"kind": "comfyui-draw", "prompt": {"positive": "a lantern"}}}
+        self.assertEqual([
+          {"classType": "UNETLoader", "input": "unet_name", "value": "fixture-unet.safetensors"},
+          {"classType": "CLIPLoader", "input": "clip_name", "value": "fixture-clip.safetensors"}
+        ], server.comfyui_required_model_requests(job))
+
+  def test_simple_comfyui_prompt_missing_template_errors(self):
+    with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE": "/nonexistent/t2i.json"}):
+      with self.assertRaisesRegex(RuntimeError, "GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE"):
+        server.build_comfyui_prompt_from_spec({"positive": "a lantern"})
+
   def test_comfyui_missing_models_flags_only_absent_files(self):
     catalog = {"available": True, "models": {
       "UNETLoader": {"unet_name": ["flux-2-klein-4b-fp8.safetensors"]},

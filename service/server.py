@@ -9135,7 +9135,7 @@ _COMFYUI_LOADER_MODEL_INPUTS: Dict[str, tuple] = {
 def comfyui_required_model_requests(job: Dict[str, Any]) -> List[Dict[str, str]]:
   """Loader model references (class type, input, value) inside a comfyui workflow graph."""
   job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
-  prompt = job_spec.get("prompt") if isinstance(job_spec.get("prompt"), dict) else {}
+  prompt = comfyui_resolved_prompt(job_spec)
   required: List[Dict[str, str]] = []
   for node in prompt.values():
     if not isinstance(node, dict):
@@ -10589,10 +10589,120 @@ def execute_huggingface_job(job: Dict[str, Any], runtime_registry: Dict[str, Dic
   return result
 
 
+def is_simple_comfyui_prompt(prompt: Any) -> bool:
+  """A flat prompt spec (positive/negative/size/...) rather than a graph.
+
+  A ComfyUI API graph has node-shaped values (dicts with `class_type`); a
+  spec is flat and carries a `positive` prompt string.
+  """
+  if not isinstance(prompt, dict) or not prompt:
+    return False
+  if not normalize_text(prompt.get("positive")):
+    return False
+  return not any(isinstance(value, dict) and "class_type" in value for value in prompt.values())
+
+
+def comfyui_t2i_template_path() -> str:
+  return normalize_text(os.environ.get("GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE")) or str(
+    Path(__file__).resolve().parent / "comfyui_templates" / "t2i.json"
+  )
+
+
+def load_comfyui_t2i_template() -> Dict[str, Any]:
+  path = comfyui_t2i_template_path()
+  try:
+    template = json.loads(Path(path).read_text(encoding="utf-8"))
+  except (OSError, ValueError) as err:
+    raise RuntimeError(
+      f"comfyui-draw prompt spec needs a t2i template at {path} "
+      f"(set GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE): {normalize_text(err)}"
+    ) from err
+  if not isinstance(template, dict) or not template:
+    raise RuntimeError(f"comfyui t2i template at {path} must be a non-empty graph map")
+  return template
+
+
+def _set_literal(node_inputs: Dict[str, Any], key: str, value: Any) -> None:
+  # Only overwrite literal inputs; linked inputs (lists) stay wired.
+  if isinstance(node_inputs.get(key), list):
+    return
+  node_inputs[key] = value
+
+
+def build_comfyui_prompt_from_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
+  """Build a ComfyUI API graph from a simple prompt spec using the template.
+
+  Substitutes positive/negative text, width, height, and KSampler fields
+  into literal inputs of the matching node types; linked inputs are left
+  wired. The template carries the operator's model names.
+  """
+  positive = normalize_text(spec.get("positive"))
+  if not positive:
+    raise RuntimeError("comfyui prompt spec requires a non-empty 'positive' prompt")
+  graph = copy.deepcopy(load_comfyui_t2i_template())
+  clip_nodes: List[Dict[str, Any]] = []
+  for node in graph.values():
+    if not isinstance(node, dict):
+      continue
+    inputs = node.get("inputs")
+    if not isinstance(inputs, dict):
+      continue
+    class_type = normalize_text(node.get("class_type"))
+    if class_type == "CLIPTextEncode":
+      clip_nodes.append(inputs)
+    elif class_type == "EmptyLatentImage":
+      for key in ("width", "height"):
+        if key in spec:
+          try:
+            value = int(spec[key])
+          except (TypeError, ValueError, OverflowError) as err:
+            raise RuntimeError(f"comfyui prompt spec '{key}' must be a positive integer") from err
+          if value <= 0:
+            raise RuntimeError(f"comfyui prompt spec '{key}' must be a positive integer")
+          _set_literal(inputs, key, value)
+    elif class_type == "KSampler":
+      for key in ("seed", "steps"):
+        if key in spec:
+          try:
+            value = int(spec[key])
+          except (TypeError, ValueError, OverflowError) as err:
+            raise RuntimeError(f"comfyui prompt spec '{key}' must be an integer") from err
+          _set_literal(inputs, key, value)
+      if "cfg" in spec:
+        try:
+          _set_literal(inputs, "cfg", float(spec["cfg"]))
+        except (TypeError, ValueError, OverflowError) as err:
+          raise RuntimeError("comfyui prompt spec 'cfg' must be a number") from err
+      for key in ("sampler_name", "scheduler"):
+        if key in spec:
+          _set_literal(inputs, key, normalize_text(spec[key]))
+  if not clip_nodes:
+    raise RuntimeError("comfyui t2i template has no CLIPTextEncode node to receive the prompt")
+  _set_literal(clip_nodes[0], "text", positive)
+  if len(clip_nodes) > 1 and normalize_text(spec.get("negative")):
+    _set_literal(clip_nodes[1], "text", normalize_text(spec.get("negative")))
+  return graph
+
+
+def comfyui_resolved_prompt(job_spec: Dict[str, Any]) -> Dict[str, Any]:
+  """The API graph a comfyui job will run: simple specs are expanded."""
+  prompt = job_spec.get("prompt") if isinstance(job_spec.get("prompt"), dict) else job_spec.get("workflow")
+  if not isinstance(prompt, dict):
+    return {}
+  if is_simple_comfyui_prompt(prompt):
+    try:
+      return build_comfyui_prompt_from_spec(prompt)
+    except RuntimeError:
+      return {}
+  return prompt
+
+
 def normalize_comfyui_prompt(job_spec: Dict[str, Any]) -> Dict[str, Any]:
   prompt = job_spec.get("prompt") if isinstance(job_spec.get("prompt"), dict) else job_spec.get("workflow")
   if not isinstance(prompt, dict):
     raise RuntimeError("comfyui prompt is required")
+  if is_simple_comfyui_prompt(prompt):
+    return build_comfyui_prompt_from_spec(prompt)
   return prompt
 
 

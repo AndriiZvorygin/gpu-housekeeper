@@ -91,6 +91,45 @@ Rules that matter:
 | Job stuck on `queued` | Waiting for VRAM or a peer | Wait. The queue is fair; resubmitting only duplicates work |
 | Job `fail` | Runtime error | Read `error`/`message`; if it says the model does not fit, pick a smaller model or use `llm` |
 
+## Generating an image with ComfyUI
+
+ComfyUI jobs go through `/submit` (kind `comfyui-draw`). You have two
+forms. Prefer the first.
+
+**Simple prompt spec** — give a prompt and, optionally, size and sampler
+fields. The Housekeeper expands it into a graph from the operator's
+template (`service/comfyui_templates/t2i.json`, or whatever
+`GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE` points at):
+
+```json
+{
+  "handleId": "img-1",
+  "runtimeName": "comfyui",
+  "profileName": "comfyui-draw",
+  "jobSpec": {
+    "kind": "comfyui-draw",
+    "prompt": {
+      "positive": "a red kite against a clear sky",
+      "width": 768,
+      "height": 432,
+      "steps": 8,
+      "seed": 42
+    }
+  }
+}
+```
+
+Supported spec fields: `positive` (required), `negative`, `width`,
+`height`, `steps`, `seed`, `cfg`, `sampler_name`, `scheduler`. The result
+contains the generated image reference; poll `/job/<remoteJobId>/wait`
+as above (draws take one to two minutes).
+
+**Full graph** — if you need a custom workflow, pass a ComfyUI
+API-format graph as `jobSpec.prompt` (or `jobSpec.workflow`) instead.
+The Housekeeper passes it to ComfyUI verbatim and rejects it when a
+loader model it references is not installed on the executing host; the
+error names the missing model.
+
 Do not bypass the Housekeeper by calling model runtimes directly. The
 whole point is admission and routing; a direct call can crash a resident
 model or oversubscribe the GPU.
