@@ -1,0 +1,96 @@
+# Using a GPU Housekeeper from an agent
+
+You are talking to a GPU Housekeeper. It is not a model. It is a small
+service that queues GPU work, checks that a model fits in VRAM, starts
+the right runtime, and returns the result. It serves several models and
+can forward work to peer hosts. Your job is only to submit a request and
+wait for it.
+
+## The one path you need
+
+Use the OpenAI-compatible chat endpoint. It is the same shape as any
+OpenAI client, and the Housekeeper does the routing for you.
+
+```bash
+curl http://<housekeeper>:18886/v1/chat/completions \
+  -H "Authorization: Bearer <key-if-set>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "llm",
+    "messages": [{"role": "user", "content": "Reply with one short sentence."}]
+  }'
+```
+
+- **Model `llm` is the default choice.** It picks the best available
+  chat model (qwen4 destinations first, glimmer as fallback) by expected
+  completion time. Do not pick a specific model unless you have a reason.
+- **Model `qwen4`** routes to the Qwen4 family (Strata). `qwen4-<host>`
+  pins one host (for example `qwen4-swac`).
+- **Model `glimmer`** routes to the Glimmer 30B runtime.
+- **Model `<llama.cpp model id>`** runs on the local llama.cpp runtime
+  only. Use this only when you specifically need that model.
+- `GET /v1/models` lists what this Housekeeper advertises. If a model
+  returns 404 `model_not_found`, it is not configured here; try `llm`.
+- Set `"stream": true` to receive Server-Sent Events. Streaming is
+  supported for every alias above.
+- If `GET /v1/models` returns 401, the Housekeeper requires a bearer
+  token; use the one you were given. Do not retry without it.
+
+## If you must use the raw job API
+
+The `/v1` endpoints cover chat. Everything else (image generation,
+embeddings, runtime control) goes through `POST /submit` followed by
+polling. A job is a small JSON envelope; the Housekeeper validates it
+and replies `{"accepted": true, "remoteJobId": "..."}` or
+`{"accepted": false, "error": "..."}`.
+
+Chat through the generic pool:
+
+```json
+{
+  "handleId": "my-unique-job-1",
+  "runtimeName": "llm",
+  "profileName": "llm",
+  "jobSpec": {
+    "kind": "llm-chat",
+    "payload": {
+      "messages": [{"role": "user", "content": "Reply with one short sentence."}]
+    }
+  }
+}
+```
+
+Rules that matter:
+
+- `handleId` must be unique per job. Reusing one with different content
+  is rejected.
+- `runtimeName` and `jobSpec.kind` must pair up: `llm` → `llm-chat`,
+  `glimmer` → `glimmer-chat`, `strata` → `strata-chat`,
+  `llama.cpp` → `llama.cpp-chat`, `comfyui` → `comfyui-draw` (its
+  `jobSpec` needs a `prompt` or `workflow` map, not a message list).
+- Poll `GET /job/<remoteJobId>/wait?timeoutMs=20000`. The `status` field
+  is `queued`, `running`, `success`, `fail`, or `cancelled`. Only
+  `success`, `fail`, and `cancelled` are terminal. On `success`, the
+  answer is in `result`. On `fail`, read `error` and `message`.
+- `timings` in the status response breaks the wait into `routeMs`,
+  `queueWaitMs`, and `runtimeMs` — useful when you report why a job was
+  slow.
+- Do not submit the same work twice. If a submission was accepted but
+  you lost the response, poll by `handleId` instead of resubmitting.
+
+## When things go wrong
+
+| What you see | What it means | What to do |
+| --- | --- | --- |
+| 401 `invalid_api_key` | `/v1` bearer token missing or wrong | Use the configured key; do not retry unauthenticated |
+| 404 `model_not_found` | Model not advertised here | Use `llm`, or check `GET /v1/models` |
+| 503 `runtime_unavailable` | The model exists but no backing runtime is configured | Use `llm` (it picks a configured member) |
+| 503 `housekeeper_starting` | The Housekeeper is restoring its queue | Wait the `Retry-After` seconds and retry |
+| 400 with a `jobSpec.kind must be ...` error | Runtime/kind mismatch | Fix the pairing above; the error names the right kind |
+| `accepted: false` on `/submit` | Validation failed | Read `error`; fix exactly that field and resubmit with a new `handleId` |
+| Job stuck on `queued` | Waiting for VRAM or a peer | Wait. The queue is fair; resubmitting only duplicates work |
+| Job `fail` | Runtime error | Read `error`/`message`; if it says the model does not fit, pick a smaller model or use `llm` |
+
+Do not bypass the Housekeeper by calling model runtimes directly. The
+whole point is admission and routing; a direct call can crash a resident
+model or oversubscribe the GPU.

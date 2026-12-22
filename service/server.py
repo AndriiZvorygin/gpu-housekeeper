@@ -1403,15 +1403,45 @@ def openai_model_id(runtime_registry: Dict[str, Dict[str, Any]]) -> str:
   return normalize_text(runtime_entry.get("openaiModelId")) or DEFAULT_LLAMACPP_MODEL_ID
 
 
+def openai_alias_route(model: str, runtime_registry: Dict[str, Dict[str, Any]]) -> Optional[tuple[str, str, str]]:
+  """Map a public /v1 model alias to (runtimeName, jobKind, profileName).
+
+  Mirrors the DSH plugin's job envelope: `llm` is the generic capability
+  pool, `glimmer` is the Glimmer runtime, and `qwen4` / `qwen4-<host>` go
+  through Strata (a `qwen4-<host>` pin is derived from the profile name at
+  routing time). Returns None for the llama.cpp model id and legacy ids,
+  which keep the local-runtime path.
+  """
+  normalized = normalize_text(model).lower()
+  if normalized == "llm":
+    return ("llm", "llm-chat", "llm")
+  if normalized == "glimmer":
+    return ("glimmer", "glimmer-chat", "glimmer")
+  if normalized == "qwen4" or normalized.startswith("qwen4-"):
+    return ("strata", "strata-chat", normalized)
+  return None
+
+
 def openai_model_catalog(runtime_registry: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
   models = []
-  if "llama.cpp" in runtime_registry and not llama_cpp_model_is_disabled(openai_model_id(runtime_registry)):
+
+  def add(model_id: str) -> None:
     models.append({
-      "id": openai_model_id(runtime_registry),
+      "id": model_id,
       "object": "model",
       "created": 0,
       "owned_by": "gpu-housekeeper"
     })
+
+  llama_cpp_usable = "llama.cpp" in runtime_registry and not llama_cpp_model_is_disabled(openai_model_id(runtime_registry))
+  if llama_cpp_usable:
+    add(openai_model_id(runtime_registry))
+  if llama_cpp_usable or any(name in runtime_registry for name in ("strata", "glimmer", "qwen4_fast")):
+    add("llm")
+  if "strata" in runtime_registry:
+    add("qwen4")
+  if "glimmer" in runtime_registry:
+    add("glimmer")
   return {"object": "list", "data": models}
 
 
@@ -11779,7 +11809,7 @@ class Handler(BaseHTTPRequestHandler):
     except OSError:
       return False
 
-  def stream_openai_job(self, remote_job_id: str) -> None:
+  def stream_openai_job(self, remote_job_id: str, model: str = "") -> None:
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     self.close_connection = True
@@ -11794,7 +11824,7 @@ class Handler(BaseHTTPRequestHandler):
       outgoing["id"] = completion_id
       outgoing["object"] = "chat.completion.chunk"
       outgoing["created"] = created
-      outgoing["model"] = openai_model_id(self.runtime_registry)
+      outgoing["model"] = model or openai_model_id(self.runtime_registry)
       return self.write_openai_sse(outgoing)
 
     if not write_chunk({
@@ -11858,33 +11888,57 @@ class Handler(BaseHTTPRequestHandler):
     payload = read_json_body(self)
     model = normalize_text(payload.get("model"))
     model_id = openai_model_id(self.runtime_registry)
-    if llama_cpp_model_is_disabled(model_id):
-      json_response(
-        self, 404,
-        openai_error_payload(
-          f"Model not found: {model or '(missing)'}",
-          "invalid_request_error", "model_not_found"
+    alias_route = openai_alias_route(model, self.runtime_registry)
+    if alias_route is None:
+      if llama_cpp_model_is_disabled(model_id):
+        json_response(
+          self, 404,
+          openai_error_payload(
+            f"Model not found: {model or '(missing)'}",
+            "invalid_request_error", "model_not_found"
+          )
         )
-      )
-      return
-    if model != model_id and model not in LEGACY_LLAMACPP_MODEL_IDS:
-      json_response(self, 404, openai_error_payload(f"Model not found: {model or '(missing)'}", "invalid_request_error", "model_not_found"))
-      return
+        return
+      if model != model_id and model not in LEGACY_LLAMACPP_MODEL_IDS:
+        json_response(self, 404, openai_error_payload(f"Model not found: {model or '(missing)'}", "invalid_request_error", "model_not_found"))
+        return
     if not isinstance(payload.get("messages"), list) or not payload["messages"]:
       json_response(self, 400, openai_error_payload("messages must be a non-empty array"))
       return
     if payload.get("stream") is not None and not isinstance(payload.get("stream"), bool):
       json_response(self, 400, openai_error_payload("stream must be a boolean"))
       return
-    if "llama.cpp" not in self.runtime_registry:
+    if alias_route is not None:
+      runtime_name, job_kind, profile_name = alias_route
+      if runtime_name == "llm" and not any(
+        name in self.runtime_registry
+        for name in ("llama.cpp", "strata", "glimmer", "qwen4_fast")
+      ):
+        json_response(self, 503, openai_error_payload("llm pool is not configured", "server_error", "runtime_unavailable"))
+        return
+      if runtime_name in {"glimmer", "strata"} and runtime_name not in self.runtime_registry:
+        json_response(self, 503, openai_error_payload(f"{runtime_name} runtime is not configured", "server_error", "runtime_unavailable"))
+        return
+    elif "llama.cpp" not in self.runtime_registry:
       json_response(self, 503, openai_error_payload("JakeATX coding runtime is not configured", "server_error", "runtime_unavailable"))
       return
 
     stream = payload.get("stream") is True
-    request_payload = dict(payload)
-    request_payload["model"] = model_id
-    request_payload["stream"] = stream
-    runtime_entry = self.runtime_registry.get("llama.cpp") or {}
+    if alias_route is not None:
+      runtime_name, job_kind, profile_name = alias_route
+      response_model = model
+      request_payload = dict(payload)
+      request_payload["stream"] = stream
+      runtime_entry = self.runtime_registry.get(runtime_name) or {}
+    else:
+      runtime_name = "llama.cpp"
+      job_kind = "llama.cpp-chat"
+      profile_name = model_id
+      response_model = model_id
+      request_payload = dict(payload)
+      request_payload["model"] = model_id
+      request_payload["stream"] = stream
+      runtime_entry = self.runtime_registry.get("llama.cpp") or {}
     try:
       vram_required_mb = max(0, int(runtime_entry.get("minimumVramRequiredMb") or 0))
     except (TypeError, ValueError):
@@ -11895,14 +11949,16 @@ class Handler(BaseHTTPRequestHandler):
         "vramRequiredMb": vram_required_mb,
         "deviceId": normalize_text(runtime_entry.get("deviceId")) or "gpu0"
       }
-    job_spec = {"kind": "llama.cpp-chat", "payload": request_payload}
+    job_spec = {"kind": job_kind, "payload": request_payload}
     if resource_request:
       job_spec["resourceRequest"] = resource_request
     job_payload = {
       "handleId": f"openai-{uuid.uuid4().hex}",
-      "runtimeName": "llama.cpp",
-      "profileName": model_id,
-      "targetHostId": self.host_id,
+      "runtimeName": runtime_name,
+      "profileName": profile_name,
+      # Alias routes must not pin a host: the pool picks one, and a
+      # `qwen4-<host>` pin is derived from the profile name at routing time.
+      **({"targetHostId": self.host_id} if alias_route is None else {}),
       "priority": 100,
       "jobSpec": job_spec
     }
@@ -11919,7 +11975,7 @@ class Handler(BaseHTTPRequestHandler):
     if not accepted.get("forwarded"):
       start_registered_job(remote_job_id, self.runtime_registry)
     if stream:
-      self.stream_openai_job(remote_job_id)
+      self.stream_openai_job(remote_job_id, model=response_model)
       return
 
     while True:
@@ -11931,7 +11987,7 @@ class Handler(BaseHTTPRequestHandler):
       if state in {"success", "fail", "cancelled"}:
         if state == "success" and isinstance(status.get("result"), dict):
           result = dict(status["result"])
-          result["model"] = model_id
+          result["model"] = response_model
           json_response(self, 200, result)
         else:
           error = status.get("error") if isinstance(status.get("error"), dict) else {}

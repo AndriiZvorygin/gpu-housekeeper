@@ -329,6 +329,69 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
     start_job.assert_called_once_with("job-openai", server.Handler.runtime_registry)
     wait_job.assert_called_once_with("job-openai", timeout_ms=25000)
 
+  def test_openai_aliases_route_through_pool_runtimes(self):
+    completion = {
+      "id": "chatcmpl-alias",
+      "object": "chat.completion",
+      "model": "backend-name",
+      "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]
+    }
+    server.Handler.runtime_registry = {
+      "llama.cpp": {
+        "runtimeName": "llama.cpp",
+        "runtimeUrl": "http://llamampere-qwen4:8082",
+        "containerName": "llamampere-qwen4",
+        "openaiModelId": "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF",
+        "minimumVramRequiredMb": 22500,
+        "deviceId": "gpu0"
+      },
+      "glimmer": {
+        "runtimeName": "glimmer",
+        "openaiModelId": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+        "minimumVramRequiredMb": 20000,
+        "deviceId": "gpu0"
+      },
+      "strata": {"runtimeName": "strata"}
+    }
+    cases = [
+      ("llm", "llm", "llm-chat", "llm"),
+      ("glimmer", "glimmer", "glimmer-chat", "glimmer"),
+      ("qwen4", "strata", "strata-chat", "qwen4"),
+      ("qwen4-swac", "strata", "strata-chat", "qwen4-swac"),
+    ]
+    for model, runtime_name, kind, profile in cases:
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_OPENAI_API_KEY": ""}), \
+           patch.object(server, "startup_status", return_value={"ready": True}), \
+           patch.object(server, "submit_job", return_value={
+             "accepted": True, "remoteJobId": "job-alias", "forwarded": False
+           }) as submit_job, \
+           patch.object(server, "start_registered_job"), \
+           patch.object(server, "wait_job_status", return_value={
+             "status": "success", "result": completion
+           }):
+        request = Request(
+          f"{self.root}/v1/chat/completions",
+          data=json.dumps({
+            "model": model,
+            "messages": [{"role": "user", "content": "hello"}]
+          }).encode(),
+          headers={"Content-Type": "application/json"},
+          method="POST"
+        )
+        with urlopen(request, timeout=2) as response:
+          result = json.loads(response.read())
+      submitted = submit_job.call_args.args[0]
+      self.assertEqual(submitted["runtimeName"], runtime_name)
+      self.assertEqual(submitted["profileName"], profile)
+      self.assertEqual(submitted["jobSpec"]["kind"], kind)
+      self.assertNotIn("targetHostId", submitted)
+      self.assertEqual(result["model"], model)
+    with patch.dict(os.environ, {"GPU_HOUSEKEEPER_OPENAI_API_KEY": ""}):
+      with urlopen(f"{self.root}/v1/models", timeout=2) as response:
+        catalog = json.loads(response.read())
+    ids = {item["id"] for item in catalog["data"]}
+    self.assertTrue({"llm", "glimmer", "qwen4"} <= ids)
+
   def test_disabled_llama_cpp_model_is_not_advertised_or_accepted(self):
     model = "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF"
     with patch.dict(os.environ, {
@@ -409,7 +472,11 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
         catalog = json.loads(response.read())
     self.assertEqual(catalog["data"][0]["id"], "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF")
 
-  def test_coding_endpoint_rejects_generic_qwen4_pool_id(self):
+  def test_qwen4_alias_without_strata_is_unavailable_not_unknown(self):
+    # `qwen4` is a valid alias (Strata pool); with no Strata runtime in the
+    # registry the endpoint reports the runtime as unavailable (503), not
+    # the model as unknown (404). Routing with Strata present is covered by
+    # test_openai_aliases_route_through_pool_runtimes.
     with patch.dict(os.environ, {"GPU_HOUSEKEEPER_OPENAI_API_KEY": ""}), \
          patch.object(server, "startup_status", return_value={"ready": True}), \
          patch.object(server, "submit_job") as submit_job:
@@ -424,8 +491,8 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
       )
       with self.assertRaises(HTTPError) as rejected:
         urlopen(request, timeout=2)
-    self.assertEqual(rejected.exception.code, 404)
-    self.assertIn("model_not_found", rejected.exception.read().decode())
+    self.assertEqual(rejected.exception.code, 503)
+    self.assertIn("runtime_unavailable", rejected.exception.read().decode())
     submit_job.assert_not_called()
 
   def test_embeddings_route_proxies_installed_ollama_model(self):

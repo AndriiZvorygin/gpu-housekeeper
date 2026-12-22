@@ -105,9 +105,11 @@ python3 examples/submit_job.py --model my-model.gguf "Say hello in one sentence.
 
 Or use the OpenAI-compatible endpoints:
 
-- `POST /v1/chat/completions`
+- `POST /v1/chat/completions` — models `llm` (generic pool, qwen4 first,
+  glimmer fallback), `qwen4` / `qwen4-<host>` (Strata), `glimmer`, and the
+  local llama.cpp model id when enabled
 - `POST /v1/embeddings`
-- `GET /v1/models` (llama.cpp model, when enabled)
+- `GET /v1/models` — everything this Housekeeper advertises
 
 The `/v1` endpoints require a bearer token when
 `GPU_HOUSEKEEPER_OPENAI_API_KEY` is set. Other Housekeeper routes
@@ -115,6 +117,17 @@ The `/v1` endpoints require a bearer token when
 unauthenticated: keep the service on loopback or a trusted private /
 overlay network and restrict inbound access with the host firewall. Do not
 publish it to the public internet.
+
+## Using from an agent
+
+An agent should not need to learn this API. Start with `/v1` and model
+`llm` — it is a normal OpenAI chat request, and the Housekeeper picks the
+best model and host. Copy-paste payloads are in `examples/` (`chat-llm.json`,
+`chat-glimmer.json`, `submit-llm-chat.json`). The full agent-facing
+contract — when to use the raw `/submit` API, how to poll, and what every
+error means — is [docs/agent-guide.md](docs/agent-guide.md). In DSH, the
+`pyash-gpu-housekeeper` plugin exposes the same models as a dropdown and
+hides the job API entirely.
 
 ## Configuration
 

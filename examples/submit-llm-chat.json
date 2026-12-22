@@ -1,0 +1,11 @@
+{
+  "handleId": "my-unique-job-1",
+  "runtimeName": "llm",
+  "profileName": "llm",
+  "jobSpec": {
+    "kind": "llm-chat",
+    "payload": {
+      "messages": [{"role": "user", "content": "Reply with one short sentence."}]
+    }
+  }
+}

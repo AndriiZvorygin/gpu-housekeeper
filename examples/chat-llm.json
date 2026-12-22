@@ -1,0 +1,4 @@
+{
+  "model": "llm",
+  "messages": [{"role": "user", "content": "Reply with one short sentence."}]
+}
