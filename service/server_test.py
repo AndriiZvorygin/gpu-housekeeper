@@ -4520,6 +4520,31 @@ class HousekeeperComfyuiTests(unittest.TestCase):
     })
     self.assertFalse(bad["accepted"])
 
+  def test_submit_expands_simple_comfyui_spec_at_acceptance(self):
+    with tempfile.TemporaryDirectory() as directory:
+      path = pathlib.Path(directory) / "t2i.json"
+      path.write_text(json.dumps({
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "fixture-unet.safetensors"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "fixture-clip.safetensors"}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "placeholder", "clip": ["2", 0]}},
+        "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 1}},
+        "5": {"class_type": "KSampler", "inputs": {"seed": 1, "steps": 4, "cfg": 1.0, "model": ["1", 0], "positive": ["3", 0], "latent_image": ["4", 0]}}
+      }))
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMFYUI_T2I_TEMPLATE": str(path)}):
+        result = server.submit_job({
+          "handleId": "simple-spec-accept",
+          "runtimeName": "comfyui",
+          "profileName": "comfyui-draw",
+          "jobSpec": {"kind": "comfyui-draw", "prompt": {"positive": "a lantern", "width": 640, "steps": 8}}
+        })
+    self.assertTrue(result["accepted"], result)
+    stored = server._JOBS[result["remoteJobId"]]
+    prompt = stored["jobSpec"]["prompt"]
+    self.assertEqual(prompt["3"]["inputs"]["text"], "a lantern")
+    self.assertEqual(prompt["4"]["inputs"]["width"], 640)
+    self.assertEqual(prompt["5"]["inputs"]["steps"], 8)
+    self.assertEqual(prompt["1"]["inputs"]["unet_name"], "fixture-unet.safetensors")
+
   def test_comfyui_execution_posts_prompt_and_returns_history(self):
     calls = []
     server.parse_runtime_status = lambda _entry: {

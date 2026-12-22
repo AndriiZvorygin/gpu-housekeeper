@@ -5101,6 +5101,15 @@ def submit_job(
         "accepted": False,
         "error": "comfyui jobSpec.prompt must be map"
       }
+    # Expand simple prompt specs into full API graphs at acceptance, so a
+    # forwarded job carries a graph the executing host can run as-is
+    # (its housekeeper may predate prompt specs).
+    if is_simple_comfyui_prompt(prompt, kind):
+      try:
+        job_spec["prompt"] = build_comfyui_prompt_from_spec(prompt, kind)
+      except RuntimeError as err:
+        return {"accepted": False, "error": normalize_text(err)}
+      job_spec.pop("workflow", None)
     audio_input = job_spec.get("audioInput")
     if audio_input is not None:
       if kind != "comfyui-hear" or not isinstance(audio_input, dict):
@@ -5108,11 +5117,8 @@ def submit_job(
           "accepted": False,
           "error": "comfyui jobSpec.audioInput is only valid for comfyui-hear and must be a map"
         }
-      if not normalize_text(audio_input.get("promptPath")):
-        return {
-          "accepted": False,
-          "error": "comfyui jobSpec.audioInput.promptPath is required"
-        }
+      # promptPath is optional: execution auto-detects the unique
+      # LoadAudio node when the template has exactly one.
       if not normalize_text(audio_input.get("dataBase64")):
         return {
           "accepted": False,
