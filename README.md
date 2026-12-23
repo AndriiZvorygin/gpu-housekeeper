@@ -74,6 +74,36 @@ The `qwen4` and `llm` model aliases in the DSH plugin
 ([dsh-gpu-housekeeper](https://github.com/AndriiZvorygin/dsh-gpu-housekeeper))
 route through these kinds.
 
+### Betelgeuse Glimmer (12 GB SM86 hosts)
+
+On a 12 GB RTX 3060 (SM86), Glimmer runs as the Betelgeuse
+[packed MT12 / DFlash-2 build](https://github.com/Betelgeuse-AI/Betelgeuse)
+instead of the stock llama.cpp image: FQ4-G256 weights, host-backed
+BasinKV KV cache, 256K context in the `agent` profile, and text/tools
+only (no vision projector). Register it under the same `glimmer`
+runtime name as the stock build, host-locally, so routing, admission,
+and the `llm` pool fallback behavior are unchanged; only the container,
+model ID, and capability set differ:
+
+1. Install Betelgeuse v0.10.1 (CUDA 13) with its installer and download
+   the `Muse-Glimmer-1.5-30B-Betelgeuse-GGUF` target plus the
+   `Muse-Glimmer-DFlash-mix.gguf` draft. `bel-server` needs glibc
+   ≥ 2.38, so on Debian 12 / Ubuntu 22.04 hosts it runs in the
+   `betelgeuse-glimmer` compose service (CUDA 13 / Ubuntu 24.04, install
+   and models bind-mounted read-only), not natively.
+2. Set `GPU_HOUSEKEEPER_BETELGEUSE_DIR` and
+   `GPU_HOUSEKEEPER_BETELGEUSE_MODEL_DIR` in `service/.env`, plus a
+   `glimmer` registry entry with `containerName: betelgeuse-glimmer`,
+   `minimumVramRequiredMb: 11600` (the startup idle-device guard),
+   `llmCapabilities: ["text", "tools"]`, and `keepWarm: false` (see
+   `.env.example`). Deploying with `command/begin.sh` creates the
+   container without starting it; Housekeeper owns start/stop.
+3. A Glimmer job on a shared GPU discharges the incumbent runtime
+   (Qwen4) through capacity admission, starts Betelgeuse, and discharges
+   it again after the idle grace. Jobs submitted without a
+   `jobSpec.resourceRequest.vramRequiredMb` skip capacity admission, so
+   callers must declare one (the DSH adapter always does).
+
 ## How it compares
 
 | Tool | Primary purpose |
