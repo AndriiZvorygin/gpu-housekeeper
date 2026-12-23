@@ -10206,6 +10206,26 @@ class InferenceStageAndGpuUtilizationTests(unittest.TestCase):
       "prefill",
     )
 
+  def test_stage_decoding_when_prompt_served_from_kv_cache(self):
+    # n_prompt_tokens_processed counts only uncached tokens; with most of
+    # the prompt cached, processed stays far below prompt during decode.
+    self.assertEqual(
+      server.inference_stage_from_slots([
+        {"is_processing": True, "n_prompt_tokens": 25960,
+         "n_prompt_tokens_processed": 795, "n_prompt_tokens_cache": 25165}
+      ]),
+      "decoding",
+    )
+
+  def test_stage_prefill_when_cached_plus_processed_still_short(self):
+    self.assertEqual(
+      server.inference_stage_from_slots([
+        {"is_processing": True, "n_prompt_tokens": 25960,
+         "n_prompt_tokens_processed": 5, "n_prompt_tokens_cache": 25165}
+      ]),
+      "prefill",
+    )
+
   def test_stage_decoding_when_prompt_fully_processed(self):
     self.assertEqual(
       server.inference_stage_from_slots([

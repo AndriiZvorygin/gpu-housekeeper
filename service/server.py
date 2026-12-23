@@ -1641,6 +1641,9 @@ def normalize_job_source(payload: Dict[str, Any], peer_address: str = "") -> Dic
     or normalize_text(payload.get("sourceHostId"))
     or normalize_text(payload.get("hostId"))
     or normalize_text(routing.get("originHostId"))
+    # First-hop submissions enter the fleet at this housekeeper; its own
+    # host id is the origin, never "unknown".
+    or normalize_text(state.HOST_ID)
     or "unknown"
   )
   source_username = (
@@ -8132,9 +8135,13 @@ def inference_stage_from_slots(slots: Any) -> Optional[str]:
     try:
       prompt_tokens = int(slot.get("n_prompt_tokens") or 0)
       processed = int(slot.get("n_prompt_tokens_processed") or 0)
+      # n_prompt_tokens_processed counts only uncached tokens; prompt
+      # tokens served from the KV cache are already done. Prefill is
+      # finished once processed + cached covers the whole prompt.
+      cached = int(slot.get("n_prompt_tokens_cache") or 0)
     except (TypeError, ValueError, OverflowError):
-      prompt_tokens, processed = 0, 0
-    if prompt_tokens > 0 and processed < prompt_tokens:
+      prompt_tokens, processed, cached = 0, 0, 0
+    if prompt_tokens > 0 and processed + cached < prompt_tokens:
       return "prefill"
   return "decoding" if any_processing else "idle"
 
