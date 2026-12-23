@@ -7942,6 +7942,60 @@ def llama_cpp_runtime_url(runtime_entry: Optional[Dict[str, Any]] = None) -> str
   ).rstrip("/")
 
 
+def cancellable_llama_cpp_stream(url, body, headers, timeout_sec, callback, cancel_event):
+  if cancel_event.is_set():
+    raise CancelledJobError("llama.cpp inference cancelled")
+  parsed = urlsplit(url)
+  if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    raise RuntimeError("invalid llama.cpp runtime URL")
+  connection_type = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+  connection = connection_type(parsed.hostname, parsed.port, timeout=max(1, int(timeout_sec)))
+  finished = threading.Event()
+  watcher = None
+  try:
+    connection.connect()
+    # getresponse detaches connection.sock for close-delimited SSE responses.
+    # Keep the socket itself so cancellation also wakes a blocked body read.
+    transport = connection.sock
+
+    def interrupt():
+      while not finished.wait(0.02):
+        if cancel_event.is_set():
+          try:
+            transport.shutdown(socket.SHUT_RDWR)
+          except OSError:
+            pass
+          return
+
+    if cancel_event.is_set():
+      raise CancelledJobError("llama.cpp inference cancelled")
+    watcher = threading.Thread(target=interrupt, name="llama-cancel-watch", daemon=True)
+    watcher.start()
+    path = parsed.path or "/"
+    connection.request("POST", path + (f"?{parsed.query}" if parsed.query else ""), body, headers)
+    with connection.getresponse() as response:
+      if response.status >= 400:
+        detail = response.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"llama.cpp API request failed ({response.status}): {detail or 'HTTP error'}")
+      result = openai_stream_response(response, callback, "llama.cpp")
+    if cancel_event.is_set():
+      raise CancelledJobError("llama.cpp inference cancelled")
+    return result
+  except CancelledJobError:
+    raise
+  except Exception as err:
+    if cancel_event.is_set():
+      raise CancelledJobError("llama.cpp inference cancelled") from err
+    if isinstance(err, (OSError, http.client.HTTPException)):
+      raise RuntimeError(f"llama.cpp API request failed: {err}") from err
+    raise
+  finally:
+    finished.set()
+    if watcher is not None:
+      watcher.join()
+    connection.close()
+
+
 def request_llama_cpp_json(
   pathname: str,
   payload: Optional[Dict[str, Any]] = None,
@@ -7990,6 +8044,9 @@ def request_llama_cpp_json(
       headers["Accept"] = "text/event-stream"
     if api_key:
       headers["Authorization"] = f"Bearer {api_key}"
+    cancel_event = getattr(_JOB_CONTEXT, "cancel_event", None)
+    if streaming and cancel_event is not None:
+      return cancellable_llama_cpp_stream(url, body.encode("utf-8"), headers, timeout_sec, callback, cancel_event)
     request = Request(
       url,
       data=None if payload is None else body.encode("utf-8"),

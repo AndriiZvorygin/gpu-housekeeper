@@ -1422,6 +1422,86 @@ class HousekeeperOllamaTests(unittest.TestCase):
     server._JOBS.clear()
     server._JOB_CANCEL_EVENTS.clear()
 
+  def test_glimmer_stream_completes_normally_and_skips_precancelled_requests(self):
+    calls = []
+    chunks = []
+    cancel = threading.Event()
+
+    class Provider(server.BaseHTTPRequestHandler):
+      def do_POST(self):
+        calls.append(self.rfile.read(int(self.headers["Content-Length"])))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+    with server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
+      thread = threading.Thread(target=provider.serve_forever, daemon=True)
+      thread.start()
+      try:
+        url = f"http://127.0.0.1:{provider.server_port}/v1/chat/completions"
+        args = (url, b"{}", {}, 3, chunks.append, cancel)
+        result = server.cancellable_llama_cpp_stream(*args)
+        self.assertEqual(result["choices"][0]["message"]["content"], "hi")
+        self.assertEqual(len(chunks), 1)
+        cancel.set()
+        with self.assertRaises(server.CancelledJobError):
+          server.cancellable_llama_cpp_stream(*args)
+        self.assertEqual(calls, [b"{}"])
+      finally:
+        provider.shutdown()
+        thread.join(1)
+
+  def test_glimmer_stream_cancel_disconnects_before_headers_and_between_chunks(self):
+    for send_chunk in (False, True):
+      with self.subTest(send_chunk=send_chunk):
+        ready = threading.Event()
+        disconnected = threading.Event()
+        cancel = threading.Event()
+        errors = []
+
+        class Provider(server.BaseHTTPRequestHandler):
+          def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if send_chunk:
+              self.send_response(200)
+              self.send_header("Content-Type", "text/event-stream")
+              self.end_headers()
+              self.wfile.write(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
+            else:
+              ready.set()
+            self.connection.settimeout(4)
+            if not self.connection.recv(1):
+              disconnected.set()
+
+        def run():
+          server._JOB_CONTEXT.cancel_event = cancel
+          server._JOB_CONTEXT.on_chunk = lambda chunk: ready.set()
+          try:
+            server.request_llama_cpp_json("/v1/chat/completions", {"stream": True},
+              timeout_sec=3, runtime_entry={"containerName": "glimmer"})
+          except Exception as err:
+            errors.append(err)
+
+        with server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
+          thread = threading.Thread(target=provider.serve_forever, daemon=True)
+          thread.start()
+          worker = threading.Thread(target=run, daemon=True)
+          try:
+            with patch.object(server, "llama_cpp_runtime_url", return_value=f"http://127.0.0.1:{provider.server_port}"):
+              worker.start()
+              self.assertTrue(ready.wait(2))
+              cancel.set()
+              self.assertTrue(disconnected.wait(1))
+              worker.join(1)
+              self.assertFalse(worker.is_alive())
+              self.assertEqual(len(errors), 1)
+              self.assertIsInstance(errors[0], server.CancelledJobError)
+          finally:
+            provider.shutdown()
+            worker.join(4)
+            thread.join(1)
+
   def test_cancelled_ollama_request_closes_the_active_provider_socket(self):
     request_started = threading.Event()
     release_provider = threading.Event()
