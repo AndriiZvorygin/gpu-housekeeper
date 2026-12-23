@@ -172,7 +172,7 @@ class HousekeeperPolicyTests(unittest.TestCase):
     peer["throughputSampleCount"] = 3
     self.assertEqual(choose([local, peer], "a"), (peer, "measured-throughput"))
 
-  def test_llm_pool_prioritizes_qwen4_over_faster_glimmer(self):
+  def test_llm_pool_prioritizes_glimmer_over_qwen4_when_both_idle(self):
     qwen = {
       "hostId": "swac", "runtimeName": "llama.cpp", "resolvedModel": "qwen4-swac",
       "available": True, "immediate": True, "warm": True, "queueDepth": 0,
@@ -184,7 +184,7 @@ class HousekeeperPolicyTests(unittest.TestCase):
       "estimatedCallSeconds": 5, "estimatedLoadSeconds": 0, "routePriority": 0
     }
     selected, policy = routing.select_llm_pool_candidate([qwen, glimmer], "mriczo")
-    self.assertIs(selected, qwen)
+    self.assertIs(selected, glimmer)
     self.assertEqual(policy, "llm-expected-latency")
 
   def test_llm_pool_uses_ollama_only_as_last_resort(self):
@@ -218,7 +218,7 @@ class HousekeeperPolicyTests(unittest.TestCase):
     selected, _policy = routing.select_llm_pool_candidate([unavailable_qwen, glimmer], "mriczo")
     self.assertIs(selected, glimmer)
 
-  def test_llm_pool_prefers_qwen4_even_when_glimmer_is_immediate_and_qwen_is_queued(self):
+  def test_llm_pool_prefers_idle_glimmer_over_queued_qwen4(self):
     busy_qwen = {
       "hostId": "swac", "runtimeName": "llama.cpp", "available": True,
       "immediate": False, "warm": True, "queueDepth": 1, "estimatedCallSeconds": 3,
@@ -230,7 +230,22 @@ class HousekeeperPolicyTests(unittest.TestCase):
       "estimatedLoadSeconds": 20, "routePriority": 0
     }
     selected, policy = routing.select_llm_pool_candidate([busy_qwen, cold_glimmer], "mriczo")
-    self.assertIs(selected, busy_qwen)
+    self.assertIs(selected, cold_glimmer)
+    self.assertEqual(policy, "llm-expected-latency")
+
+  def test_llm_pool_keeps_glimmer_first_when_no_host_is_immediate(self):
+    busy_glimmer = {
+      "hostId": "mriczo", "runtimeName": "glimmer", "available": True,
+      "immediate": False, "warm": True, "queueDepth": 1, "estimatedCallSeconds": 3,
+      "estimatedLoadSeconds": 0
+    }
+    cold_qwen = {
+      "hostId": "swac", "runtimeName": "llama.cpp", "available": True,
+      "immediate": False, "warm": False, "queueDepth": 0, "estimatedCallSeconds": 10,
+      "estimatedLoadSeconds": 20
+    }
+    selected, policy = routing.select_llm_pool_candidate([busy_glimmer, cold_qwen], "mriczo")
+    self.assertIs(selected, busy_glimmer)
     self.assertEqual(policy, "llm-least-loaded")
 
   def test_llm_pool_does_not_assume_an_unknown_cold_load_is_zero(self):

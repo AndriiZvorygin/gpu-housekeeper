@@ -9945,10 +9945,10 @@ class HousekeeperGlimmerRuntimeTests(unittest.TestCase):
     }
     with patch.object(server, "llm_pool_route_candidates", return_value=[qwen, glimmer]):
       route = server.select_llm_pool_route({}, job, {}, "mriczo")
-    # Qwen4 destinations are primary; glimmer is the fallback even when it
-    # estimates faster, so the local llama.cpp Qwen4 candidate wins here.
-    self.assertEqual(route["selected"], qwen)
-    self.assertFalse(route["forwarded"])
+    # Both hosts are idle; Glimmer ranks first even though it is a peer,
+    # so the idle swac Glimmer candidate wins over local Qwen4.
+    self.assertEqual(route["selected"], glimmer)
+    self.assertTrue(route["forwarded"])
     self.assertEqual(route["selectionPolicy"], "llm-expected-latency")
 
   def test_llm_pool_requirements_detect_tools_images_and_context(self):
