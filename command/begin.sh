@@ -3,11 +3,57 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 COMPOSE_FILE="$ROOT_DIR/service/compose.gpu.yaml"
-HOUSEKEEPER_ENV_FILE="${GPU_HOUSEKEEPER_ENV_FILE:-$ROOT_DIR/service/.env}"
+DEFAULT_ENV_FILE="$ROOT_DIR/service/.env"
+HOUSEKEEPER_ENV_FILE="${GPU_HOUSEKEEPER_ENV_FILE:-$DEFAULT_ENV_FILE}"
+ENV_BACKUP_FILE="${GPU_HOUSEKEEPER_ENV_BACKUP:-$HOME/.config/pyash/gpu-housekeeper.env}"
+
+# Host configuration is gitignored and carries the runtime registry. If the
+# default file went missing, restore the last known-good backup instead of
+# starting with built-in defaults (which silently drops managed runtimes).
+if [[ ! -f "$HOUSEKEEPER_ENV_FILE" && "$HOUSEKEEPER_ENV_FILE" == "$DEFAULT_ENV_FILE" && -f "$ENV_BACKUP_FILE" ]]; then
+  mkdir -p "$(dirname "$HOUSEKEEPER_ENV_FILE")"
+  cp "$ENV_BACKUP_FILE" "$HOUSEKEEPER_ENV_FILE"
+  echo "restored $HOUSEKEEPER_ENV_FILE from $ENV_BACKUP_FILE"
+fi
+
 COMPOSE_ENV_ARGS=(--env-file /dev/null)
 
 if [[ -f "$HOUSEKEEPER_ENV_FILE" ]]; then
   COMPOSE_ENV_ARGS=(--env-file "$HOUSEKEEPER_ENV_FILE")
+fi
+
+# Fail closed on redeploy: an existing Housekeeper was configured by the env
+# file. Restarting without it would recreate the service with defaults only.
+if docker inspect gpu-housekeeper >/dev/null 2>&1 && [[ ! -f "$HOUSEKEEPER_ENV_FILE" ]]; then
+  echo "refusing to restart gpu-housekeeper: $HOUSEKEEPER_ENV_FILE is missing (and no backup at $ENV_BACKUP_FILE); restore the host configuration first" >&2
+  exit 1
+fi
+
+# A malformed registry must stop the deploy before any container is touched.
+if [[ -f "$HOUSEKEEPER_ENV_FILE" ]]; then
+  python3 - "$HOUSEKEEPER_ENV_FILE" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+  value = line.strip()
+  if value.startswith("export "):
+    value = value[7:].lstrip()
+  if not value or value.startswith("#") or "=" not in value:
+    continue
+  key, raw = value.split("=", 1)
+  if key.strip() != "GPU_HOUSEKEEPER_RUNTIME_REGISTRY":
+    continue
+  raw = raw.strip()
+  if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {"'", '"'}:
+    raw = raw[1:-1]
+  if raw:
+    registry = json.loads(raw)
+    if not isinstance(registry, list):
+      raise SystemExit("GPU_HOUSEKEEPER_RUNTIME_REGISTRY must be a JSON array")
+  break
+PY
 fi
 
 if [[ -z "${GPU_HOUSEKEEPER_HOST_ID:-}" ]]; then
@@ -139,3 +185,11 @@ fi
 docker compose "${COMPOSE_ENV_ARGS[@]}" -p gpu-housekeeper -f "$COMPOSE_FILE" \
   up -d --build --force-recreate --remove-orphans
 echo "gpu-housekeeper service started"
+
+# Keep an out-of-repo backup of the host configuration so a future
+# checkout reset cannot silently strip the runtime registry again.
+if [[ -f "$HOUSEKEEPER_ENV_FILE" ]]; then
+  mkdir -p "$(dirname "$ENV_BACKUP_FILE")"
+  cp -p "$HOUSEKEEPER_ENV_FILE" "$ENV_BACKUP_FILE"
+  chmod 600 "$ENV_BACKUP_FILE"
+fi

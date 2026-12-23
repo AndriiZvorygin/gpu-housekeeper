@@ -47,6 +47,17 @@ class HousekeeperServerConfigTests(unittest.TestCase):
     self.assertIn("COPY service/housekeeper_policy/ /service/housekeeper_policy/", dockerfile.read_text())
     self.assertIn("COPY service/state.py /service/state.py", dockerfile.read_text())
 
+  def test_begin_fails_closed_without_host_env_on_redeploy(self):
+    begin = (pathlib.Path(__file__).parents[1] / "command" / "begin.sh").read_text()
+    # An existing Housekeeper must never be restarted with defaults only:
+    # the gitignored env file carries the runtime registry.
+    self.assertIn("refusing to restart gpu-housekeeper", begin)
+    self.assertIn("docker inspect gpu-housekeeper", begin)
+    self.assertIn("GPU_HOUSEKEEPER_RUNTIME_REGISTRY must be a JSON array", begin)
+    # A missing default env file is restored from the out-of-repo backup.
+    self.assertIn("restored $HOUSEKEEPER_ENV_FILE from $ENV_BACKUP_FILE", begin)
+    self.assertIn("ENV_BACKUP_FILE", begin)
+
   def test_compose_defines_betelgeuse_glimmer_for_sm86_hosts(self):
     compose = (pathlib.Path(__file__).parents[1] / "service" / "compose.gpu.yaml").read_text()
     self.assertIn("  betelgeuse-glimmer:", compose)
