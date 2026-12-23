@@ -47,6 +47,18 @@ class HousekeeperServerConfigTests(unittest.TestCase):
     self.assertIn("COPY service/housekeeper_policy/ /service/housekeeper_policy/", dockerfile.read_text())
     self.assertIn("COPY service/state.py /service/state.py", dockerfile.read_text())
 
+  def test_compose_defines_betelgeuse_glimmer_for_sm86_hosts(self):
+    compose = (pathlib.Path(__file__).parents[1] / "service" / "compose.gpu.yaml").read_text()
+    self.assertIn("  betelgeuse-glimmer:", compose)
+    self.assertIn('image: nvidia/cuda:13.0.0-cudnn-runtime-ubuntu24.04', compose)
+    self.assertIn('entrypoint: ["/opt/betelgeuse/bin/bel-server"]', compose)
+    self.assertIn('source: ${GPU_HOUSEKEEPER_BETELGEUSE_DIR:-/tmp}', compose)
+    self.assertIn('source: ${GPU_HOUSEKEEPER_BETELGEUSE_MODEL_DIR:-/tmp}', compose)
+    self.assertIn("--glimmer-mode", compose)
+    begin = (pathlib.Path(__file__).parents[1] / "command" / "begin.sh").read_text()
+    self.assertIn("betelgeuse-glimmer", begin)
+    self.assertIn("GPU_HOUSEKEEPER_BETELGEUSE_DIR", begin)
+
   def test_server_defaults_to_port_18886_and_allows_explicit_override(self):
     self.assertEqual(server.parse_server_args([]).port, 18886)
     self.assertEqual(server.parse_server_args(["--port", "8090"]).port, 8090)

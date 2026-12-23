@@ -123,6 +123,15 @@ if [[ "$glimmer_registered" == "true" ]]; then
     --profile managed-runtimes create --force-recreate --pull never --no-build glimmer
 fi
 
+# Betelgeuse Glimmer is host-local: create (do not start) its container only
+# when this host has a Betelgeuse install configured. Runtime start/stop is
+# then owned by Housekeeper through the glimmer registry entry.
+if [[ -f "$HOUSEKEEPER_ENV_FILE" ]] && grep -Eq '^(export )?GPU_HOUSEKEEPER_BETELGEUSE_DIR=.+' "$HOUSEKEEPER_ENV_FILE"; then
+  echo "recreating configured Betelgeuse Glimmer container without starting it"
+  docker compose "${COMPOSE_ENV_ARGS[@]}" -p gpu-housekeeper -f "$COMPOSE_FILE" \
+    --profile managed-runtimes create --force-recreate --pull never --no-build betelgeuse-glimmer
+fi
+
 docker compose "${COMPOSE_ENV_ARGS[@]}" -p gpu-housekeeper -f "$COMPOSE_FILE" \
   up -d --build --force-recreate --remove-orphans
 echo "gpu-housekeeper service started"

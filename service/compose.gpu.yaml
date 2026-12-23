@@ -116,6 +116,64 @@ services:
         read_only: true
         bind:
           create_host_path: false
+  # Betelgeuse Glimmer (FQ4_G256 / MT12 + DFlash-2, host-backed BasinKV KV)
+  # for 12 GB SM86 cards. bel-server requires glibc >= 2.38, so it runs in a
+  # CUDA 13 / Ubuntu 24.04 container with the install bind-mounted read-only
+  # (same pattern as llamampere-qwen4). Registered host-locally as the
+  # `glimmer` runtime; only hosts that set GPU_HOUSEKEEPER_BETELGEUSE_DIR
+  # create this container (see command/begin.sh).
+  betelgeuse-glimmer:
+    container_name: betelgeuse-glimmer
+    profiles: [managed-runtimes]
+    image: nvidia/cuda:13.0.0-cudnn-runtime-ubuntu24.04
+    entrypoint: ["/opt/betelgeuse/bin/bel-server"]
+    command:
+      - -m
+      - /models/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF/Muse-Glimmer-1.5-30B-FQ4-G256.gguf
+      - -c
+      - "262144"
+      - --parallel
+      - "1"
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "18080"
+      - -a
+      - Muse-Glimmer-1.5-30B
+      - --temp
+      - "0"
+      - --glimmer-mode
+      - agent
+      - --glimmer-draft
+      - /models/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF/drafts/Muse-Glimmer-DFlash-mix.gguf
+    networks:
+      - default
+    expose:
+      - "18080"
+    restart: unless-stopped
+    runtime: nvidia
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    volumes:
+      - type: bind
+        source: ${GPU_HOUSEKEEPER_BETELGEUSE_DIR:-/tmp}
+        target: /opt/betelgeuse
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GPU_HOUSEKEEPER_BETELGEUSE_MODEL_DIR:-/tmp}
+        target: /models/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF
+        read_only: true
+        bind:
+          create_host_path: false
   gpu-housekeeper:
     container_name: gpu-housekeeper
     build:
