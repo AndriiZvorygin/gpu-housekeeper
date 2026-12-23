@@ -7590,6 +7590,35 @@ class HousekeeperLatencyAndAffinityTests(unittest.TestCase):
         self.assertEqual(route["selected"]["hostId"], expected)
         self.assertEqual(probe.call_args.kwargs["wait_seconds"], server._QWEN4_BUSY_PEER_ROUTE_WAIT_SEC)
 
+  def test_glimmer_pending_peer_probe_retries_instead_of_local_queue(self):
+    job = {"runtimeName": "glimmer", "profileName": "glimmer"}
+    local = {"hostId": "mriczo", "available": True, "immediate": False, "busy": True}
+    with patch.object(server, "configured_peers", return_value={"swac": "http://swac"}), \
+         patch.object(server, "local_route_state", return_value=local), \
+         patch.object(server, "peer_route_candidate_quick", return_value=None):
+      route = server.select_route({}, job, {}, "mriczo")
+    self.assertIsNone(route["selected"])
+    self.assertTrue(route["retryable"])
+    self.assertEqual(route["selectionPolicy"], "peer-probe-pending")
+
+  def test_glimmer_idle_local_does_not_wait_on_pending_peer_probe(self):
+    job = {"runtimeName": "glimmer", "profileName": "glimmer"}
+    local = {"hostId": "mriczo", "available": True, "immediate": True, "score": 20}
+    with patch.object(server, "configured_peers", return_value={"swac": "http://swac"}), \
+         patch.object(server, "local_route_state", return_value=local), \
+         patch.object(server, "peer_route_candidate_quick", return_value=None):
+      route = server.select_route({}, job, {}, "mriczo")
+    self.assertEqual(route["selected"]["hostId"], "mriczo")
+    self.assertFalse(route.get("retryable", False))
+
+  def test_glimmer_explicit_pin_to_busy_local_stays_local(self):
+    job = {"runtimeName": "glimmer", "profileName": "glimmer"}
+    local = {"hostId": "mriczo", "available": True, "immediate": False, "busy": True}
+    with patch.object(server, "local_route_state", return_value=local):
+      route = server.select_route({"targetHostId": "mriczo"}, job, {}, "mriczo")
+    self.assertEqual(route["selected"]["hostId"], "mriczo")
+    self.assertEqual(route["selectionPolicy"], "explicit-target")
+
   def test_qwen4_busy_local_waits_for_warm_idle_peer_route_probe(self):
     job = {
       "runtimeName": "strata",
@@ -10257,6 +10286,70 @@ class InferenceStageAndGpuUtilizationTests(unittest.TestCase):
   def test_stage_unknown_for_empty_or_missing_slots(self):
     self.assertIsNone(server.inference_stage_from_slots([]))
     self.assertIsNone(server.inference_stage_from_slots(None))
+
+  def test_stage_decoding_when_generation_counter_advanced(self):
+    self.assertEqual(
+      server.inference_stage_from_slots([
+        {"is_processing": True, "n_prompt_tokens": 25960,
+         "n_prompt_tokens_processed": 100, "n_prompt_tokens_cache": 25165,
+         "next_token": [{"n_decoded": 42}]}
+      ]),
+      "decoding",
+    )
+
+  def test_prompt_progress_reports_uncached_work_remaining(self):
+    self.assertEqual(
+      server.slot_prompt_progress([
+        {"is_processing": True, "n_prompt_tokens": 130000,
+         "n_prompt_tokens_cache": 120000, "n_prompt_tokens_processed": 3400}
+      ]),
+      {"promptTokens": 130000, "cachedTokens": 120000, "uncachedTokens": 10000,
+       "uncachedLeft": 6600, "progressPercent": 34},
+    )
+
+  def test_prompt_progress_none_when_fully_cached_or_idle(self):
+    self.assertIsNone(server.slot_prompt_progress([
+      {"is_processing": True, "n_prompt_tokens": 1024, "n_prompt_tokens_cache": 1024}
+    ]))
+    self.assertIsNone(server.slot_prompt_progress([
+      {"is_processing": False, "n_prompt_tokens": 1024}
+    ]))
+    self.assertIsNone(server.slot_prompt_progress(None))
+
+  def test_prompt_progress_none_when_processed_exceeds_uncached(self):
+    # Inconsistent counters read as unknown, not an invented 100%.
+    self.assertIsNone(server.slot_prompt_progress([
+      {"is_processing": True, "n_prompt_tokens": 1000,
+       "n_prompt_tokens_cache": 900, "n_prompt_tokens_processed": 200}
+    ]))
+
+
+class SessionDisplayTagTests(unittest.TestCase):
+  def test_tag_derives_from_valid_affinity_digest(self):
+    self.assertEqual(server.session_display_tag("a31f92bc" + "0" * 56), "a31f92bc")
+
+  def test_tag_rejects_short_or_malformed_ids(self):
+    self.assertEqual(server.session_display_tag("a31f92bc"), "")
+    self.assertEqual(server.session_display_tag("zz" + "0" * 62), "")
+    self.assertEqual(server.session_display_tag(""), "")
+    self.assertEqual(server.session_display_tag(None), "")
+
+  def test_normalize_display_tag_accepts_only_eight_hex(self):
+    self.assertEqual(server.normalize_session_display_tag("A31F92BC"), "a31f92bc")
+    self.assertEqual(server.normalize_session_display_tag("a31f92bcff"), "")
+    self.assertEqual(server.normalize_session_display_tag("not-hex!"), "")
+
+  def test_minimal_jobs_emits_session_tag_without_full_digest(self):
+    job = {
+      "remoteJobId": "job-test1", "status": "running", "runtimeName": "glimmer",
+      "profileName": "glimmer", "submittedAt": "2026-12-23T00:00:00Z",
+      "sessionAffinityId": "a31f92bc" + "1" * 56,
+    }
+    with patch.dict(server._JOBS, {job["remoteJobId"]: job}, clear=True):
+      summary = server.minimal_jobs()[0]
+    self.assertEqual(summary["sessionTag"], "a31f92bc")
+    self.assertNotIn("sessionAffinityId", summary)
+    self.assertNotIn(job["sessionAffinityId"], json.dumps(summary))
 
   def _parse_nvidia_smi_with_fake_proc(self, stdout):
     # Earlier tests monkeypatch server.parse_nvidia_smi without restoring it,

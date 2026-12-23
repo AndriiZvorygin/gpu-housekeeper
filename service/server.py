@@ -1578,6 +1578,7 @@ def minimal_jobs() -> List[Dict[str, Any]]:
       "submittedAt": job.get("submittedAt") or "",
       "startedAt": job.get("startedAt") or "",
       "executionHostId": job.get("executionHostId") or "",
+      "sessionTag": normalize_session_display_tag(job.get("sessionDisplayTag")) or session_display_tag(job.get("sessionAffinityId")),
       "source": job.get("source") or {"hostId": "unknown"},
       "forwarded": bool(job.get("forwarded", False))
     })
@@ -2059,6 +2060,17 @@ def session_affinity_id(payload: Dict[str, Any]) -> str:
   profile_name = normalize_text(payload.get("profileName"))
   digest = sha256(f"{runtime_name}\0{profile_name}\0{key}".encode("utf-8")).hexdigest()
   return digest
+
+
+def session_display_tag(affinity_id: Any) -> str:
+  """Short, display-only tag for a validated session affinity digest."""
+  value = normalize_text(affinity_id).lower()
+  return value[:8] if re.fullmatch(r"[a-f0-9]{64}", value) else ""
+
+
+def normalize_session_display_tag(value: Any) -> str:
+  value = normalize_text(value).lower()
+  return value if re.fullmatch(r"[a-f0-9]{8}", value) else ""
 
 
 def session_affinity_state_path() -> Path:
@@ -4171,6 +4183,19 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
       "selectionPolicy": "session-affinity"
     }
 
+  if glimmer_job and route_probe_pending and not local.get("immediate"):
+    # A peer's capacity is still being refreshed; queueing locally now
+    # would strand the job behind a busy slot even if a peer is idle.
+    # submit_job retries retryable routes within a bounded budget.
+    return {
+      "selected": None,
+      "candidates": candidates,
+      "forwarded": False,
+      "retryable": True,
+      "reason": "peer capacity is still being refreshed; deferring local queue",
+      "selectionPolicy": "peer-probe-pending"
+    }
+
   if qwen4_pool_job and any(item.get("available") for item in candidates):
     with _QWEN4_ROUTE_LOCK:
       balanced_candidates = []
@@ -4439,6 +4464,9 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
     ),
     **({"modelRoutingName": routing_model_name} if not llm_pool_job and forwarded_runtime == "strata" and normalize_text(selected.get("resolvedModel")) and routing_model_name else {}),
     **({"sessionAffinityId": normalize_text(job.get("sessionAffinityId"))} if not llm_pool_job and normalize_text(job.get("sessionAffinityId")) else {}),
+    # Display-only; carried on every hop so peers keep the session tag
+    # even when pool forwarding drops the affinity id itself.
+    **({"sessionDisplayTag": normalize_session_display_tag(job.get("sessionDisplayTag")) or session_display_tag(job.get("sessionAffinityId"))} if normalize_session_display_tag(job.get("sessionDisplayTag")) or session_display_tag(job.get("sessionAffinityId")) else {}),
     "deviceId": selected_device,
     "dischargeAllowed": job.get("dischargeAllowed", True),
     "source": job.get("source") or {"hostId": "unknown"},
@@ -4708,6 +4736,9 @@ def submit_job(
     affinity_id = session_affinity_id(payload)
   except ValueError as err:
     return {"accepted": False, "error": normalize_text(err)}
+  # Display-only tag; placement never reads it. Preserve a validated tag
+  # carried over a forwarding hop, else derive it from the affinity id.
+  display_tag = normalize_session_display_tag(payload.get("sessionDisplayTag")) or session_display_tag(affinity_id)
 
   if not handle_id or not runtime_name or not profile_name:
     return {
@@ -4940,6 +4971,7 @@ def submit_job(
     "priority": priority,
     "jobSpec": job_spec,
     "sessionAffinityId": affinity_id,
+    "sessionDisplayTag": display_tag,
     "targetHostId": target_host_id,
     "deviceId": normalize_text(payload.get("deviceId")),
     "dischargeAllowed": payload.get("dischargeAllowed", True) is not False,
@@ -8124,6 +8156,21 @@ def request_llama_cpp_json(
   return parse_response(result.get("stdout") or "{}")
 
 
+def _slot_int(slot: Dict[str, Any], key: str) -> int:
+  try:
+    return int(slot.get(key) or 0)
+  except (TypeError, ValueError, OverflowError):
+    return 0
+
+
+def _slot_decoded(slot: Dict[str, Any]) -> int:
+  """Tokens already emitted by this slot; authoritative decode signal."""
+  next_token = slot.get("next_token")
+  if isinstance(next_token, list) and next_token and isinstance(next_token[0], dict):
+    return _slot_int(next_token[0], "n_decoded")
+  return 0
+
+
 def inference_stage_from_slots(slots: Any) -> Optional[str]:
   """Derive prefill/decoding/idle from a llama.cpp-style /slots payload."""
   if not isinstance(slots, list) or not slots:
@@ -8133,26 +8180,57 @@ def inference_stage_from_slots(slots: Any) -> Optional[str]:
     if not isinstance(slot, dict) or not slot.get("is_processing"):
       continue
     any_processing = True
-    try:
-      prompt_tokens = int(slot.get("n_prompt_tokens") or 0)
-      processed = int(slot.get("n_prompt_tokens_processed") or 0)
-      # n_prompt_tokens_processed counts only uncached tokens; prompt
-      # tokens served from the KV cache are already done. Prefill is
-      # finished once processed + cached covers the whole prompt.
-      cached = int(slot.get("n_prompt_tokens_cache") or 0)
-    except (TypeError, ValueError, OverflowError):
-      prompt_tokens, processed, cached = 0, 0, 0
+    if _slot_decoded(slot) > 0:
+      return "decoding"
+    prompt_tokens = _slot_int(slot, "n_prompt_tokens")
+    processed = _slot_int(slot, "n_prompt_tokens_processed")
+    # n_prompt_tokens_processed counts only uncached tokens; prompt
+    # tokens served from the KV cache are already done. Prefill is
+    # finished once processed + cached covers the whole prompt.
+    cached = _slot_int(slot, "n_prompt_tokens_cache")
     if prompt_tokens > 0 and processed + cached < prompt_tokens:
       return "prefill"
   return "decoding" if any_processing else "idle"
 
 
-def runtime_inference_stage(runtime_entry: Dict[str, Any]) -> Optional[str]:
-  """Best-effort current inference stage for llama.cpp-family runtimes.
+def slot_prompt_progress(slots: Any) -> Optional[Dict[str, Any]]:
+  """Uncached-prompt work remaining for the first busy slot, if measurable.
+
+  Only reported while prefill is in flight and some prompt work was not
+  served from the KV cache. Returns None when idle, fully cached, or the
+  counters are missing or inconsistent beyond clamping.
+  """
+  if not isinstance(slots, list) or not slots:
+    return None
+  for slot in slots:
+    if not isinstance(slot, dict) or not slot.get("is_processing") or _slot_decoded(slot) > 0:
+      continue
+    prompt_tokens = _slot_int(slot, "n_prompt_tokens")
+    if prompt_tokens <= 0:
+      return None
+    cached = min(prompt_tokens, max(0, _slot_int(slot, "n_prompt_tokens_cache")))
+    uncached = prompt_tokens - cached
+    if uncached <= 0:
+      return None
+    processed = max(0, _slot_int(slot, "n_prompt_tokens_processed"))
+    if processed > uncached or uncached - processed <= 0:
+      return None
+    return {
+      "promptTokens": prompt_tokens,
+      "cachedTokens": cached,
+      "uncachedTokens": uncached,
+      "uncachedLeft": uncached - processed,
+      "progressPercent": round(100 * processed / uncached),
+    }
+  return None
+
+
+def fetch_runtime_slots(runtime_entry: Dict[str, Any]) -> Optional[List[Any]]:
+  """Best-effort /slots probe for llama.cpp-family runtimes.
 
   Returns None when the runtime is not a slot-probing kind, has no
-  configured URL, or the /slots probe fails; status consumers treat
-  None as unknown rather than idle.
+  configured URL, or the probe fails; status consumers treat None as
+  unknown rather than idle.
   """
   runtime_name = normalize_text(runtime_entry.get("runtimeName")).lower()
   runtime_mode = normalize_text(runtime_entry.get("runtimeMode")).lower()
@@ -8166,7 +8244,25 @@ def runtime_inference_stage(runtime_entry: Dict[str, Any]) -> Optional[str]:
       slots = json.loads(response.read().decode("utf-8", errors="replace"))
   except Exception:
     return None
-  return inference_stage_from_slots(slots)
+  return slots if isinstance(slots, list) and slots else None
+
+
+def runtime_slot_telemetry(runtime_entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+  """Single-probe stage, prompt progress and slot count for status."""
+  slots = fetch_runtime_slots(runtime_entry)
+  if slots is None:
+    return None
+  return {
+    "stage": inference_stage_from_slots(slots),
+    "promptProgress": slot_prompt_progress(slots),
+    "slotCount": len(slots),
+  }
+
+
+def runtime_inference_stage(runtime_entry: Dict[str, Any]) -> Optional[str]:
+  """Best-effort current inference stage for llama.cpp-family runtimes."""
+  telemetry = runtime_slot_telemetry(runtime_entry)
+  return telemetry.get("stage") if telemetry else None
 
 
 def llama_cpp_model_names(runtime_entry: Optional[Dict[str, Any]] = None) -> List[str]:
@@ -8381,9 +8477,20 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
     status["exclusiveHostGpu"] = bool(entry.get("exclusiveHostGpu", False))
     status["deviceId"] = normalize_text(entry.get("deviceId"))
     if normalize_text(status.get("status")).lower() == "running":
-      stage = runtime_inference_stage(entry)
-      if stage:
-        status["stage"] = stage
+      telemetry = runtime_slot_telemetry(entry)
+      if telemetry:
+        if telemetry.get("stage"):
+          status["stage"] = telemetry["stage"]
+        if telemetry.get("promptProgress"):
+          status["promptProgress"] = telemetry["promptProgress"]
+        if telemetry.get("slotCount"):
+          status["slotCount"] = telemetry["slotCount"]
+    try:
+      configured_cache_ram = max(0, int(entry.get("cacheRamMb") or 0))
+    except (TypeError, ValueError, OverflowError):
+      configured_cache_ram = 0
+    if configured_cache_ram:
+      status["cacheRamMb"] = configured_cache_ram
     out.append(status)
   return out
 
