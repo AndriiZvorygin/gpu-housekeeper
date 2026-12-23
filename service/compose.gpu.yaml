@@ -177,8 +177,11 @@ services:
   gpu-housekeeper:
     container_name: gpu-housekeeper
     build:
-      context: ../../..
-      dockerfile: container/gpu-housekeeper/Dockerfile
+      # Context is this directory (the housekeeper repo root, whether it is
+      # the standalone repo or the pyash submodule); the Dockerfile COPYs
+      # service/... paths relative to it.
+      context: ..
+      dockerfile: Dockerfile
       network: host
     image: liberit/gpu-housekeeper:latest
     entrypoint: ["python3", "/service/server.py"]
