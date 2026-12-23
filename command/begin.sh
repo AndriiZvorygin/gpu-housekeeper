@@ -109,8 +109,12 @@ if raw is None:
   print("false")
 else:
   registry = json.loads(raw)
+  # Only the original Glimmer image is built here; a host-local glimmer
+  # entry backed by betelgeuse-glimmer is created by its own block below.
   print(str(any(
-    isinstance(item, dict) and str(item.get("runtimeName", "")).lower() == "glimmer"
+    isinstance(item, dict)
+    and str(item.get("runtimeName", "")).lower() == "glimmer"
+    and str(item.get("containerName", "")).lower() == "glimmer"
     for item in registry
   )).lower())
 PY
