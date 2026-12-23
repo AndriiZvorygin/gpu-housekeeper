@@ -1963,6 +1963,7 @@ def peer_route_cache_signature(job: Dict[str, Any]) -> str:
     "resource": resource,
     "model": normalize_text(payload.get("model")),
     "contextLength": options.get("num_ctx") or payload.get("context_length") or payload.get("contextWindow") or 0,
+    "promptEstimate": estimated_prompt_tokens(job),
   }
   return json.dumps(signature, sort_keys=True, separators=(",", ":"))
 
@@ -2654,6 +2655,52 @@ def strata_vision_available(status: Dict[str, Any]) -> Optional[bool]:
   return None
 
 
+def estimated_prompt_tokens(job: Dict[str, Any]) -> int:
+  """Conservative prompt-size estimate for routing capacity checks.
+
+  The Housekeeper has no tokenizer, so text is counted at 3.5
+  characters per token (deliberately pessimistic: underestimating is
+  what sends an oversized prompt to a host that rejects it). Image
+  parts get a flat allowance. Returns 0 when the payload has no
+  messages to measure.
+  """
+  job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  payload = job_spec.get("payload") if isinstance(job_spec.get("payload"), dict) else {}
+  messages = payload.get("messages")
+  if not isinstance(messages, list) or not messages:
+    return 0
+  chars = 0
+  for message in messages:
+    if not isinstance(message, dict):
+      continue
+    content = message.get("content")
+    if isinstance(content, str):
+      chars += len(content)
+    elif isinstance(content, list):
+      for part in content:
+        if isinstance(part, dict) and isinstance(part.get("text"), str):
+          chars += len(part["text"])
+        elif isinstance(part, dict) and part.get("type") == "image_url":
+          chars += 768 * 4
+    chars += 16
+  try:
+    max_tokens = int(payload.get("max_tokens") or payload.get("max_completion_tokens") or 1024)
+  except (TypeError, ValueError, OverflowError):
+    max_tokens = 1024
+  return math.ceil(chars / 3.5) + max(0, max_tokens)
+
+
+def context_capacity_block(estimate: int, capacity: int) -> Optional[str]:
+  if estimate <= 0 or capacity <= 0:
+    return None
+  if estimate > capacity:
+    return (
+      f"context {capacity:,} too small for estimated prompt + output "
+      f"(~{estimate:,} tokens)"
+    )
+  return None
+
+
 def local_route_state(job: Dict[str, Any], runtime_registry: Dict[str, Dict[str, Any]], host_id: str) -> Dict[str, Any]:
   runtime_name = normalize_text(job.get("runtimeName")).lower()
   qwen4_local_model = ""
@@ -2699,6 +2746,22 @@ def local_route_state(job: Dict[str, Any], runtime_registry: Dict[str, Dict[str,
       "reason": f"runtime not managed: {runtime_name}"
     }
   runtime_entry = runtime_registry[runtime_name]
+  if runtime_name in {"glimmer", "llama.cpp", "strata", "qwen4_fast"}:
+    capacity = max(0, int(runtime_entry.get("defaultContextLength") or 0)) if isinstance(runtime_entry, dict) else 0
+    if not capacity and runtime_name in {"llama.cpp", "glimmer"}:
+      try:
+        capacity = max(0, int(llama_cpp_context_from_properties(llama_cpp_runtime_properties(runtime_entry)) or 0))
+      except Exception:
+        capacity = 0
+    block = context_capacity_block(estimated_prompt_tokens(job), capacity)
+    if block:
+      return {
+        "hostId": host_id,
+        "available": False,
+        "immediate": False,
+        "deviceId": explicit_execution_device_id(job),
+        "reason": block
+      }
   if runtime_name == "llama.cpp" and llama_cpp_job_requires_vision(job):
     # Image jobs may only run on a host whose llama.cpp actually loaded a vision
     # projector (/props reports modalities.vision). Decline here so the router
@@ -3187,6 +3250,14 @@ def peer_route_candidate(
       runtime = next((item for item in runtimes if normalize_text(item.get("runtimeName")).lower() == runtime_name), None)
   if not isinstance(runtime, dict):
     return {"hostId": peer_host_id, "url": peer_url, "available": False, "reason": f"runtime not advertised: {runtime_name}"}
+  if runtime_name in {"glimmer", "llama.cpp", "strata", "qwen4_fast"}:
+    try:
+      peer_capacity = max(0, int(runtime.get("contextLength") or 0))
+    except (TypeError, ValueError, OverflowError):
+      peer_capacity = 0
+    block = context_capacity_block(estimated_prompt_tokens(job), peer_capacity)
+    if block:
+      return {"hostId": peer_host_id, "url": peer_url, "available": False, "reason": block}
   if runtime_name == "llama.cpp":
     job_spec = candidate_job.get("jobSpec") if isinstance(candidate_job.get("jobSpec"), dict) else {}
     payload = job_spec.get("payload") if isinstance(job_spec.get("payload"), dict) else job_spec

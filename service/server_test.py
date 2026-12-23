@@ -10401,6 +10401,60 @@ class InferenceStageAndGpuUtilizationTests(unittest.TestCase):
     ]))
 
 
+class ContextCapacityRoutingTests(unittest.TestCase):
+  def test_estimate_counts_text_and_output_allowance(self):
+    job = {"jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "x" * 3500}],
+      "max_tokens": 1000}}}
+    estimate = server.estimated_prompt_tokens(job)
+    self.assertGreaterEqual(estimate, 1000 + 1000)
+    self.assertLessEqual(estimate, 1000 + 1000 + 20)
+
+  def test_local_route_state_rejects_context_too_small(self):
+    job = {"runtimeName": "glimmer", "profileName": "glimmer", "jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "x" * (350 * 3000)}], "max_tokens": 1024}}}
+    registry = {"glimmer": {"runtimeName": "glimmer", "containerName": "g",
+                            "runtimeMode": "llama.cpp-openai", "defaultContextLength": 262144}}
+    with patch.object(server, "parse_nvidia_smi", return_value={"available": True, "devices": []}), \
+         patch.object(server, "routing_estimate_snapshot", return_value={}):
+      state = server.local_route_state(job, registry, "swac")
+    self.assertFalse(state["available"])
+    self.assertIn("262,144", state["reason"])
+
+  def test_local_route_state_accepts_fitting_context(self):
+    job = {"runtimeName": "glimmer", "profileName": "glimmer", "jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "hello"}], "max_tokens": 16}}}
+    registry = {"glimmer": {"runtimeName": "glimmer", "containerName": "g",
+                            "runtimeMode": "llama.cpp-openai", "defaultContextLength": 262144}}
+    with patch.object(server, "parse_nvidia_smi", return_value={"available": True, "devices": []}), \
+         patch.object(server, "routing_estimate_snapshot", return_value={"loadingEstimates": {}, "loadingObservations": {}, "callEstimates": {}}):
+      state = server.local_route_state(job, registry, "swac")
+    self.assertTrue(state["available"])
+
+  def test_peer_candidate_rejects_context_too_small(self):
+    job = {"runtimeName": "glimmer", "profileName": "glimmer", "jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "x" * (350 * 3000)}], "max_tokens": 1024}}}
+    snapshot = {
+      "runtimes": [{"runtimeName": "glimmer", "status": "running", "loaded": True,
+                    "contextLength": 262144, "model": "glimmer"}],
+      "gpuReservations": [], "queueDepth": 0,
+    }
+    candidate = server.peer_route_candidate("swac", "http://swac:18886", job, snapshot_data=snapshot)
+    self.assertFalse(candidate["available"])
+    self.assertIn("262,144", candidate["reason"])
+
+  def test_peer_candidate_accepts_fitting_context(self):
+    job = {"runtimeName": "glimmer", "profileName": "glimmer", "jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "hello"}], "max_tokens": 16}}}
+    snapshot = {
+      "runtimes": [{"runtimeName": "glimmer", "status": "running", "loaded": True,
+                    "contextLength": 262144, "model": "glimmer"}],
+      "gpuReservations": [], "queueDepth": 0,
+    }
+    candidate = server.peer_route_candidate("swac", "http://swac:18886", job, snapshot_data=snapshot)
+    self.assertTrue(candidate["available"])
+
+
 class GlimmerSlotSnapshotTests(unittest.TestCase):
   def setUp(self):
     server._GLIMMER_SNAPSHOTS.clear()
