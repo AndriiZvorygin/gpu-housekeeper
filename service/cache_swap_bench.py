@@ -115,15 +115,17 @@ class SlotsSampler:
 
 def run_pinned(transport: BenchTransport, *, target_host: str,
                model: str, messages: List[Dict[str, Any]], max_tokens: int,
-               slots_url: Optional[str] = None) -> Dict[str, Any]:
+               slots_url: Optional[str] = None,
+               session: Optional[str] = None) -> Dict[str, Any]:
     """One pinned Glimmer submission; TTFT from the first content chunk."""
     started = time.monotonic()
-    payload = {
+    payload: Dict[str, Any] = {
         "handleId": f"cache-swap-bench-{uuid.uuid4().hex[:12]}",
         "runtimeName": "glimmer",
         "profileName": "glimmer",
         "targetHostId": target_host,
         "priority": 100,
+        **({"sessionAffinityKey": f"cache-swap-bench-{session}"} if session else {}),
         "jobSpec": {
             "kind": "glimmer-chat",
             "payload": {
@@ -207,7 +209,7 @@ def run_benchmark(transport: BenchTransport, *, target_host: str,
         result = run_pinned(
             transport, target_host=target_host, model=model,
             messages=step["messages"], max_tokens=max_tokens,
-            slots_url=slots_url)
+            slots_url=slots_url, session=step["session"])
         record = {"session": step["session"], "kind": step["kind"], **result}
         if slots_url:
             record["slotsAfter"] = sample_slots(transport, slots_url)

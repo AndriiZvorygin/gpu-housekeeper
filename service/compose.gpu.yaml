@@ -142,6 +142,10 @@ services:
       - Muse-Glimmer-1.5-30B
       - --temp
       - "0"
+      - --cache-ram
+      - "16384"
+      - --slot-save-path
+      - /data/snapshots
       - --glimmer-mode
       - agent
       - --glimmer-draft
@@ -162,6 +166,9 @@ services:
     environment:
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
     volumes:
+      - type: volume
+        source: glimmer-snapshots
+        target: /data/snapshots
       - type: bind
         source: ${GPU_HOUSEKEEPER_BETELGEUSE_DIR:-/tmp}
         target: /opt/betelgeuse
@@ -301,3 +308,7 @@ networks:
   comfyui:
     external: true
     name: ${GPU_HOUSEKEEPER_COMFYUI_DOCKER_NETWORK:-comfyui_default}
+
+volumes:
+  glimmer-snapshots:
+    name: gpu-housekeeper-glimmer-snapshots
