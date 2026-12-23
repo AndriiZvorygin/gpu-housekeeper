@@ -187,6 +187,23 @@ class HousekeeperPolicyTests(unittest.TestCase):
     self.assertIs(selected, qwen)
     self.assertEqual(policy, "llm-expected-latency")
 
+  def test_llm_pool_uses_ollama_only_as_last_resort(self):
+    warm_ollama = {
+      "hostId": "macstudio", "runtimeName": "ollama", "resolvedModel": "qwen3.8:27b",
+      "available": True, "immediate": True, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 3, "estimatedLoadSeconds": 0
+    }
+    cold_glimmer = {
+      "hostId": "mriczo", "runtimeName": "glimmer", "resolvedModel": "Glimmer",
+      "available": True, "immediate": True, "warm": False, "queueDepth": 0,
+      "estimatedCallSeconds": 10, "estimatedLoadSeconds": 20
+    }
+    selected, _policy = routing.select_llm_pool_candidate([warm_ollama, cold_glimmer], "mriczo")
+    self.assertIs(selected, cold_glimmer)
+
+    selected, _policy = routing.select_llm_pool_candidate([warm_ollama], "mriczo")
+    self.assertIs(selected, warm_ollama)
+
   def test_llm_pool_uses_glimmer_only_when_no_qwen4_destination_is_available(self):
     unavailable_qwen = {
       "hostId": "swac", "runtimeName": "llama.cpp", "available": False,

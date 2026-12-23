@@ -65,21 +65,31 @@ def select_fastest_route_candidate(
   return next((item for item in equally_viable if item.get("hostId") == host_id), equally_viable[0]), "capacity-score"
 
 
+def _llm_pool_tier(item: Dict[str, Any]) -> int:
+  """Rank pool destinations: Qwen4 family, then Glimmer, then Ollama."""
+  runtime = normalize_runtime(item)
+  if runtime in {"strata", "llama.cpp", "qwen4_fast"}:
+    return 0
+  if runtime == "glimmer":
+    return 1
+  return 2
+
+
 def select_llm_pool_candidate(
   candidates: List[Dict[str, Any]],
   host_id: str
 ) -> tuple[Any, str]:
   """Choose an eligible generic LLM route by expected completion time.
 
-  Qwen4 destinations are primary: a glimmer candidate is a fallback and is
-  only selected when no non-glimmer candidate is available. Within a tier,
-  the latency rules below decide.
+  Tiers are Qwen4 destinations first, Glimmer as fallback, and Ollama as a
+  last resort. Within a tier, the latency rules below decide, preferring
+  immediate (idle-host) candidates over busy or capacity-waiting ones.
   """
   available = [item for item in candidates if item.get("available")]
   if not available:
     return None, "llm-no-compatible-route"
-  primary = [item for item in available if normalize_runtime(item) != "glimmer"]
-  pool = primary or available
+  best_tier = min(_llm_pool_tier(item) for item in available)
+  pool = [item for item in available if _llm_pool_tier(item) == best_tier]
   immediate = [item for item in pool if item.get("immediate")]
   pool = immediate or pool
 
