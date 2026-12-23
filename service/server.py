@@ -8443,10 +8443,41 @@ def runtime_slot_telemetry(runtime_entry: Dict[str, Any]) -> Optional[Dict[str, 
   }
 
 
+def runtime_stage_from_jobs(runtime_name: str) -> Optional[str]:
+  """Fallback stage from local job/chunk state when /slots is unusable.
+
+  bel-server's /slots blocks for the whole request, so during generation
+  the probe always times out. A running job with published chunks is
+  decoding; a running job with none yet is still prefilling. Only
+  locally executed jobs count; forwarded jobs belong to the peer.
+  """
+  name = normalize_text(runtime_name).lower()
+  if not name:
+    return None
+  with _LOCK:
+    jobs = list(_JOBS.values())
+    chunk_counts = {
+      job_id: len(window) for job_id, window in _JOB_CHUNKS.items()
+    }
+  running = [
+    job for job in jobs
+    if normalize_text(job.get("runtimeName")).lower() == name
+    and normalize_text(job.get("status")).lower() == "running"
+    and not bool(job.get("forwarded", False))
+  ]
+  if not running:
+    return None
+  if any(chunk_counts.get(normalize_text(job.get("remoteJobId")), 0) > 0 for job in running):
+    return "decoding"
+  return "prefill"
+
+
 def runtime_inference_stage(runtime_entry: Dict[str, Any]) -> Optional[str]:
   """Best-effort current inference stage for llama.cpp-family runtimes."""
   telemetry = runtime_slot_telemetry(runtime_entry)
-  return telemetry.get("stage") if telemetry else None
+  if telemetry and telemetry.get("stage"):
+    return telemetry["stage"]
+  return runtime_stage_from_jobs(runtime_entry.get("runtimeName"))
 
 
 def llama_cpp_model_names(runtime_entry: Optional[Dict[str, Any]] = None) -> List[str]:
@@ -8669,6 +8700,12 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
           status["promptProgress"] = telemetry["promptProgress"]
         if telemetry.get("slotCount"):
           status["slotCount"] = telemetry["slotCount"]
+      if not status.get("stage"):
+        # /slots may block for the whole request on some builds; fall
+        # back to local job/chunk activity instead of reporting unknown.
+        fallback_stage = runtime_stage_from_jobs(runtime_name)
+        if fallback_stage:
+          status["stage"] = fallback_stage
     launch_config = status.get("launchConfig") if isinstance(status.get("launchConfig"), dict) else {}
     if launch_config:
       # Effective settings verified from the container launch args.

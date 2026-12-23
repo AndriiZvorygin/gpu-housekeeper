@@ -10401,6 +10401,32 @@ class InferenceStageAndGpuUtilizationTests(unittest.TestCase):
     ]))
 
 
+class RuntimeStageFromJobsTests(unittest.TestCase):
+  def _set_jobs(self, jobs, chunks):
+    with patch.dict(server._JOBS, jobs, clear=True), patch.dict(server._JOB_CHUNKS, chunks, clear=True):
+      return server.runtime_stage_from_jobs("glimmer")
+
+  def test_decoding_when_running_job_has_chunks(self):
+    stage = self._set_jobs(
+      {"j1": {"remoteJobId": "j1", "runtimeName": "glimmer", "status": "running", "forwarded": False}},
+      {"j1": {"0": {"choices": []}}})
+    self.assertEqual(stage, "decoding")
+
+  def test_prefill_when_running_job_has_no_chunks(self):
+    stage = self._set_jobs(
+      {"j1": {"remoteJobId": "j1", "runtimeName": "glimmer", "status": "running", "forwarded": False}},
+      {})
+    self.assertEqual(stage, "prefill")
+
+  def test_none_without_running_local_jobs(self):
+    self.assertIsNone(self._set_jobs(
+      {"j1": {"remoteJobId": "j1", "runtimeName": "glimmer", "status": "queued", "forwarded": False}},
+      {}))
+    self.assertIsNone(self._set_jobs(
+      {"j1": {"remoteJobId": "j1", "runtimeName": "glimmer", "status": "running", "forwarded": True}},
+      {"j1": {"0": {}}}))
+
+
 class SessionDisplayTagTests(unittest.TestCase):
   def test_tag_derives_from_valid_affinity_digest(self):
     self.assertEqual(server.session_display_tag("a31f92bc" + "0" * 56), "a31f92bc")
