@@ -101,6 +101,9 @@ from state import (
   _PROFILES,
   _QWEN4_BUSY_PEER_ROUTE_WAIT_SEC,
   _QWEN4_PEER_ROUTE_WAIT_SEC,
+  _GLIMMER_ROUTE_LOCK,
+  _GLIMMER_ROUTE_RESERVATION_SEC,
+  _GLIMMER_ROUTE_RESERVATIONS,
   _QWEN4_ROUTE_LOCK,
   _QWEN4_ROUTE_RESERVATION_SEC,
   _QWEN4_ROUTE_RESERVATIONS,
@@ -3378,6 +3381,51 @@ def release_qwen4_route(host_id: str) -> None:
       _QWEN4_ROUTE_RESERVATIONS.pop(host, None)
 
 
+def glimmer_route_reservation_count(host_id: str, now: Optional[float] = None) -> int:
+  host = normalize_text(host_id).lower()
+  if not host:
+    return 0
+  current = time.monotonic() if now is None else now
+  with _GLIMMER_ROUTE_LOCK:
+    reservations = [
+      expires_at for expires_at in _GLIMMER_ROUTE_RESERVATIONS.get(host, [])
+      if expires_at > current
+    ]
+    if reservations:
+      _GLIMMER_ROUTE_RESERVATIONS[host] = reservations
+    else:
+      _GLIMMER_ROUTE_RESERVATIONS.pop(host, None)
+    return len(reservations)
+
+
+def reserve_glimmer_route(host_id: str) -> None:
+  host = normalize_text(host_id).lower()
+  if not host:
+    return
+  now = time.monotonic()
+  with _GLIMMER_ROUTE_LOCK:
+    reservations = [
+      expires_at for expires_at in _GLIMMER_ROUTE_RESERVATIONS.get(host, [])
+      if expires_at > now
+    ]
+    reservations.append(now + _GLIMMER_ROUTE_RESERVATION_SEC)
+    _GLIMMER_ROUTE_RESERVATIONS[host] = reservations
+
+
+def release_glimmer_route(host_id: str) -> None:
+  host = normalize_text(host_id).lower()
+  if not host:
+    return
+  with _GLIMMER_ROUTE_LOCK:
+    reservations = _GLIMMER_ROUTE_RESERVATIONS.get(host, [])
+    if reservations:
+      reservations.pop()
+    if reservations:
+      _GLIMMER_ROUTE_RESERVATIONS[host] = reservations
+    else:
+      _GLIMMER_ROUTE_RESERVATIONS.pop(host, None)
+
+
 def local_capacity_wait_active(host_id: str) -> bool:
   local_host_id = normalize_text(host_id).lower()
   with _LOCK:
@@ -4262,6 +4310,26 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
           "selectionPolicy": selection_policy
         }
 
+  if glimmer_job:
+    # A recent placement reservation means a near-simultaneous Glimmer
+    # submission already claimed this host; demote it so the next job
+    # spreads instead of double-forwarding into the same busy slot.
+    demoted = []
+    for item in candidates:
+      reservations = glimmer_route_reservation_count(item.get("hostId"))
+      if reservations:
+        item = {
+          **item,
+          "activeSlotBusy": bool(item.get("busy")),
+          "busy": True,
+          "immediate": False,
+          "queueDepth": int(item.get("queueDepth") or 0) + reservations,
+          "reservationCount": reservations,
+          "reason": "host has a recent Glimmer placement reservation"
+        }
+      demoted.append(item)
+    candidates = demoted
+
   immediate = [item for item in candidates if item.get("available") and item.get("immediate")]
   preferred_waiting_remote = [
     item for item in candidates
@@ -5071,6 +5139,11 @@ def submit_job(
         route = select_route(payload, job, runtime_registry, selected_host)
     selected = route.get("selected") or {}
     qwen4_route_reserved = normalize_text(route.get("selectionPolicy")).startswith("qwen4-pool-")
+    glimmer_route_reserved = (
+      normalize_text(job.get("runtimeName")).lower() == "glimmer" and bool(selected)
+    )
+    if glimmer_route_reserved:
+      reserve_glimmer_route(selected.get("hostId") or selected_host)
     if route.get("forwarded"):
       try:
         result = forward_job_to_peer(payload, job, route)
@@ -5088,6 +5161,8 @@ def submit_job(
           remember_session_affinity(affinity_id, normalize_text(result.get("executionHostId")) or normalize_text(selected.get("hostId")))
         if not result.get("accepted") and qwen4_route_reserved:
           release_qwen4_route(selected.get("hostId"))
+        if not result.get("accepted") and glimmer_route_reserved:
+          release_glimmer_route(selected.get("hostId"))
         return result
       except Exception as err:
         peer_host_id = normalize_text(selected.get("hostId"))
@@ -5095,6 +5170,8 @@ def submit_job(
           record_peer_failure(peer_host_id, normalize_text(err) or "forwarded submission failed")
         if qwen4_route_reserved:
           release_qwen4_route(peer_host_id)
+        if glimmer_route_reserved:
+          release_glimmer_route(peer_host_id)
         return {
           "accepted": False,
           "retryable": isinstance(err, PeerRequestError) and err.retryable,
@@ -5157,6 +5234,8 @@ def submit_job(
       except OSError as err:
         if qwen4_route_reserved:
           release_qwen4_route(selected_host)
+        if glimmer_route_reserved:
+          release_glimmer_route(selected_host)
         return {
           "accepted": False,
           "error": f"could not persist accepted job: {normalize_text(err)}",

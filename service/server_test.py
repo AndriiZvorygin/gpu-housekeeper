@@ -7590,6 +7590,31 @@ class HousekeeperLatencyAndAffinityTests(unittest.TestCase):
         self.assertEqual(route["selected"]["hostId"], expected)
         self.assertEqual(probe.call_args.kwargs["wait_seconds"], server._QWEN4_BUSY_PEER_ROUTE_WAIT_SEC)
 
+  def test_glimmer_reservation_demotes_immediate_host(self):
+    server._GLIMMER_ROUTE_RESERVATIONS.clear()
+    server.reserve_glimmer_route("mriczo")
+    self.assertEqual(server.glimmer_route_reservation_count("mriczo"), 1)
+    job = {"runtimeName": "glimmer", "profileName": "glimmer"}
+    local = {"hostId": "mriczo", "available": True, "immediate": True, "score": 20}
+    peer = {"hostId": "swac", "url": "http://swac", "available": True, "immediate": True, "score": 10}
+    with patch.object(server, "configured_peers", return_value={"swac": "http://swac"}), \
+         patch.object(server, "local_route_state", return_value=local), \
+         patch.object(server, "peer_route_candidate_quick", return_value=peer):
+      route = server.select_route({}, job, {}, "mriczo")
+    self.assertEqual(route["selected"]["hostId"], "swac")
+    server._GLIMMER_ROUTE_RESERVATIONS.clear()
+
+  def test_glimmer_reservation_expires_and_release_pops_one(self):
+    server._GLIMMER_ROUTE_RESERVATIONS.clear()
+    now = time.monotonic()
+    server.reserve_glimmer_route("swac")
+    server.reserve_glimmer_route("swac")
+    self.assertEqual(server.glimmer_route_reservation_count("swac", now=now + 1), 2)
+    server.release_glimmer_route("swac")
+    self.assertEqual(server.glimmer_route_reservation_count("swac", now=now + 1), 1)
+    self.assertEqual(server.glimmer_route_reservation_count("swac", now=now + 10), 0)
+    server._GLIMMER_ROUTE_RESERVATIONS.clear()
+
   def test_glimmer_pending_peer_probe_retries_instead_of_local_queue(self):
     job = {"runtimeName": "glimmer", "profileName": "glimmer"}
     local = {"hostId": "mriczo", "available": True, "immediate": False, "busy": True}
