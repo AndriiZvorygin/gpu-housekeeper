@@ -5847,8 +5847,12 @@ def llama_cpp_launch_config(inspect_item: Any) -> Dict[str, Any]:
   """
   if not isinstance(inspect_item, dict):
     return {}
-  config = inspect_item.get("Config")
-  args = config.get("Args") if isinstance(config, dict) else None
+  # docker inspect reports the command in top-level Args, with the
+  # executable itself in Config.Cmd (Config.Args is not populated).
+  args = inspect_item.get("Args")
+  if not isinstance(args, list):
+    config = inspect_item.get("Config")
+    args = config.get("Cmd") if isinstance(config, dict) else None
   if not isinstance(args, list):
     return {}
   flag_values: Dict[str, str] = {}

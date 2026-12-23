@@ -10456,34 +10456,38 @@ class SessionDisplayTagTests(unittest.TestCase):
 
 class LlamaCppLaunchConfigTests(unittest.TestCase):
   def test_parses_cache_ram_parallel_and_context(self):
-    item = {"Config": {"Args": [
+    item = {"Args": [
       "--model", "m.gguf", "--ctx-size", "524288", "--parallel", "1",
       "--cache-ram", "16384", "--slot-save-path", "/data/snapshots",
-    ]}}
+    ]}
     self.assertEqual(server.llama_cpp_launch_config(item), {
       "cacheRamMb": 16384, "parallelSlots": 1, "contextLength": 524288,
       "slotSavePath": "/data/snapshots",
     })
 
   def test_parses_short_and_equals_forms(self):
-    item = {"Config": {"Args": ["-c", "262144", "-np", "2", "--cache-ram=8192"]}}
+    item = {"Args": ["-c", "262144", "-np", "2", "--cache-ram=8192"]}
     self.assertEqual(server.llama_cpp_launch_config(item), {
       "cacheRamMb": 8192, "parallelSlots": 2, "contextLength": 262144,
     })
 
+  def test_falls_back_to_config_cmd_when_no_top_level_args(self):
+    item = {"Config": {"Cmd": ["--parallel", "1"]}}
+    self.assertEqual(server.llama_cpp_launch_config(item), {"parallelSlots": 1})
+
   def test_no_recognized_flags_returns_empty(self):
-    item = {"Config": {"Args": ["--model", "m.gguf", "--flash-attn", "on"]}}
+    item = {"Args": ["--model", "m.gguf", "--flash-attn", "on"]}
     self.assertEqual(server.llama_cpp_launch_config(item), {})
     self.assertEqual(server.llama_cpp_launch_config({}), {})
     self.assertEqual(server.llama_cpp_launch_config(None), {})
 
   def test_malformed_values_are_skipped_not_fatal(self):
-    item = {"Config": {"Args": ["--cache-ram", "many", "--parallel", "1"]}}
+    item = {"Args": ["--cache-ram", "many", "--parallel", "1"]}
     self.assertEqual(server.llama_cpp_launch_config(item), {"parallelSlots": 1})
 
   def test_cached_launch_config_inspects_once_per_ttl(self):
     server._LAUNCH_CONFIG_CACHE.clear()
-    inspect_json = json.dumps([{"Config": {"Args": ["--cache-ram", "16384", "--parallel", "1"]}}])
+    inspect_json = json.dumps([{"Args": ["--cache-ram", "16384", "--parallel", "1"]}])
     with patch.object(server, "run_docker", return_value={"success": True, "stdout": inspect_json}) as inspect:
       first = server.cached_launch_config("glimmer")
       second = server.cached_launch_config("glimmer")
