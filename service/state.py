@@ -45,6 +45,13 @@ _QWEN4_ROUTE_RESERVATION_SEC = 5.0
 _GLIMMER_ROUTE_LOCK = threading.RLock()
 _GLIMMER_ROUTE_RESERVATIONS: Dict[str, list[float]] = {}
 _GLIMMER_ROUTE_RESERVATION_SEC = 5.0
+_GLIMMER_SNAPSHOTS: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+_GLIMMER_SNAPSHOT_PERSIST_LOCK = threading.Lock()
+_GLIMMER_SNAPSHOT_TTL_SEC = 24 * 60 * 60
+_GLIMMER_SNAPSHOT_MAX_ENTRIES = 8
+# runtimeName -> affinity id of the last successfully executed job.
+_GLIMMER_SNAPSHOT_LAST_SESSION: Dict[str, str] = {}
+_GLIMMER_SNAPSHOT_STATE_ROOT = "gpu housekeeper glimmer snapshots"
 _SESSION_AFFINITY: OrderedDict[str, Dict[str, Any]] = OrderedDict()
 _SESSION_AFFINITY_PERSIST_EVENT = threading.Event()
 _SESSION_AFFINITY_PERSIST_LOCK = threading.Lock()

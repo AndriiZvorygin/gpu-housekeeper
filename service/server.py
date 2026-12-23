@@ -104,6 +104,12 @@ from state import (
   _GLIMMER_ROUTE_LOCK,
   _GLIMMER_ROUTE_RESERVATION_SEC,
   _GLIMMER_ROUTE_RESERVATIONS,
+  _GLIMMER_SNAPSHOT_LAST_SESSION,
+  _GLIMMER_SNAPSHOT_MAX_ENTRIES,
+  _GLIMMER_SNAPSHOT_PERSIST_LOCK,
+  _GLIMMER_SNAPSHOT_STATE_ROOT,
+  _GLIMMER_SNAPSHOT_TTL_SEC,
+  _GLIMMER_SNAPSHOTS,
   _QWEN4_ROUTE_LOCK,
   _QWEN4_ROUTE_RESERVATION_SEC,
   _QWEN4_ROUTE_RESERVATIONS,
@@ -2166,6 +2172,227 @@ def persist_session_affinity_state() -> Path:
         except FileNotFoundError:
           pass
     return path
+
+
+def glimmer_snapshot_state_path() -> Path:
+  return pya_loading_dir() / "glimmer-snapshots.pya"
+
+
+def glimmer_snapshot_fingerprint(runtime_entry: Dict[str, Any]) -> str:
+  """Identity of the KV layout; snapshots restore only on an exact match."""
+  properties = llama_cpp_runtime_properties(runtime_entry)
+  launch = cached_launch_config(normalize_text(runtime_entry.get("containerName")))
+  parts = [
+    normalize_text(state.HOST_ID).lower(),
+    normalize_text(runtime_entry.get("openaiModelId")),
+    normalize_text(properties.get("build_info")),
+    launch.get("cacheTypeK", ""),
+    launch.get("cacheTypeV", ""),
+    str(launch.get("parallelSlots") or ""),
+  ]
+  return sha256("\0".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
+def glimmer_snapshot_filename(affinity_id: str, fingerprint: str) -> str:
+  return sha256(f"{affinity_id}\0{fingerprint}".encode("utf-8")).hexdigest()[:32] + ".bin"
+
+
+def glimmer_snapshot_enabled(runtime_entry: Dict[str, Any]) -> bool:
+  """Snapshots only on a single-slot Glimmer with a save path configured."""
+  launch = cached_launch_config(normalize_text(runtime_entry.get("containerName")))
+  return bool(launch.get("slotSavePath")) and launch.get("parallelSlots", 1) == 1
+
+
+def slot_action(runtime_entry: Dict[str, Any], action: str, slot_id: int,
+                filename: str, timeout_sec: int = 10) -> bool:
+  """POST a slot action (save/restore/erase) to the llama.cpp server."""
+  try:
+    response = request_llama_cpp_json(
+      "/slots", {"action": action, "slot_id": slot_id, "filename": filename},
+      timeout_sec=timeout_sec, runtime_entry=runtime_entry)
+  except Exception as err:
+    print(f"[gpu-housekeeper] slot {action} failed: {normalize_text(err)}", flush=True)
+    return False
+  return isinstance(response, dict) and not response.get("error")
+
+
+def _persist_glimmer_snapshots_locked() -> None:
+  now_epoch = time.time()
+  with _LOCK:
+    entries = list(_GLIMMER_SNAPSHOTS.items())
+  lines = [f"su name {_GLIMMER_SNAPSHOT_STATE_ROOT} be json map def", "su name schema version ob num 1 ya"]
+  for affinity_id, value in entries:
+    encoded = json.dumps({
+      "filename": normalize_text(value.get("filename")),
+      "fingerprint": normalize_text(value.get("fingerprint")),
+      "promptTokens": int(value.get("promptTokens") or 0),
+      "savedAtEpoch": float(value.get("savedAtEpoch") or now_epoch),
+      "lastUsedEpoch": float(value.get("lastUsedEpoch") or now_epoch),
+    }, separators=(",", ":"))
+    lines.append(f"su name session {affinity_id} ob text {json.dumps(encoded)} ya")
+  lines.extend(["prah", ""])
+  path = glimmer_snapshot_state_path()
+  path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+  temporary_path = None
+  try:
+    with tempfile.NamedTemporaryFile(
+      mode="w", encoding="utf-8", dir=path.parent,
+      prefix=f".{path.name}.", suffix=".tmp", delete=False
+    ) as stream:
+      temporary_path = Path(stream.name)
+      os.chmod(temporary_path, 0o600)
+      stream.write("\n".join(lines))
+      stream.flush()
+      os.fsync(stream.fileno())
+    os.replace(temporary_path, path)
+  except Exception:
+    if temporary_path is not None:
+      try:
+        temporary_path.unlink()
+      except OSError:
+        pass
+    raise
+
+
+def persist_glimmer_snapshots() -> None:
+  with _GLIMMER_SNAPSHOT_PERSIST_LOCK:
+    _persist_glimmer_snapshots_locked()
+
+
+def restore_glimmer_snapshots() -> int:
+  fields = read_pya_observation(glimmer_snapshot_state_path(), _GLIMMER_SNAPSHOT_STATE_ROOT) or {}
+  now_epoch = time.time()
+  restored = []
+  for key, raw_value in fields.items():
+    match = re.fullmatch(r"session ([a-f0-9]{64})", normalize_text(key))
+    if not match or not isinstance(raw_value, str):
+      continue
+    try:
+      value = json.loads(raw_value)
+      filename = normalize_text(value.get("filename"))
+      fingerprint = normalize_text(value.get("fingerprint"))
+      saved_at = float(value.get("savedAtEpoch"))
+      last_used = float(value.get("lastUsedEpoch") or saved_at)
+    except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
+      continue
+    if not filename or not fingerprint or now_epoch - last_used > _GLIMMER_SNAPSHOT_TTL_SEC:
+      continue
+    restored.append((match.group(1), {
+      "filename": filename,
+      "fingerprint": fingerprint,
+      "promptTokens": int(value.get("promptTokens") or 0),
+      "savedAtEpoch": saved_at,
+      "lastUsedEpoch": last_used,
+    }))
+  restored.sort(key=lambda item: item[1]["lastUsedEpoch"])
+  with _LOCK:
+    _GLIMMER_SNAPSHOTS.clear()
+    _GLIMMER_SNAPSHOTS.update(restored[-_GLIMMER_SNAPSHOT_MAX_ENTRIES:])
+  return len(_GLIMMER_SNAPSHOTS)
+
+
+def _evict_glimmer_snapshots_locked() -> List[str]:
+  """Drop TTL-expired and LRU-overflow entries; caller holds _LOCK.
+
+  Returns filenames whose runtime-side files should be erased after
+  the lock is released (slot actions are HTTP calls).
+  """
+  now_epoch = time.time()
+  evicted: List[str] = []
+  expired = [
+    key for key, value in _GLIMMER_SNAPSHOTS.items()
+    if now_epoch - float(value.get("lastUsedEpoch") or 0) > _GLIMMER_SNAPSHOT_TTL_SEC
+  ]
+  for key in expired:
+    value = _GLIMMER_SNAPSHOTS.pop(key, None) or {}
+    if normalize_text(value.get("filename")):
+      evicted.append(normalize_text(value["filename"]))
+  while len(_GLIMMER_SNAPSHOTS) > _GLIMMER_SNAPSHOT_MAX_ENTRIES:
+    oldest_key, oldest = next(iter(_GLIMMER_SNAPSHOTS.items()))
+    _GLIMMER_SNAPSHOTS.pop(oldest_key, None)
+    if normalize_text(oldest.get("filename")):
+      evicted.append(normalize_text(oldest["filename"]))
+  return evicted
+
+
+def note_glimmer_job_outcome(runtime_name: str, job: Dict[str, Any], outcome: str) -> None:
+  """Track the last successfully executed session for save-before-switch."""
+  name = normalize_text(runtime_name).lower()
+  if name != "glimmer":
+    return
+  affinity_id = normalize_text(job.get("sessionAffinityId"))
+  if outcome == "success" and affinity_id:
+    with _LOCK:
+      _GLIMMER_SNAPSHOT_LAST_SESSION[name] = affinity_id
+  elif outcome in {"fail", "cancelled"}:
+    # The slot may hold partial KV from the failed job; never save it.
+    with _LOCK:
+      _GLIMMER_SNAPSHOT_LAST_SESSION.pop(name, None)
+
+
+def glimmer_snapshot_switch(job: Dict[str, Any], runtime_registry: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+  """Save the previous session's slot, then restore the incoming one.
+
+  Runs after the execution gate is held, so the slot is idle. Every
+  failure path falls through to a normal request; snapshots never
+  fail a job. Returns restore bookkeeping for the job record, or
+  None when snapshots are not enabled for this runtime.
+  """
+  runtime_name = normalize_text(job.get("runtimeName")).lower()
+  if runtime_name != "glimmer":
+    return None
+  entry = runtime_registry.get("glimmer") or {}
+  if not glimmer_snapshot_enabled(entry):
+    return None
+  incoming_id = normalize_text(job.get("sessionAffinityId"))
+  with _LOCK:
+    previous_id = _GLIMMER_SNAPSHOT_LAST_SESSION.get(runtime_name, "")
+  if incoming_id and previous_id == incoming_id:
+    return {"outcome": "none", "durationMs": 0.0}
+  if previous_id and previous_id != incoming_id:
+    fingerprint = glimmer_snapshot_fingerprint(entry)
+    filename = glimmer_snapshot_filename(previous_id, fingerprint)
+    if slot_action(entry, "save", 0, filename):
+      now_epoch = time.time()
+      with _LOCK:
+        _GLIMMER_SNAPSHOTS[previous_id] = {
+          "filename": filename, "fingerprint": fingerprint,
+          "promptTokens": 0, "savedAtEpoch": now_epoch, "lastUsedEpoch": now_epoch,
+        }
+        _GLIMMER_SNAPSHOTS.move_to_end(previous_id)
+        evicted = _evict_glimmer_snapshots_locked()
+      for evicted_filename in evicted:
+        slot_action(entry, "erase", 0, evicted_filename)
+      persist_glimmer_snapshots()
+    else:
+      print(f"[gpu-housekeeper] glimmer snapshot save failed for session {session_display_tag(previous_id)}", flush=True)
+  if not incoming_id:
+    return {"outcome": "none", "durationMs": 0.0}
+  started = time.monotonic()
+  with _LOCK:
+    entry_record = _GLIMMER_SNAPSHOTS.get(incoming_id)
+    entry_record = dict(entry_record) if entry_record else None
+  if not entry_record:
+    return {"outcome": "miss", "durationMs": 0.0}
+  fingerprint = glimmer_snapshot_fingerprint(entry)
+  if entry_record.get("fingerprint") != fingerprint:
+    with _LOCK:
+      _GLIMMER_SNAPSHOTS.pop(incoming_id, None)
+    persist_glimmer_snapshots()
+    return {"outcome": "miss", "durationMs": 0.0}
+  if slot_action(entry, "restore", 0, entry_record.get("filename", "")):
+    now_epoch = time.time()
+    with _LOCK:
+      if incoming_id in _GLIMMER_SNAPSHOTS:
+        _GLIMMER_SNAPSHOTS[incoming_id]["lastUsedEpoch"] = now_epoch
+        _GLIMMER_SNAPSHOTS.move_to_end(incoming_id)
+    persist_glimmer_snapshots()
+    return {
+      "outcome": "hit",
+      "durationMs": round((time.monotonic() - started) * 1000, 3),
+      "promptTokens": int(entry_record.get("promptTokens") or 0),
+    }
+  return {"outcome": "failed", "durationMs": round((time.monotonic() - started) * 1000, 3)}
 
 
 def session_affinity_persistence_loop() -> None:
@@ -5520,7 +5747,8 @@ def job_status(remote_job_id: str, *, refresh: bool = True) -> Optional[Dict[str
     "deviceId": job.get("deviceId") or "",
     "source": job.get("source") or {"hostId": "unknown"},
     "route": job.get("route") or {},
-    "forwarded": bool(job.get("forwarded", False))
+    "forwarded": bool(job.get("forwarded", False)),
+    "snapshotRestore": job.get("snapshotRestore")
   }
 
 
@@ -5896,6 +6124,9 @@ def llama_cpp_launch_config(inspect_item: Any) -> Dict[str, Any]:
   slot_save_path = flag_values.get("--slot-save-path")
   if slot_save_path:
     out["slotSavePath"] = slot_save_path
+  for flag, key in (("--cache-type-k", "cacheTypeK"), ("--cache-type-v", "cacheTypeV")):
+    if flag_values.get(flag):
+      out[key] = flag_values[flag]
   return out
 
 
@@ -8716,6 +8947,14 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
       status["snapshotCache"] = bool(launch_config.get("slotSavePath"))
       if "parallelSlots" in launch_config:
         status["parallelSlots"] = launch_config["parallelSlots"]
+      if normalize_text(runtime_name).lower() == "glimmer" and status.get("snapshotCache"):
+        with _LOCK:
+          snapshot_count = len(_GLIMMER_SNAPSHOTS)
+          most_recent_tag = session_display_tag(next(reversed(_GLIMMER_SNAPSHOTS))) if snapshot_count else ""
+        status["snapshotSummary"] = {
+          "count": snapshot_count,
+          "mostRecentTag": most_recent_tag,
+        }
     else:
       try:
         configured_cache_ram = max(0, int(entry.get("cacheRamMb") or 0))
@@ -11974,6 +12213,22 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
         state._RUNNING_JOB_ID = remote_job_id
       record_queue_transition(execution_host_id, "started")
       execution_started = time.monotonic()
+    if normalize_text(job.get("runtimeName")).lower() == "glimmer":
+      # Gate held and slot idle: save the previous session's KV, then
+      # restore this session's snapshot when one exists. Best-effort.
+      try:
+        snapshot_result = glimmer_snapshot_switch(job, runtime_registry)
+        if snapshot_result:
+          with _LOCK:
+            current = _JOBS.get(remote_job_id)
+            if current:
+              current["snapshotRestore"] = snapshot_result
+              try:
+                persist_durable_job(current)
+              except Exception:
+                pass
+      except Exception as err:
+        print(f"[gpu-housekeeper] glimmer snapshot switch failed (continuing cold): {normalize_text(err)}", flush=True)
 
     try:
       result = execute_job(
@@ -12026,6 +12281,8 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
             except Exception as persist_error:
               print(f"[gpu-housekeeper] could not persist failed job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
     finally:
+      if normalize_text(job.get("runtimeName")).lower() == "glimmer":
+        note_glimmer_job_outcome(normalize_text(job.get("runtimeName")).lower(), job, outcome)
       if execution_started is not None and call_identity:
         try:
           generation = ollama_generation_metrics(call_result) if call_identity["runtimeName"] == "ollama" else {}
@@ -12950,6 +13207,7 @@ def main() -> None:
       try:
         state.RUNTIME_REGISTRY = load_runtime_registry()
         restore_session_affinity_state()
+        restore_glimmer_snapshots()
         threading.Thread(
           target=session_affinity_persistence_loop,
           name="gpu-session-affinity-state",

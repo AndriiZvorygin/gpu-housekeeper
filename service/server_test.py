@@ -10401,6 +10401,107 @@ class InferenceStageAndGpuUtilizationTests(unittest.TestCase):
     ]))
 
 
+class GlimmerSlotSnapshotTests(unittest.TestCase):
+  def setUp(self):
+    server._GLIMMER_SNAPSHOTS.clear()
+    server._GLIMMER_SNAPSHOT_LAST_SESSION.clear()
+    self.entry = {"runtimeName": "glimmer", "containerName": "betelgeuse-glimmer",
+                  "openaiModelId": "Muse-Glimmer-1.5-30B"}
+    self.registry = {"glimmer": self.entry}
+    self.aid_a = "a" * 64
+    self.aid_b = "b" * 64
+
+  def test_same_session_is_noop(self):
+    server._GLIMMER_SNAPSHOT_LAST_SESSION["glimmer"] = self.aid_a
+    with patch.object(server, "glimmer_snapshot_enabled", return_value=True), \
+         patch.object(server, "slot_action") as action:
+      result = server.glimmer_snapshot_switch(
+        {"runtimeName": "glimmer", "sessionAffinityId": self.aid_a}, self.registry)
+    self.assertEqual(result["outcome"], "none")
+    action.assert_not_called()
+
+  def test_switch_saves_previous_and_restores_incoming_hit(self):
+    server._GLIMMER_SNAPSHOT_LAST_SESSION["glimmer"] = self.aid_a
+    server._GLIMMER_SNAPSHOTS[self.aid_b] = {
+      "filename": "b.bin", "fingerprint": "fp1", "promptTokens": 1000,
+      "savedAtEpoch": time.time(), "lastUsedEpoch": time.time()}
+    calls = []
+
+    def fake_action(entry, action, slot_id, filename):
+      calls.append((action, filename))
+      return True
+
+    with patch.object(server, "glimmer_snapshot_enabled", return_value=True), \
+         patch.object(server, "glimmer_snapshot_fingerprint", return_value="fp1"), \
+         patch.object(server, "slot_action", side_effect=fake_action), \
+         patch.object(server, "persist_glimmer_snapshots"):
+      result = server.glimmer_snapshot_switch(
+        {"runtimeName": "glimmer", "sessionAffinityId": self.aid_b}, self.registry)
+    self.assertEqual(result["outcome"], "hit")
+    self.assertEqual([call[0] for call in calls], ["save", "restore"])
+    self.assertIn(self.aid_a, server._GLIMMER_SNAPSHOTS)
+
+  def test_restore_failure_falls_through(self):
+    server._GLIMMER_SNAPSHOTS[self.aid_b] = {
+      "filename": "b.bin", "fingerprint": "fp1", "promptTokens": 1000,
+      "savedAtEpoch": time.time(), "lastUsedEpoch": time.time()}
+    with patch.object(server, "glimmer_snapshot_enabled", return_value=True), \
+         patch.object(server, "glimmer_snapshot_fingerprint", return_value="fp1"), \
+         patch.object(server, "slot_action", return_value=False), \
+         patch.object(server, "persist_glimmer_snapshots"):
+      result = server.glimmer_snapshot_switch(
+        {"runtimeName": "glimmer", "sessionAffinityId": self.aid_b}, self.registry)
+    self.assertEqual(result["outcome"], "failed")
+
+  def test_fingerprint_mismatch_discards_and_misses(self):
+    server._GLIMMER_SNAPSHOTS[self.aid_b] = {
+      "filename": "b.bin", "fingerprint": "old-fp", "promptTokens": 1000,
+      "savedAtEpoch": time.time(), "lastUsedEpoch": time.time()}
+    with patch.object(server, "glimmer_snapshot_enabled", return_value=True), \
+         patch.object(server, "glimmer_snapshot_fingerprint", return_value="new-fp"), \
+         patch.object(server, "persist_glimmer_snapshots"):
+      result = server.glimmer_snapshot_switch(
+        {"runtimeName": "glimmer", "sessionAffinityId": self.aid_b}, self.registry)
+    self.assertEqual(result["outcome"], "miss")
+    self.assertNotIn(self.aid_b, server._GLIMMER_SNAPSHOTS)
+
+  def test_anonymous_incoming_saves_previous_but_never_restores(self):
+    server._GLIMMER_SNAPSHOT_LAST_SESSION["glimmer"] = self.aid_a
+    calls = []
+    with patch.object(server, "glimmer_snapshot_enabled", return_value=True), \
+         patch.object(server, "glimmer_snapshot_fingerprint", return_value="fp1"), \
+         patch.object(server, "slot_action", side_effect=lambda *a: calls.append(a[1]) or True), \
+         patch.object(server, "persist_glimmer_snapshots"):
+      result = server.glimmer_snapshot_switch({"runtimeName": "glimmer"}, self.registry)
+    self.assertEqual(result["outcome"], "none")
+    self.assertEqual(calls, ["save"])
+
+  def test_disabled_when_no_slot_save_path(self):
+    with patch.object(server, "glimmer_snapshot_enabled", return_value=False):
+      self.assertIsNone(server.glimmer_snapshot_switch(
+        {"runtimeName": "glimmer", "sessionAffinityId": self.aid_b}, self.registry))
+
+  def test_note_outcome_tracks_success_and_clears_on_failure(self):
+    server.note_glimmer_job_outcome("glimmer", {"sessionAffinityId": self.aid_a}, "success")
+    self.assertEqual(server._GLIMMER_SNAPSHOT_LAST_SESSION.get("glimmer"), self.aid_a)
+    server.note_glimmer_job_outcome("glimmer", {"sessionAffinityId": self.aid_b}, "fail")
+    self.assertNotIn("glimmer", server._GLIMMER_SNAPSHOT_LAST_SESSION)
+
+  def test_eviction_evicts_lru_and_erases(self):
+    now = time.time()
+    for i in range(server._GLIMMER_SNAPSHOT_MAX_ENTRIES + 1):
+      key = f"{i:064d}"
+      server._GLIMMER_SNAPSHOTS[key] = {
+        "filename": f"{i}.bin", "fingerprint": "fp1", "promptTokens": 1,
+        "savedAtEpoch": now - (100 - i), "lastUsedEpoch": now - (100 - i)}
+    erased = []
+    with patch.object(server, "slot_action", side_effect=lambda entry, action, slot_id, filename: erased.append(filename) or True):
+      with server._LOCK:
+        evicted = server._evict_glimmer_snapshots_locked()
+    self.assertEqual(len(server._GLIMMER_SNAPSHOTS), server._GLIMMER_SNAPSHOT_MAX_ENTRIES)
+    self.assertEqual(evicted, ["0.bin"])
+
+
 class RuntimeStageFromJobsTests(unittest.TestCase):
   def _set_jobs(self, jobs, chunks):
     with patch.dict(server._JOBS, jobs, clear=True), patch.dict(server._JOB_CHUNKS, chunks, clear=True):
