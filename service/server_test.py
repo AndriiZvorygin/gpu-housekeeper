@@ -10474,6 +10474,21 @@ class ContextCapacityRoutingTests(unittest.TestCase):
 
 
 class ContextCapacitySelectRouteTests(unittest.TestCase):
+  def test_inline_image_is_not_millions_of_text_tokens(self):
+    url = 'data:image/png;base64,' + 'A' * 1800000
+    part = {'type': 'image_url', 'image_url': {'url': url}}
+    payload = {'messages': [{'role': 'user', 'content': [part]}], 'max_tokens': 100}
+    estimate = server.estimated_prompt_tokens({'jobSpec': {'payload': payload}})
+    self.assertTrue(868 <= estimate < 2000, estimate)
+    self.assertEqual(part['image_url']['url'], url)
+
+  def test_no_fit_reports_context_limit(self):
+    job = {'runtimeName': 'glimmer', 'jobSpec': {'payload': {'system': 'x' * 900000}}}
+    with patch.object(server, 'configured_peers', return_value={}):
+      route = server.select_route({}, job, {'glimmer': {'defaultContextLength': 262144}}, 'swac')
+    self.assertIsNone(route['selected'])
+    self.assertIn('262,144', route['reason'])
+
   def test_oversized_prompt_routes_to_larger_context_peer(self):
     job = {"runtimeName": "glimmer", "profileName": "glimmer", "jobSpec": {"payload": {
       "messages": [{"role": "user", "content": "x" * (350 * 3000)}], "max_tokens": 1024}}}

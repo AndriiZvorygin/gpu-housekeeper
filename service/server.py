@@ -2664,38 +2664,33 @@ def estimated_prompt_tokens(job: Dict[str, Any]) -> int:
   undercounts and sends oversized prompts to small-context hosts that
   reject them after a multi-minute prefill. We therefore measure the
   entire serialized request body. JSON/tool syntax is token-dense, so a
-  slightly conservative 3.0 characters/token divisor is used;
-  over-estimating only routes big jobs to the larger host, never causes
-  a runtime overflow. Image parts get a flat allowance.
+  3.0 characters/token divisor is used. This is not an exact tokenizer.
+  Charge image parts a flat allowance instead of tokenizing transport bytes.
   """
   job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
   payload = job_spec.get("payload") if isinstance(job_spec.get("payload"), dict) else {}
   if not isinstance(payload, dict) or not payload:
     return 0
-  chars = 0
-  try:
-    chars += len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-  except (TypeError, ValueError):
-    messages = payload.get("messages")
-    if isinstance(messages, list):
-      for message in messages:
-        if not isinstance(message, dict):
-          continue
-        content = message.get("content")
-        if isinstance(content, str):
-          chars += len(content)
-        elif isinstance(content, list):
-          for part in content:
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
-              chars += len(part["text"])
-            elif isinstance(part, dict) and part.get("type") == "image_url":
-              chars += 768 * 4
-        chars += 16
+  image_tokens = 0
+  messages = payload.get("messages")
+  if isinstance(messages, list):
+    measured = list(messages)
+    for index, message in enumerate(messages):
+      if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+        continue
+      parts = message["content"]
+      text_parts = [part for part in parts if not (
+        isinstance(part, dict) and part.get("type") in {"image_url", "input_image"}
+      )]
+      image_tokens += 768 * (len(parts) - len(text_parts))
+      measured[index] = {**message, "content": text_parts}
+    payload = {**payload, "messages": measured}
+  chars = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
   try:
     max_tokens = int(payload.get("max_tokens") or payload.get("max_completion_tokens") or 1024)
   except (TypeError, ValueError, OverflowError):
     max_tokens = 1024
-  return math.ceil(chars / 3.0) + max(0, max_tokens)
+  return math.ceil(chars / 3.0) + image_tokens + max(0, max_tokens)
 
 
 def context_capacity_block(estimate: int, capacity: int) -> Optional[str]:
@@ -4700,7 +4695,10 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
     "candidates": candidates,
     "forwarded": False,
     "retryable": route_probe_pending,
-    "reason": "peer route discovery is still refreshing" if route_probe_pending else "no local or peer route is executable"
+    "reason": "peer route discovery is still refreshing" if route_probe_pending else next((
+      f"{item.get('hostId')}: {item['reason']}" for item in candidates
+      if normalize_text(item.get("reason")).startswith("context ")
+    ), "no local or peer route is executable")
   }
 
 
