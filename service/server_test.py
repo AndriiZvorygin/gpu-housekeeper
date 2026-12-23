@@ -10407,8 +10407,26 @@ class ContextCapacityRoutingTests(unittest.TestCase):
       "messages": [{"role": "user", "content": "x" * 3500}],
       "max_tokens": 1000}}}
     estimate = server.estimated_prompt_tokens(job)
-    self.assertGreaterEqual(estimate, 1000 + 1000)
-    self.assertLessEqual(estimate, 1000 + 1000 + 20)
+    # ~3500 body chars / 3.0 + 1000 output allowance.
+    self.assertGreaterEqual(estimate, 2000)
+    self.assertLessEqual(estimate, 2400)
+
+  def test_estimate_counts_tools_and_system_not_just_message_text(self):
+    # Agentic requests carry the bulk in tool schemas/system, not message
+    # content. Message-only counting undercounted a 337k-token prompt and
+    # routed it to a 262k host that rejected it after prefill.
+    big_tools = [{"type": "function", "function": {
+      "name": "agent_tool_schemas",
+      "description": "x" * 900000,
+      "parameters": {"type": "object", "properties": {}}}}]
+    job = {"jobSpec": {"payload": {
+      "model": "glimmer",
+      "messages": [{"role": "system", "content": "be helpful"},
+                   {"role": "user", "content": "hi"}],
+      "tools": big_tools,
+      "max_tokens": 1024}}}
+    estimate = server.estimated_prompt_tokens(job)
+    self.assertGreater(estimate, 262144)
 
   def test_local_route_state_rejects_context_too_small(self):
     job = {"runtimeName": "glimmer", "profileName": "glimmer", "jobSpec": {"payload": {
