@@ -1172,7 +1172,7 @@ def parse_nvidia_smi() -> Dict[str, Any]:
     proc = subprocess.run(
       [
         "nvidia-smi",
-        "--query-gpu=memory.total,memory.used,memory.free",
+        "--query-gpu=memory.total,memory.used,memory.free,utilization.gpu",
         "--format=csv,noheader,nounits"
       ],
       check=True,
@@ -1200,11 +1200,18 @@ def parse_nvidia_smi() -> Dict[str, Any]:
       free = int(float(parts[2]))
     except ValueError:
       continue
+    gpu_utilization = None
+    if len(parts) > 3:
+      try:
+        gpu_utilization = max(0, min(100, int(float(parts[3]))))
+      except ValueError:
+        gpu_utilization = None
     devices.append({
       "deviceId": f"gpu{idx}",
       "vramTotalMb": max(0, total),
       "vramUsedMb": max(0, used),
-      "vramFreeMb": max(0, free)
+      "vramFreeMb": max(0, free),
+      "gpuUtilization": gpu_utilization
     })
 
   return {
@@ -8091,6 +8098,47 @@ def request_llama_cpp_json(
   return parse_response(result.get("stdout") or "{}")
 
 
+def inference_stage_from_slots(slots: Any) -> Optional[str]:
+  """Derive prefill/decoding/idle from a llama.cpp-style /slots payload."""
+  if not isinstance(slots, list) or not slots:
+    return None
+  any_processing = False
+  for slot in slots:
+    if not isinstance(slot, dict) or not slot.get("is_processing"):
+      continue
+    any_processing = True
+    try:
+      prompt_tokens = int(slot.get("n_prompt_tokens") or 0)
+      processed = int(slot.get("n_prompt_tokens_processed") or 0)
+    except (TypeError, ValueError, OverflowError):
+      prompt_tokens, processed = 0, 0
+    if prompt_tokens > 0 and processed < prompt_tokens:
+      return "prefill"
+  return "decoding" if any_processing else "idle"
+
+
+def runtime_inference_stage(runtime_entry: Dict[str, Any]) -> Optional[str]:
+  """Best-effort current inference stage for llama.cpp-family runtimes.
+
+  Returns None when the runtime is not a slot-probing kind, has no
+  configured URL, or the /slots probe fails; status consumers treat
+  None as unknown rather than idle.
+  """
+  runtime_name = normalize_text(runtime_entry.get("runtimeName")).lower()
+  runtime_mode = normalize_text(runtime_entry.get("runtimeMode")).lower()
+  if runtime_name not in {"llama.cpp", "glimmer", "strata", "qwen4_fast"} and not runtime_mode.startswith("llama.cpp"):
+    return None
+  runtime_url = normalize_text(runtime_entry.get("runtimeUrl")).rstrip("/")
+  if not runtime_url:
+    return None
+  try:
+    with urlopen(Request(f"{runtime_url}/slots", method="GET"), timeout=2) as response:
+      slots = json.loads(response.read().decode("utf-8", errors="replace"))
+  except Exception:
+    return None
+  return inference_stage_from_slots(slots)
+
+
 def llama_cpp_model_names(runtime_entry: Optional[Dict[str, Any]] = None) -> List[str]:
   response = request_llama_cpp_json("/v1/models", None, timeout_sec=8, runtime_entry=runtime_entry)
   entries = response.get("data") if isinstance(response.get("data"), list) else []
@@ -8302,6 +8350,10 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
     status["concurrencySafe"] = bool(entry.get("concurrencySafe", False))
     status["exclusiveHostGpu"] = bool(entry.get("exclusiveHostGpu", False))
     status["deviceId"] = normalize_text(entry.get("deviceId"))
+    if normalize_text(status.get("status")).lower() == "running":
+      stage = runtime_inference_stage(entry)
+      if stage:
+        status["stage"] = stage
     out.append(status)
   return out
 

@@ -10184,3 +10184,56 @@ class HousekeeperChatRoleNormalizationTests(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class InferenceStageAndGpuUtilizationTests(unittest.TestCase):
+  def test_stage_prefill_when_prompt_not_fully_processed(self):
+    self.assertEqual(
+      server.inference_stage_from_slots([
+        {"is_processing": True, "n_prompt_tokens": 115542, "n_prompt_tokens_processed": 12000}
+      ]),
+      "prefill",
+    )
+
+  def test_stage_decoding_when_prompt_fully_processed(self):
+    self.assertEqual(
+      server.inference_stage_from_slots([
+        {"is_processing": True, "n_prompt_tokens": 1024, "n_prompt_tokens_processed": 1024}
+      ]),
+      "decoding",
+    )
+
+  def test_stage_idle_when_no_slot_processing(self):
+    self.assertEqual(
+      server.inference_stage_from_slots([{"is_processing": False, "n_prompt_tokens": 10}]),
+      "idle",
+    )
+
+  def test_stage_unknown_for_empty_or_missing_slots(self):
+    self.assertIsNone(server.inference_stage_from_slots([]))
+    self.assertIsNone(server.inference_stage_from_slots(None))
+
+  def _parse_nvidia_smi_with_fake_proc(self, stdout):
+    # Earlier tests monkeypatch server.parse_nvidia_smi without restoring it,
+    # so load a fresh module copy and exercise its real implementation.
+    fresh_spec = importlib.util.spec_from_file_location("gpu_housekeeper_server_fresh", SERVER_PATH)
+    fresh = importlib.util.module_from_spec(fresh_spec)
+    fresh_spec.loader.exec_module(fresh)
+
+    class FakeProc:
+      pass
+
+    FakeProc.stdout = stdout
+    with patch.object(fresh, "accelerator_memory_backend", return_value="nvidia-cuda"), patch.object(fresh.subprocess, "run", return_value=FakeProc()) as run_mock:
+      telemetry = fresh.parse_nvidia_smi()
+    return telemetry, run_mock
+
+  def test_parse_nvidia_smi_reports_gpu_utilization(self):
+    telemetry, run_mock = self._parse_nvidia_smi_with_fake_proc("24576, 8192, 16384, 65\n")
+    self.assertTrue(telemetry["available"])
+    self.assertEqual(telemetry["devices"][0]["gpuUtilization"], 65)
+    self.assertIn("utilization.gpu", run_mock.call_args.args[0][1])
+
+  def test_parse_nvidia_smi_tolerates_missing_utilization_column(self):
+    telemetry, _ = self._parse_nvidia_smi_with_fake_proc("24576, 8192, 16384\n")
+    self.assertIsNone(telemetry["devices"][0]["gpuUtilization"])
