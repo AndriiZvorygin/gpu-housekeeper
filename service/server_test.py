@@ -10427,6 +10427,29 @@ class RuntimeStageFromJobsTests(unittest.TestCase):
       {"j1": {"0": {}}}))
 
 
+class RuntimeStatusStagePrecedenceTests(unittest.TestCase):
+  def test_job_activity_beats_stale_idle_slot_telemetry(self):
+    with patch.dict(server._JOBS, {
+        "j1": {"remoteJobId": "j1", "runtimeName": "glimmer", "status": "running", "forwarded": False}},
+      clear=True), patch.dict(server._JOB_CHUNKS, {"j1": {"0": {}}}, clear=True), \
+         patch.object(server, "parse_runtime_status", return_value={
+           "runtimeName": "glimmer", "status": "running", "loaded": True}), \
+         patch.object(server, "runtime_slot_telemetry", return_value={
+           "stage": "idle", "promptProgress": None, "slotCount": 1}):
+      statuses = server.list_runtime_statuses({"glimmer": {"runtimeName": "glimmer"}})
+    self.assertEqual(statuses[0]["stage"], "decoding")
+    self.assertEqual(statuses[0]["slotCount"], 1)
+
+  def test_slot_telemetry_decides_when_no_job_is_running(self):
+    with patch.dict(server._JOBS, {}, clear=True), \
+         patch.object(server, "parse_runtime_status", return_value={
+           "runtimeName": "glimmer", "status": "running", "loaded": True}), \
+         patch.object(server, "runtime_slot_telemetry", return_value={
+           "stage": "idle", "promptProgress": None, "slotCount": 1}):
+      statuses = server.list_runtime_statuses({"glimmer": {"runtimeName": "glimmer"}})
+    self.assertEqual(statuses[0]["stage"], "idle")
+
+
 class SessionDisplayTagTests(unittest.TestCase):
   def test_tag_derives_from_valid_affinity_digest(self):
     self.assertEqual(server.session_display_tag("a31f92bc" + "0" * 56), "a31f92bc")

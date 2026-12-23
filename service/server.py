@@ -8474,10 +8474,11 @@ def runtime_stage_from_jobs(runtime_name: str) -> Optional[str]:
 
 def runtime_inference_stage(runtime_entry: Dict[str, Any]) -> Optional[str]:
   """Best-effort current inference stage for llama.cpp-family runtimes."""
+  job_stage = runtime_stage_from_jobs(runtime_entry.get("runtimeName"))
+  if job_stage:
+    return job_stage
   telemetry = runtime_slot_telemetry(runtime_entry)
-  if telemetry and telemetry.get("stage"):
-    return telemetry["stage"]
-  return runtime_stage_from_jobs(runtime_entry.get("runtimeName"))
+  return telemetry.get("stage") if telemetry else None
 
 
 def llama_cpp_model_names(runtime_entry: Optional[Dict[str, Any]] = None) -> List[str]:
@@ -8694,18 +8695,18 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
     if normalize_text(status.get("status")).lower() == "running":
       telemetry = runtime_slot_telemetry(entry)
       if telemetry:
-        if telemetry.get("stage"):
-          status["stage"] = telemetry["stage"]
         if telemetry.get("promptProgress"):
           status["promptProgress"] = telemetry["promptProgress"]
         if telemetry.get("slotCount"):
           status["slotCount"] = telemetry["slotCount"]
-      if not status.get("stage"):
-        # /slots may block for the whole request on some builds; fall
-        # back to local job/chunk activity instead of reporting unknown.
-        fallback_stage = runtime_stage_from_jobs(runtime_name)
-        if fallback_stage:
-          status["stage"] = fallback_stage
+      # When a job is executing locally, chunk activity is authoritative:
+      # some builds report a stale idle / block /slots for the whole
+      # request. Slot telemetry only decides the stage when idle.
+      job_stage = runtime_stage_from_jobs(runtime_name)
+      if job_stage:
+        status["stage"] = job_stage
+      elif telemetry and telemetry.get("stage"):
+        status["stage"] = telemetry["stage"]
     launch_config = status.get("launchConfig") if isinstance(status.get("launchConfig"), dict) else {}
     if launch_config:
       # Effective settings verified from the container launch args.
