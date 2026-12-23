@@ -10455,6 +10455,32 @@ class ContextCapacityRoutingTests(unittest.TestCase):
     self.assertTrue(candidate["available"])
 
 
+class ContextCapacitySelectRouteTests(unittest.TestCase):
+  def test_oversized_prompt_routes_to_larger_context_peer(self):
+    job = {"runtimeName": "glimmer", "profileName": "glimmer", "jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "x" * (350 * 3000)}], "max_tokens": 1024}}}
+    registry = {"glimmer": {"runtimeName": "glimmer", "containerName": "g",
+                            "runtimeMode": "llama.cpp-openai", "defaultContextLength": 262144}}
+    peer_snapshot = {
+      "runtimes": [{"runtimeName": "glimmer", "status": "running", "loaded": True,
+                    "contextLength": 524288, "model": "glimmer", "score": 50}],
+      "gpuReservations": [], "queueDepth": 0,
+    }
+    real_peer_route_candidate = server.peer_route_candidate
+
+    def quick(host_id, url, job_arg, *, wait_seconds=None):
+      return real_peer_route_candidate(host_id, url, job_arg, snapshot_data=peer_snapshot)
+
+    with patch.object(server, "configured_peers", return_value={"mriczo": "http://mriczo:18886"}), \
+         patch.object(server, "peer_route_candidate_quick", side_effect=quick), \
+         patch.object(server, "parse_nvidia_smi", return_value={"available": True, "devices": []}), \
+         patch.object(server, "routing_estimate_snapshot", return_value={
+           "loadingEstimates": {}, "loadingObservations": {}, "callEstimates": {}}):
+      route = server.select_route({}, job, registry, "swac")
+    self.assertEqual(route["selected"]["hostId"], "mriczo")
+    self.assertTrue(route["forwarded"])
+
+
 class GlimmerSlotSnapshotTests(unittest.TestCase):
   def setUp(self):
     server._GLIMMER_SNAPSHOTS.clear()
