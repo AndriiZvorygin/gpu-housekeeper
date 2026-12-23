@@ -6291,6 +6291,19 @@ def housekeeper_runtime_job_is_executing(job: Dict[str, Any]) -> bool:
   return not message.startswith("waiting for gpu capacity")
 
 
+def housekeeper_runtime_job_pending(job: Dict[str, Any]) -> bool:
+  """True when a local job is queued for (or executing on) this runtime.
+
+  Exclusive runtimes (llama.cpp-family) are protected while work is merely
+  queued: discharging the container underneath a waiting Glimmer job is a
+  race that kills work before it starts. Shared runtimes keep the stricter
+  executing-only probe.
+  """
+  if not job_runs_on_this_housekeeper(job):
+    return False
+  return normalize_text(job.get("status")).lower() in {"queued", "running"}
+
+
 def observe_runtime_activity(runtime_name: str, runtime_entry: Dict[str, Any]) -> Dict[str, Any]:
   status = parse_runtime_status(runtime_entry)
   base = {
@@ -6470,7 +6483,7 @@ def observe_runtime_activity(runtime_name: str, runtime_entry: Dict[str, Any]) -
       active_jobs = [
         job for job in _JOBS.values()
         if normalize_text(job.get("runtimeName")).lower() == runtime_name
-        and housekeeper_runtime_job_is_executing(job)
+        and housekeeper_runtime_job_pending(job)
       ]
       previous = _RUNTIME_ACTIVITY.get(runtime_name, {})
       if active_jobs:
@@ -6482,7 +6495,7 @@ def observe_runtime_activity(runtime_name: str, runtime_entry: Dict[str, Any]) -
     if active_jobs:
       base["state"] = "active"
       base["lastActivityAt"] = utc_now_iso()
-      base["reason"] = f"Housekeeper has {len(active_jobs)} executing llama.cpp job(s)"
+      base["reason"] = f"Housekeeper has {len(active_jobs)} pending llama.cpp job(s)"
       return base
     elapsed = max(0.0, time.time() - idle_since)
     base["lastActivityAt"] = last_activity
@@ -6500,7 +6513,7 @@ def observe_runtime_activity(runtime_name: str, runtime_entry: Dict[str, Any]) -
       active_jobs = [
         job for job in _JOBS.values()
         if normalize_text(job.get("runtimeName")).lower() == runtime_name
-        and housekeeper_runtime_job_is_executing(job)
+        and housekeeper_runtime_job_pending(job)
       ]
       previous = _RUNTIME_ACTIVITY.get(runtime_name, {})
       if active_jobs:
@@ -6512,7 +6525,7 @@ def observe_runtime_activity(runtime_name: str, runtime_entry: Dict[str, Any]) -
     if active_jobs:
       base["state"] = "active"
       base["lastActivityAt"] = utc_now_iso()
-      base["reason"] = f"Housekeeper has {len(active_jobs)} executing qwen4_fast job(s)"
+      base["reason"] = f"Housekeeper has {len(active_jobs)} pending qwen4_fast job(s)"
       return base
     elapsed = max(0.0, time.time() - idle_since)
     base["lastActivityAt"] = last_activity
@@ -7114,6 +7127,15 @@ def capacity_plan_for_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[
     if runtime_name == target_runtime:
       continue
     entry = runtime_registry[runtime_name]
+    if entry.get("keepWarm") is True:
+      # keepWarm runtimes stay resident unless a human discharges them; the
+      # idle reaper honors this, and capacity admission must too.
+      common["candidateDiagnostics"].append({
+        "runtimeName": runtime_name,
+        "state": "keep-warm",
+        "reason": "runtime is configured to stay resident"
+      })
+      continue
     discharge_kind = normalize_text(entry.get("dischargeKind")).lower()
     if not discharge_kind:
       continue

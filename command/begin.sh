@@ -36,6 +36,7 @@ import json
 import sys
 from pathlib import Path
 
+values = {}
 for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
   value = line.strip()
   if value.startswith("export "):
@@ -43,16 +44,33 @@ for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
   if not value or value.startswith("#") or "=" not in value:
     continue
   key, raw = value.split("=", 1)
-  if key.strip() != "GPU_HOUSEKEEPER_RUNTIME_REGISTRY":
-    continue
-  raw = raw.strip()
-  if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {"'", '"'}:
-    raw = raw[1:-1]
-  if raw:
-    registry = json.loads(raw)
-    if not isinstance(registry, list):
-      raise SystemExit("GPU_HOUSEKEEPER_RUNTIME_REGISTRY must be a JSON array")
-  break
+  values.setdefault(key.strip(), raw.strip())
+
+raw = values.get("GPU_HOUSEKEEPER_RUNTIME_REGISTRY", "")
+if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {"'", '"'}:
+  raw = raw[1:-1]
+if raw:
+  registry = json.loads(raw)
+  if not isinstance(registry, list):
+    raise SystemExit("GPU_HOUSEKEEPER_RUNTIME_REGISTRY must be a JSON array")
+
+# Peers are host=url pairs separated by ';' (see parse_peer_registry). A
+# comma-separated list parses as one malformed endpoint and quarantines
+# every peer, forcing all work onto this host.
+raw_peers = values.get("GPU_HOUSEKEEPER_PEERS", "")
+if raw_peers:
+  if "," in raw_peers:
+    raise SystemExit("GPU_HOUSEKEEPER_PEERS must use ';' as separator (not ','): " + raw_peers[:120])
+  for entry in raw_peers.split(";"):
+    entry = entry.strip()
+    if not entry:
+      continue
+    host, sep, url = entry.partition("=")
+    if (not sep or not host.strip() or " " in host
+        or not url.strip().startswith(("http://", "https://"))):
+      raise SystemExit(
+        f"invalid GPU_HOUSEKEEPER_PEERS entry {entry!r}: expected host=http://... pairs separated by ';'"
+      )
 PY
 fi
 

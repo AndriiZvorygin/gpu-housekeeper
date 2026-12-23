@@ -13,6 +13,13 @@ Rules that apply to every change:
   not idle. Never force a restart, clear durable state, unload models
   manually or bypass admission. Queued work does not block ordinary
   bounded submissions.
+- Never test or deploy against the live Housekeeper until the change is
+  thoroughly tested in a sandbox: run unit tests, `bash -n`, and config
+  validation against a temp env file / temp copy first (for example
+  `python3 -c ...` or a throwaway compose project name), and never point
+  `begin.sh` / `docker compose up` / restart commands at the live service
+  as a test. Only touch the live service after sandbox checks pass, the
+  queue is confirmed idle, and the exact command/impact is known.
 - Keep host settings private. Build artifacts before activation; no
   startup downloads, compilation, CPU fallback or readiness beyond
   60 seconds. Report host, command, before/after state and any

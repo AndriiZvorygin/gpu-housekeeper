@@ -10248,3 +10248,65 @@ class InferenceStageAndGpuUtilizationTests(unittest.TestCase):
   def test_parse_nvidia_smi_tolerates_missing_utilization_column(self):
     telemetry, _ = self._parse_nvidia_smi_with_fake_proc("24576, 8192, 16384\n")
     self.assertIsNone(telemetry["devices"][0]["gpuUtilization"])
+
+
+class DischargeSafetyTests(unittest.TestCase):
+  def test_queued_job_protects_exclusive_runtime_from_discharge(self):
+    self.assertTrue(server.housekeeper_runtime_job_pending(
+      {"runtimeName": "glimmer", "status": "queued"}))
+    self.assertTrue(server.housekeeper_runtime_job_pending(
+      {"runtimeName": "glimmer", "status": "running", "message": "executing"}))
+    self.assertFalse(server.housekeeper_runtime_job_pending(
+      {"runtimeName": "glimmer", "status": "completed"}))
+    self.assertFalse(server.housekeeper_runtime_job_pending(
+      {"runtimeName": "glimmer", "status": "queued", "forwarded": True}))
+    # Shared runtimes keep the executing-only probe: a queued Ollama job
+    # must not block unloading models.
+    self.assertFalse(server.housekeeper_runtime_job_is_executing(
+      {"runtimeName": "ollama", "status": "queued"}))
+
+  def test_capacity_plan_skips_keep_warm_candidates(self):
+    original_smi = server.parse_nvidia_smi
+    original_view = server.managed_gpu_processes
+    original_activity = server.observe_runtime_activity
+    try:
+      server.parse_nvidia_smi = lambda: {
+        "available": True,
+        "devices": [{"deviceId": "gpu0", "vramTotalMb": 24576,
+                     "vramUsedMb": 24000, "vramFreeMb": 576}],
+      }
+      server.managed_gpu_processes = lambda registry: {
+        "available": True,
+        "runtimes": {"glimmer": {"usedMemoryMb": 23000}},
+      }
+      server.observe_runtime_activity = lambda name, entry: {"state": "idle"}
+      plan = server.capacity_plan_for_job({
+        "runtimeName": "huggingface",
+        "profileName": "large-model",
+        "dischargeAllowed": True,
+        "jobSpec": {
+          "kind": "huggingface-generate",
+          "payload": {"model": "large-model", "input": "hello"},
+          "resourceRequest": {"vramRequiredMb": 20000},
+        },
+      }, {
+        "huggingface": {"runtimeName": "huggingface"},
+        "glimmer": {
+          "runtimeName": "glimmer", "dischargeKind": "llama.cpp",
+          "keepWarm": True,
+        },
+      })
+    finally:
+      server.parse_nvidia_smi = original_smi
+      server.managed_gpu_processes = original_view
+      server.observe_runtime_activity = original_activity
+    self.assertEqual(plan["decision"], "insufficient")
+    self.assertNotIn("glimmer", [c["runtimeName"] for c in plan["candidates"]])
+    self.assertTrue(any(
+      d.get("runtimeName") == "glimmer" and d.get("state") == "keep-warm"
+      for d in plan["candidateDiagnostics"]))
+
+  def test_begin_rejects_comma_separated_peers(self):
+    begin = (pathlib.Path(__file__).parents[1] / "command" / "begin.sh").read_text()
+    self.assertIn('if "," in raw_peers:', begin)
+    self.assertIn("GPU_HOUSEKEEPER_PEERS must use ';' as separator", begin)
