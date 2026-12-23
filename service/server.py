@@ -5895,6 +5895,38 @@ def llama_cpp_launch_config(inspect_item: Any) -> Dict[str, Any]:
   return out
 
 
+_LAUNCH_CONFIG_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
+_LAUNCH_CONFIG_CACHE_TTL_SEC = 60.0
+
+
+def cached_launch_config(container_name: str) -> Dict[str, Any]:
+  """TTL-cached launch args for a container; {} when inspect fails.
+
+  Launch args only change when the container is recreated, so a short
+  cache keeps snapshot polls from re-inspecting on every request.
+  """
+  name = normalize_text(container_name)
+  if not name:
+    return {}
+  now = time.monotonic()
+  with _LOCK:
+    cached = _LAUNCH_CONFIG_CACHE.get(name)
+    if cached and cached[0] > now:
+      return dict(cached[1])
+  result = run_docker(["inspect", name], timeout_sec=5)
+  config: Dict[str, Any] = {}
+  if result.get("success"):
+    try:
+      parsed = json.loads(result.get("stdout") or "[]")
+    except Exception:
+      parsed = []
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+      config = llama_cpp_launch_config(parsed[0])
+  with _LOCK:
+    _LAUNCH_CONFIG_CACHE[name] = (now + _LAUNCH_CONFIG_CACHE_TTL_SEC, config)
+  return dict(config)
+
+
 def parse_runtime_status(runtime_entry: Dict[str, Any]) -> Dict[str, Any]:
   runtime_name = normalize_text(runtime_entry.get("runtimeName"))
   container_name = normalize_text(runtime_entry.get("containerName"))
@@ -6136,7 +6168,7 @@ def parse_runtime_status(runtime_entry: Dict[str, Any]) -> Dict[str, Any]:
         "loaded": False,
         "message": f"llama.cpp server is not ready ({state})"
       }
-    return {
+    result = {
       "runtimeName": runtime_name,
       "status": "running",
       "containerName": container_name,
@@ -6147,6 +6179,11 @@ def parse_runtime_status(runtime_entry: Dict[str, Any]) -> Dict[str, Any]:
       "model": normalize_text(runtime_entry.get("openaiModelId")),
       "message": "llama.cpp OpenAI-compatible API is ready"
     }
+    if container_name:
+      launch_config = cached_launch_config(container_name)
+      if launch_config:
+        result["launchConfig"] = launch_config
+    return result
 
   if runtime_mode == "qwen4-fast-openai":
     try:

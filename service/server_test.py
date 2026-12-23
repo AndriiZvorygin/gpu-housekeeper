@@ -10481,6 +10481,23 @@ class LlamaCppLaunchConfigTests(unittest.TestCase):
     item = {"Config": {"Args": ["--cache-ram", "many", "--parallel", "1"]}}
     self.assertEqual(server.llama_cpp_launch_config(item), {"parallelSlots": 1})
 
+  def test_cached_launch_config_inspects_once_per_ttl(self):
+    server._LAUNCH_CONFIG_CACHE.clear()
+    inspect_json = json.dumps([{"Config": {"Args": ["--cache-ram", "16384", "--parallel", "1"]}}])
+    with patch.object(server, "run_docker", return_value={"success": True, "stdout": inspect_json}) as inspect:
+      first = server.cached_launch_config("glimmer")
+      second = server.cached_launch_config("glimmer")
+    self.assertEqual(first, {"cacheRamMb": 16384, "parallelSlots": 1})
+    self.assertEqual(second, first)
+    inspect.assert_called_once()
+    server._LAUNCH_CONFIG_CACHE.clear()
+
+  def test_cached_launch_config_empty_on_inspect_failure(self):
+    server._LAUNCH_CONFIG_CACHE.clear()
+    with patch.object(server, "run_docker", return_value={"success": False, "message": "no such container"}):
+      self.assertEqual(server.cached_launch_config("missing"), {})
+    server._LAUNCH_CONFIG_CACHE.clear()
+
 
 class DischargeSafetyTests(unittest.TestCase):
   def test_queued_job_protects_exclusive_runtime_from_discharge(self):
