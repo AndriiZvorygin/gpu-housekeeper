@@ -7576,6 +7576,20 @@ class HousekeeperLatencyAndAffinityTests(unittest.TestCase):
     self.assertEqual(route["selected"]["hostId"], "mriczo")
     self.assertEqual(route["selectionPolicy"], "qwen4-pool-immediate")
 
+  def test_glimmer_busy_owner_yields_only_between_turns(self):
+    job = {"runtimeName": "glimmer", "sessionAffinityId": "a" * 64}
+    local = {"hostId": "mriczo", "available": True, "immediate": False, "busy": True}
+    peer = {"hostId": "swac", "available": True, "immediate": True, "score": 100}
+    for active, expected in [(False, "swac"), (True, "mriczo")]:
+      with patch.object(server, "session_affinity_owner", return_value="mriczo"), \
+           patch.object(server, "session_affinity_has_active_job", return_value=active), \
+           patch.object(server, "configured_peers", return_value={"swac": "http://swac"}), \
+           patch.object(server, "local_route_state", return_value=local), \
+           patch.object(server, "peer_route_candidate_quick", return_value=peer) as probe:
+        route = server.select_route({}, job, {}, "mriczo")
+        self.assertEqual(route["selected"]["hostId"], expected)
+        self.assertEqual(probe.call_args.kwargs["wait_seconds"], server._QWEN4_BUSY_PEER_ROUTE_WAIT_SEC)
+
   def test_qwen4_busy_local_waits_for_warm_idle_peer_route_probe(self):
     job = {
       "runtimeName": "strata",

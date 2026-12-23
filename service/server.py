@@ -3966,6 +3966,7 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
   depth = route_forward_depth(payload)
   visited = set(route_visited_hosts(payload))
   qwen4_pool_job = is_logical_qwen4_pool_job(job)
+  glimmer_job = normalize_text(job.get("runtimeName")).lower() == "glimmer"
   local = local_route_state(job, runtime_registry, host_id)
   affinity_id = normalize_text(job.get("sessionAffinityId"))
   affinity_host = session_affinity_owner(affinity_id)
@@ -4099,7 +4100,7 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
         continue
       peer_wait_seconds = (
         _QWEN4_BUSY_PEER_ROUTE_WAIT_SEC
-        if is_logical_qwen4_pool_job(job) and not local.get("immediate")
+        if (qwen4_pool_job or glimmer_job) and not local.get("immediate")
         else None
       )
       candidate = (
@@ -4128,7 +4129,7 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
     and item.get("immediate")
     and not item.get("sessionAffinity")
   ]
-  can_rehome_affinity = qwen4_pool_job and bool(alternate_immediate)
+  can_rehome_affinity = (qwen4_pool_job or glimmer_job) and bool(alternate_immediate)
   owner_probe_pending = bool(
     not qwen4_pool_job and affinity_host and affinity_host in pending_peer_hosts
   )
@@ -4165,7 +4166,7 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
       "reason": (
         "session affinity keeps turns on the host that owns the conversation cache"
         if owner.get("immediate")
-        else "the session cache owner is occupied and no alternate Qwen4 host is immediately available; queue on its owner"
+        else "the session cache owner is occupied; retain placement on its owner"
       ),
       "selectionPolicy": "session-affinity"
     }
@@ -4243,7 +4244,7 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
       or int(item.get("routePriority") or 0) > int(local.get("routePriority") or 0)
     )
   ]
-  if preferred_waiting_remote:
+  if preferred_waiting_remote and not (glimmer_job and immediate):
     selected = max(preferred_waiting_remote, key=lambda item: (
       int(item.get("routePriority") or 0),
       -int(item.get("queueDepth") or 0),
