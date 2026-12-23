@@ -3525,7 +3525,7 @@ def job_queue_wait_seconds(job: Dict[str, Any], now: Optional[float] = None) -> 
 
 
 def latency_guideline_eligible_jobs(now: Optional[float] = None) -> List[Dict[str, Any]]:
-  """Queued local Strata jobs that exceeded the maximum queue-wait guideline."""
+  """Queued local Strata/Glimmer jobs that exceeded the queue-wait guideline."""
   max_wait = max_queue_wait_seconds()
   if max_wait <= 0:
     return []
@@ -3540,7 +3540,7 @@ def latency_guideline_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
         continue
       if bool(job.get("forwarded", False)):
         continue
-      if normalize_text(job.get("runtimeName")).lower() != "strata":
+      if normalize_text(job.get("runtimeName")).lower() not in {"strata", "glimmer"}:
         continue
       rehome_event = _JOB_REHOME_EVENTS.get(remote_job_id)
       if rehome_event is not None and rehome_event.is_set():
@@ -3574,11 +3574,15 @@ def latency_guideline_peer_target(
     if not rehome_allowed(job, peer_host_id):
       continue
     try:
-      candidate = (
-        peer_route_candidate_with_fallback(peer_host_id, peer_urls, job)
-        if wait_for_probe
-        else peer_route_candidate_quick(peer_host_id, peer_urls, job)
-      )
+      if wait_for_probe:
+        candidate = peer_route_candidate_with_fallback(peer_host_id, peer_urls, job)
+      elif normalize_text(job.get("runtimeName")).lower() == "glimmer":
+        candidate = peer_route_candidate_quick(
+          peer_host_id, peer_urls, job,
+          wait_seconds=_QWEN4_BUSY_PEER_ROUTE_WAIT_SEC
+        )
+      else:
+        candidate = peer_route_candidate_quick(peer_host_id, peer_urls, job)
     except Exception:
       continue
     if candidate is None or not candidate.get("available"):
@@ -3716,11 +3720,11 @@ def try_rehome_job(remote_job_id: str, initial: Dict[str, Any]) -> bool:
 
 
 def latency_guideline_preflight_rehome(remote_job_id: str, job: Dict[str, Any]) -> bool:
-  """Try an overdue queued Strata handoff before its local execution gate."""
+  """Try an overdue queued Strata/Glimmer handoff before its local execution gate."""
   if (
     normalize_text(job.get("status")).lower() != "queued"
     or bool(job.get("forwarded", False))
-    or normalize_text(job.get("runtimeName")).lower() != "strata"
+    or normalize_text(job.get("runtimeName")).lower() not in {"strata", "glimmer"}
     or job_queue_wait_seconds(job) <= max_queue_wait_seconds()
   ):
     return False

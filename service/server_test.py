@@ -8249,6 +8249,58 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
       eligible_ids = {job["remoteJobId"] for job in server.latency_guideline_eligible_jobs(now)}
     self.assertEqual(eligible_ids, {"old-queued"})
 
+  def test_latency_guideline_eligibility_includes_overdue_glimmer_only(self):
+    now = time.time()
+    server._JOBS.update({
+      "old-glimmer": {"remoteJobId": "old-glimmer", "status": "queued", "runtimeName": "glimmer", "submittedEpoch": now - 61, "forwarded": False},
+      "young-glimmer": {"remoteJobId": "young-glimmer", "status": "queued", "runtimeName": "glimmer", "submittedEpoch": now - 10, "forwarded": False},
+      "old-llm-pool": {"remoteJobId": "old-llm-pool", "status": "queued", "runtimeName": "llm", "submittedEpoch": now - 120, "forwarded": False},
+      "old-forwarded-glimmer": {"remoteJobId": "old-forwarded-glimmer", "status": "queued", "runtimeName": "glimmer", "submittedEpoch": now - 120, "forwarded": True},
+    })
+    with patch.dict(os.environ, {"GPU_HOUSEKEEPER_MAX_QUEUE_WAIT_SEC": "60"}):
+      eligible_ids = {job["remoteJobId"] for job in server.latency_guideline_eligible_jobs(now)}
+    self.assertEqual(eligible_ids, {"old-glimmer"})
+
+  def test_latency_guideline_peer_target_waits_longer_for_glimmer(self):
+    observed_waits = []
+
+    def quick(host_id, urls, job, *, wait_seconds=None):
+      observed_waits.append(wait_seconds)
+      return {"hostId": host_id, "url": urls.split("|")[0], "available": True,
+              "immediate": True, "queueDepth": 0, "score": 50, "estimatedLoadSeconds": 0}
+
+    with patch.object(server, "configured_peers", return_value={"swac": "http://swac:18886"}), \
+         patch.object(server, "peer_route_candidate_quick", side_effect=quick):
+      target = server.latency_guideline_peer_target(
+        {"remoteJobId": "j", "runtimeName": "glimmer", "profileName": "glimmer", "jobSpec": {}})
+    self.assertEqual(target["hostId"], "swac")
+    self.assertTrue(observed_waits and all(
+      wait is not None and wait > server._PEER_ROUTE_WAIT_SEC for wait in observed_waits))
+
+  def test_latency_guideline_preflight_rehomes_overdue_glimmer(self):
+    job = {
+      "remoteJobId": "stale-glimmer", "status": "queued", "runtimeName": "glimmer",
+      "profileName": "glimmer", "handleId": "glimmer-handle",
+      "submittedEpoch": time.time() - 120,
+      "jobSpec": {"kind": "glimmer-chat", "payload": {"model": "glimmer"}}
+    }
+    server._JOBS["stale-glimmer"] = job
+    target = {"hostId": "swac", "url": "http://swac:18886"}
+
+    def fake_forward(_payload, forwarded_job, _route):
+      forwarded_job["forwarded"] = True
+      server._JOBS[forwarded_job["remoteJobId"]] = forwarded_job
+      return {"accepted": True, "remoteJobId": "peer-glimmer-job"}
+
+    with patch.object(server, "latency_guideline_peer_target", return_value=target), \
+         patch.object(server, "forward_job_to_peer", side_effect=fake_forward), \
+         patch.object(server, "persist_durable_job"):
+      result = server.latency_guideline_preflight_rehome("stale-glimmer", job)
+
+    self.assertTrue(result)
+    self.assertTrue(server._JOBS["stale-glimmer"]["forwarded"])
+    self.assertEqual(server._LATENCY_GUIDELINE_STATS["rehomed"], 1)
+
   def test_latency_guideline_peer_target_prefers_immediate_peer(self):
     server.configured_peers = lambda: {"swac": "http://swac:18886", "macstudio": "http://macstudio:18886"}
 
