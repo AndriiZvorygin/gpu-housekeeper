@@ -10454,6 +10454,34 @@ class SessionDisplayTagTests(unittest.TestCase):
     self.assertIsNone(telemetry["devices"][0]["gpuUtilization"])
 
 
+class LlamaCppLaunchConfigTests(unittest.TestCase):
+  def test_parses_cache_ram_parallel_and_context(self):
+    item = {"Config": {"Args": [
+      "--model", "m.gguf", "--ctx-size", "524288", "--parallel", "1",
+      "--cache-ram", "16384", "--slot-save-path", "/data/snapshots",
+    ]}}
+    self.assertEqual(server.llama_cpp_launch_config(item), {
+      "cacheRamMb": 16384, "parallelSlots": 1, "contextLength": 524288,
+      "slotSavePath": "/data/snapshots",
+    })
+
+  def test_parses_short_and_equals_forms(self):
+    item = {"Config": {"Args": ["-c", "262144", "-np", "2", "--cache-ram=8192"]}}
+    self.assertEqual(server.llama_cpp_launch_config(item), {
+      "cacheRamMb": 8192, "parallelSlots": 2, "contextLength": 262144,
+    })
+
+  def test_no_recognized_flags_returns_empty(self):
+    item = {"Config": {"Args": ["--model", "m.gguf", "--flash-attn", "on"]}}
+    self.assertEqual(server.llama_cpp_launch_config(item), {})
+    self.assertEqual(server.llama_cpp_launch_config({}), {})
+    self.assertEqual(server.llama_cpp_launch_config(None), {})
+
+  def test_malformed_values_are_skipped_not_fatal(self):
+    item = {"Config": {"Args": ["--cache-ram", "many", "--parallel", "1"]}}
+    self.assertEqual(server.llama_cpp_launch_config(item), {"parallelSlots": 1})
+
+
 class DischargeSafetyTests(unittest.TestCase):
   def test_queued_job_protects_exclusive_runtime_from_discharge(self):
     self.assertTrue(server.housekeeper_runtime_job_pending(

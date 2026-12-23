@@ -5839,6 +5839,62 @@ def resolve_gpu_observed(inspect_data: Dict[str, Any]) -> Optional[bool]:
   return None
 
 
+def llama_cpp_launch_config(inspect_item: Any) -> Dict[str, Any]:
+  """Effective cache/slot settings from a container's launch args.
+
+  Only flags explicitly present are reported; an absent flag means the
+  runtime default applies, which status consumers must not guess.
+  """
+  if not isinstance(inspect_item, dict):
+    return {}
+  config = inspect_item.get("Config")
+  args = config.get("Args") if isinstance(config, dict) else None
+  if not isinstance(args, list):
+    return {}
+  flag_values: Dict[str, str] = {}
+  index = 0
+  while index < len(args):
+    arg = normalize_text(args[index])
+    if not arg.startswith("-"):
+      index += 1
+      continue
+    if "=" in arg:
+      name, value = arg.split("=", 1)
+      flag_values[name] = value
+      index += 1
+    elif index + 1 < len(args) and not normalize_text(args[index + 1]).startswith("-"):
+      flag_values[arg] = normalize_text(args[index + 1])
+      index += 2
+    else:
+      flag_values[arg] = ""
+      index += 1
+
+  def _int_flag(*names: str) -> Optional[int]:
+    for name in names:
+      raw = flag_values.get(name)
+      if raw:
+        try:
+          return int(raw)
+        except (TypeError, ValueError):
+          return None
+    return None
+
+  out: Dict[str, Any] = {}
+  cache_ram = _int_flag("--cache-ram")
+  if cache_ram is not None:
+    out["cacheRamMb"] = cache_ram
+  parallel = _int_flag("--parallel", "-np")
+  if parallel is not None:
+    out["parallelSlots"] = parallel
+  context = _int_flag("--ctx-size", "-c")
+  if context is not None:
+    out["contextLength"] = context
+  slot_save_path = flag_values.get("--slot-save-path")
+  if slot_save_path:
+    out["slotSavePath"] = slot_save_path
+  return out
+
+
 def parse_runtime_status(runtime_entry: Dict[str, Any]) -> Dict[str, Any]:
   runtime_name = normalize_text(runtime_entry.get("runtimeName"))
   container_name = normalize_text(runtime_entry.get("containerName"))
@@ -6278,7 +6334,7 @@ def parse_runtime_status(runtime_entry: Dict[str, Any]) -> Dict[str, Any]:
       "protocolVersion": 1
     }
 
-  return {
+  result = {
     "runtimeName": runtime_name,
     "status": status,
     "containerName": container_name,
@@ -6286,6 +6342,10 @@ def parse_runtime_status(runtime_entry: Dict[str, Any]) -> Dict[str, Any]:
     "gpuObserved": gpu_observed,
     "message": message
   }
+  launch_config = llama_cpp_launch_config(item)
+  if launch_config:
+    result["launchConfig"] = launch_config
+  return result
 
 
 def idle_grace_seconds() -> float:
@@ -8568,12 +8628,23 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
           status["promptProgress"] = telemetry["promptProgress"]
         if telemetry.get("slotCount"):
           status["slotCount"] = telemetry["slotCount"]
-    try:
-      configured_cache_ram = max(0, int(entry.get("cacheRamMb") or 0))
-    except (TypeError, ValueError, OverflowError):
-      configured_cache_ram = 0
-    if configured_cache_ram:
-      status["cacheRamMb"] = configured_cache_ram
+    launch_config = status.get("launchConfig") if isinstance(status.get("launchConfig"), dict) else {}
+    if launch_config:
+      # Effective settings verified from the container launch args.
+      if "cacheRamMb" in launch_config:
+        status["cacheRamMb"] = launch_config["cacheRamMb"]
+      status["cacheRamKnown"] = True
+      status["snapshotCache"] = bool(launch_config.get("slotSavePath"))
+      if "parallelSlots" in launch_config:
+        status["parallelSlots"] = launch_config["parallelSlots"]
+    else:
+      try:
+        configured_cache_ram = max(0, int(entry.get("cacheRamMb") or 0))
+      except (TypeError, ValueError, OverflowError):
+        configured_cache_ram = 0
+      if configured_cache_ram:
+        status["cacheRamMb"] = configured_cache_ram
+        status["cacheRamKnown"] = True
     out.append(status)
   return out
 
