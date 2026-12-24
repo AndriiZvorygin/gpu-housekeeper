@@ -6290,6 +6290,32 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertEqual(candidate["runtimeName"], "glimmer")
     self.assertEqual(candidate["resolvedModel"], "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K")
 
+  def test_peer_route_candidate_drops_foreign_device_and_vram_for_llama_cpp_glimmer(self):
+    snapshot = self._llama_cpp_glimmer_peer_snapshot()
+    snapshot["runtimes"][1]["minimumVramRequiredMb"] = 22500
+    snapshot["devices"] = [{"deviceId": "gpu0"}]
+    job = self._llama_cpp_glimmer_job()
+    job["deviceId"] = "apple0"
+    job["jobSpec"]["resourceRequest"] = {"vramRequiredMb": 38912, "deviceId": "apple0"}
+    preview_requests = []
+
+    def peer_request(_url, path, payload=None, **_kwargs):
+      if path == "/snapshot":
+        return snapshot
+      preview_requests.append(payload)
+      return {"feasible": True, "decision": "fits"}
+
+    with patch.object(server, "peer_request_json", side_effect=peer_request), \
+         patch.object(server, "device_candidates_for_job", return_value=["gpu0"]), \
+         patch.object(server, "capacity_plan_for_job", return_value={"decision": "fits"}):
+      candidate = server.peer_route_candidate("mriczo", "http://mriczo:18886", job)
+    self.assertTrue(candidate["available"], candidate.get("reason"))
+    self.assertEqual(candidate["runtimeName"], "glimmer")
+    self.assertEqual(candidate.get("minimumVramRequiredMb"), 22500)
+    self.assertEqual(preview_requests[0]["deviceId"], "gpu0")
+    self.assertNotIn("deviceId", preview_requests[0]["jobSpec"]["resourceRequest"])
+    self.assertEqual(preview_requests[0]["jobSpec"]["resourceRequest"]["vramRequiredMb"], 22500)
+
   def test_peer_route_candidate_prefers_llama_cpp_glimmer_over_glimmer_runtime(self):
     snapshot = self._llama_cpp_glimmer_peer_snapshot()
     snapshot["runtimes"][0] = {
@@ -9007,14 +9033,16 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
       "remoteJobId": "stale-llama-glimmer", "handleId": "openai-abc123",
       "runtimeName": "llama.cpp",
       "profileName": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
-      "priority": 100,
+      "priority": 100, "deviceId": "apple0",
       "jobSpec": {"kind": "llama.cpp-chat", "payload": {
         "model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
-        "messages": [{"role": "user", "content": "hello"}]}},
+        "messages": [{"role": "user", "content": "hello"}]},
+        "resourceRequest": {"vramRequiredMb": 38912, "deviceId": "apple0"}},
     }
     route = {"selected": {
       "hostId": "mriczo", "url": "http://mriczo:18886", "runtimeName": "glimmer",
       "resolvedModel": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "deviceId": "gpu0", "minimumVramRequiredMb": 22500,
     }, "candidates": []}
     with patch.object(server, "peer_submit_request_json", side_effect=fake_submit), \
          patch.object(server, "peer_forward_submit_timeout_ms", return_value=10), \
@@ -9024,6 +9052,8 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.assertEqual(captured["runtimeName"], "glimmer")
     self.assertEqual(captured["profileName"], "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K")
     self.assertEqual(captured["jobSpec"]["kind"], "glimmer-chat")
+    self.assertEqual(captured["jobSpec"]["resourceRequest"]["deviceId"], "gpu0")
+    self.assertEqual(captured["jobSpec"]["resourceRequest"]["vramRequiredMb"], 22500)
 
   def test_latency_guideline_peer_target_prefers_immediate_peer(self):
     server.configured_peers = lambda: {"swac": "http://swac:18886", "macstudio": "http://macstudio:18886"}
@@ -10266,14 +10296,34 @@ class HousekeeperQwen4PoolRuntimeTests(unittest.TestCase):
     self.assertEqual(candidate["deviceId"], "apple0")
     self.assertEqual(preview_requests[0]["deviceId"], "apple0")
 
-  def test_non_qwen4_job_preserves_explicit_peer_device_pin(self):
+  def test_chat_job_drops_foreign_peer_device_pin_and_rederives_vram(self):
+    # A chat call's device/VRAM pin is derived from the origin host's
+    # runtime (e.g. apple0 / 38912 MiB on Mac Studio), not a client
+    # request; probing a peer must drop it and re-derive VRAM from the
+    # peer runtime's floor instead of carrying the origin's requirement.
     job = {
       "runtimeName": "llama.cpp",
-      "profileName": self.LLAMA_MODEL,
-      "deviceId": "gpu0",
-      "jobSpec": {"kind": "llama.cpp-chat", "payload": {"model": self.LLAMA_MODEL}}
+      "profileName": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "deviceId": "apple0",
+      "jobSpec": {"kind": "llama.cpp-chat",
+                  "payload": {"model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"},
+                  "resourceRequest": {"vramRequiredMb": 38912, "deviceId": "apple0"}}
     }
-    candidate_job = server.qwen4_pool_job_for_peer_devices(job, [{"deviceId": "apple0"}])
+    peer_runtime = {"runtimeName": "glimmer", "minimumVramRequiredMb": 22500}
+    candidate_job = server.job_for_peer_devices(job, [{"deviceId": "gpu0"}], peer_runtime)
+
+    self.assertNotIn("deviceId", candidate_job)
+    self.assertNotIn("deviceId", candidate_job["jobSpec"]["resourceRequest"])
+    self.assertEqual(candidate_job["jobSpec"]["resourceRequest"]["vramRequiredMb"], 22500)
+
+  def test_non_chat_job_preserves_explicit_peer_device_pin(self):
+    job = {
+      "runtimeName": "comfyui",
+      "profileName": "Z-Image-TSV",
+      "deviceId": "gpu0",
+      "jobSpec": {"kind": "comfyui-draw", "payload": {}}
+    }
+    candidate_job = server.job_for_peer_devices(job, [{"deviceId": "apple0"}])
 
     self.assertEqual(candidate_job["deviceId"], "gpu0")
 

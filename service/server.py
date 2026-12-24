@@ -1751,9 +1751,20 @@ def device_candidates_for_job(job: Dict[str, Any], devices: List[Dict[str, Any]]
   return discovered or [execution_device_id(job)]
 
 
-def qwen4_pool_job_for_peer_devices(job: Dict[str, Any], devices: List[Dict[str, Any]]) -> Dict[str, Any]:
-  """Drop a Qwen4 pool's source-host device pin when the peer has no matching device."""
-  if not is_logical_qwen4_pool_job(job):
+def job_for_peer_devices(
+  job: Dict[str, Any], devices: List[Dict[str, Any]], runtime_entry: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+  """Drop a chat call's source-host device pin when the peer lacks the device.
+
+  A chat call's device/VRAM pin is derived from the origin host's runtime
+  (e.g. ``apple0`` / 38912 MiB on Mac Studio), not a client request, so
+  probing a peer must not carry it: the peer preview would reject the
+  foreign device, or the origin's VRAM requirement, outright. The VRAM
+  requirement is re-derived from the peer runtime's own floor so the
+  preview judges the peer's capacity, not the origin's. Non-chat jobs
+  keep explicit pins unchanged.
+  """
+  if not job_is_rehomeable_chat_call(job):
     return job
   requested = explicit_execution_device_id(job)
   peer_device_ids = {
@@ -1773,25 +1784,49 @@ def qwen4_pool_job_for_peer_devices(job: Dict[str, Any], devices: List[Dict[str,
       resource_request = dict(resource_request)
       resource_request.pop("deviceId", None)
       resource_request.pop("device_id", None)
+      if runtime_entry is not None:
+        try:
+          resource_request["vramRequiredMb"] = max(
+            0, int(runtime_entry.get("minimumVramRequiredMb") or 0)
+          )
+        except (TypeError, ValueError):
+          resource_request["vramRequiredMb"] = 0
       result["jobSpec"] = {**job_spec, "resourceRequest": resource_request}
   return result
 
 
-def qwen4_pool_job_for_peer_device(job: Dict[str, Any], device_id: str) -> Dict[str, Any]:
-  """Rewrite a logical Qwen4 pool job's device pin to the selected peer-local ID."""
+def job_for_peer_device(
+  job: Dict[str, Any], device_id: str, minimum_vram_mb: Any = None
+) -> Dict[str, Any]:
+  """Rewrite a chat call's device pin to the selected peer-local ID.
+
+  The VRAM requirement is re-derived from the peer runtime's floor
+  (``minimum_vram_mb``) when the candidate carries it: the origin's
+  requirement is host-specific and would make the peer's gate reject a
+  job it can actually serve. Qwen4 pool jobs without a floor keep their
+  requirement, matching the pre-existing pool behavior.
+  """
   peer_device = normalize_text(device_id)
-  if not is_logical_qwen4_pool_job(job) or not peer_device:
+  if not job_is_rehomeable_chat_call(job) or not peer_device:
     return job
   result = {**job, "deviceId": peer_device}
   job_spec = result.get("jobSpec")
   if isinstance(job_spec, dict):
     resource_request = job_spec.get("resourceRequest")
     if isinstance(resource_request, dict) and (
-      "deviceId" in resource_request or "device_id" in resource_request
+      "deviceId" in resource_request or "device_id" in resource_request or "vramRequiredMb" in resource_request
     ):
       resource_request = dict(resource_request)
       resource_request.pop("device_id", None)
       resource_request["deviceId"] = peer_device
+      try:
+        floor = int(minimum_vram_mb) if minimum_vram_mb is not None else None
+      except (TypeError, ValueError):
+        floor = None
+      if floor is not None:
+        resource_request["vramRequiredMb"] = max(0, floor)
+      elif not is_logical_qwen4_pool_job(job):
+        resource_request.pop("vramRequiredMb", None)
       result["jobSpec"] = {**job_spec, "resourceRequest": resource_request}
   return result
 
@@ -3926,7 +3961,7 @@ def peer_route_candidate(
   target_safe = bool(runtime.get("concurrencySafe", False))
   execution_slots_view = snapshot.get("executionSlots")
   devices = snapshot.get("devices") if isinstance(snapshot.get("devices"), list) else []
-  device_job = qwen4_pool_job_for_peer_devices(candidate_job, devices)
+  device_job = job_for_peer_devices(candidate_job, devices, runtime)
   candidate_devices = device_candidates_for_job(device_job, devices)
   candidates = []
   preview_job = job_with_resolved_model(device_job, resolved_model) if resolved_model else device_job
@@ -3986,6 +4021,9 @@ def peer_route_candidate(
       "queueDepth": peer_queue_depth,
       "warm": warm,
       "modelName": model_name,
+      **({"minimumVramRequiredMb": int(runtime.get("minimumVramRequiredMb"))}
+         if isinstance(runtime.get("minimumVramRequiredMb"), (int, float))
+         and not isinstance(runtime.get("minimumVramRequiredMb"), bool) else {}),
       **({"resolvedModel": resolved_model} if resolved_model else {}),
       "estimatedLoadSeconds": 0 if warm else (load_estimate.get("medianLoadSeconds") if load_estimate else None),
       "loadEstimateSamples": load_estimate.get("sampleCount", 0) if load_estimate else 0,
@@ -5506,8 +5544,10 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
       job,
       normalize_text(selected.get("resolvedModel")) or normalize_text(job.get("profileName"))
     )
-  if is_logical_qwen4_pool_job(forwarded_job):
-    forwarded_job = qwen4_pool_job_for_peer_device(forwarded_job, selected_device)
+  if job_is_rehomeable_chat_call(forwarded_job):
+    forwarded_job = job_for_peer_device(
+      forwarded_job, selected_device, selected.get("minimumVramRequiredMb")
+    )
   forwarded_runtime = normalize_text(forwarded_job.get("runtimeName")).lower()
   # Keep the logical routing name, but send the exact provider model selected
   # for this host (Qwen4 variants are intentionally host-specific).
