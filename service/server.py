@@ -11724,16 +11724,17 @@ def execute_commandcode_job(
 # wire shape DSH's pi-ai openai-codex provider uses, but talks to it directly:
 # a Bearer access token from ~/.codex/auth.json (the Codex CLI login), read
 # fresh on every call because the CLI/DSH refresh it, with a refresh_token
-# grant against auth.openai.com on 401. The OpenAI provider has tiers and
-# reasoning effort; overflow always uses the low tier (service_tier "flex" —
-# "priority" is the fast tier and uses twice the tokens) and effort xhigh.
+# grant against auth.openai.com on 401. The backend requires streaming
+# (stream: true with SSE events) and rejects service_tier "flex"
+# (400 Unsupported service_tier), so requests omit service_tier and the
+# account default tier applies; effort is xhigh.
 DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api"
 DEFAULT_CODEX_AUTH_FILE = "~/.codex/auth.json"
 DEFAULT_CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 DEFAULT_CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 DEFAULT_CODEX_MODEL = "gpt-6-luna"
 DEFAULT_CODEX_EFFORT = "xhigh"
-DEFAULT_CODEX_SERVICE_TIER = "flex"
+DEFAULT_CODEX_SERVICE_TIER = ""
 DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS = 120.0
 
 
@@ -11901,12 +11902,39 @@ def parse_codex_responses_text(data: Dict[str, Any]) -> str:
   return "".join(texts)
 
 
+def parse_codex_sse_events(raw: bytes) -> List[Dict[str, Any]]:
+  """Parse a Codex responses SSE stream into its data events."""
+  events: List[Dict[str, Any]] = []
+  for block in raw.decode("utf-8", "replace").split("\n\n"):
+    for line in block.split("\n"):
+      if not line.startswith("data: "):
+        continue
+      try:
+        event = json.loads(line[6:])
+      except json.JSONDecodeError:
+        continue
+      if isinstance(event, dict):
+        events.append(event)
+  return events
+
+
+def codex_completed_response(events: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+  """The response payload of a response.completed SSE event, if any."""
+  for event in events:
+    if normalize_text(event.get("type")).lower() != "response.completed":
+      continue
+    response = event.get("response")
+    if isinstance(response, dict):
+      return response
+  return None
+
+
 def execute_codex_overflow_job(
   job: Dict[str, Any],
   runtime_registry: Dict[str, Dict[str, Any]],
   cancel_event=None
 ) -> Dict[str, Any]:
-  """Chat completion via the ChatGPT Codex backend (gpt-6-luna, xhigh, low tier)."""
+  """Chat completion via the ChatGPT Codex backend (gpt-6-luna, xhigh, streaming SSE)."""
   config = codex_overflow_config()
   credentials = codex_credentials()
   if not credentials.get("accessToken"):
@@ -11922,7 +11950,7 @@ def execute_codex_overflow_job(
   request: Dict[str, Any] = {
     "model": config["model"],
     "store": False,
-    "stream": False,
+    "stream": True,
     "input": codex_responses_input(messages),
     "reasoning": {"effort": config["effort"], "summary": "auto"},
     "max_output_tokens": max(requested, 256),
@@ -11949,15 +11977,20 @@ def execute_codex_overflow_job(
     )
     try:
       with urlopen(req, timeout=config["timeoutSec"]) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-      text = parse_codex_responses_text(data)
+        events = parse_codex_sse_events(resp.read())
+      completed = codex_completed_response(events)
+      if completed is None:
+        last = normalize_text(events[-1].get("type")) if events else "none"
+        raise RuntimeError(
+          f"codex overflow stream ended without response.completed (last event: {last})")
+      text = parse_codex_responses_text(completed)
       if not text:
         raise RuntimeError("empty output from Codex backend")
-      usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+      usage = completed.get("usage") if isinstance(completed.get("usage"), dict) else {}
       result = {
-        "id": data.get("id"),
+        "id": completed.get("id"),
         "object": "chat.completion",
-        "model": data.get("model") or config["model"],
+        "model": completed.get("model") or config["model"],
         "choices": [{
           "index": 0,
           "message": {"role": "assistant", "content": text},

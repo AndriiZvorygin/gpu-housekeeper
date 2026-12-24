@@ -11429,6 +11429,18 @@ class CommandCodeOverflowTests(unittest.TestCase):
         server.execute_commandcode_job(self.job, {})
 
 
+def codex_sse_response(response: dict) -> str:
+  """A Codex responses SSE stream ending in response.completed."""
+  return (
+    "event: response.created\n"
+    'data: {"type":"response.created","response":{}}\n\n'
+    "event: response.output_text.delta\n"
+    f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': ''})}\n\n"
+    "event: response.completed\n"
+    f"data: {json.dumps({'type': 'response.completed', 'response': response})}\n\n"
+  )
+
+
 class CodexOverflowTests(unittest.TestCase):
   def setUp(self):
     self.addCleanup(server._RECENT_OFFLOADS.clear)
@@ -11505,14 +11517,14 @@ class CodexOverflowTests(unittest.TestCase):
     self.assertFalse(server.try_external_overflow_job("flagged", {}))
     self.assertNotIn("externalOverflow", server._JOBS["flagged"])
 
-  def test_executor_posts_codex_request_with_xhigh_and_low_tier(self):
+  def test_executor_posts_codex_request_with_xhigh_and_streaming(self):
     captured = {}
 
     class Resp:
       def __enter__(self): return self
       def __exit__(self, *a): return False
       def read(self):
-        return json.dumps({
+        return codex_sse_response({
           "id": "resp-1", "model": "gpt-6-luna",
           "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
           "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
@@ -11533,7 +11545,8 @@ class CodexOverflowTests(unittest.TestCase):
     self.assertEqual(captured["headers"]["chatgpt-account-id"], "acct-123")
     self.assertEqual(captured["body"]["model"], "gpt-6-luna")
     self.assertEqual(captured["body"]["reasoning"], {"effort": "xhigh", "summary": "auto"})
-    self.assertEqual(captured["body"]["service_tier"], "flex")
+    self.assertTrue(captured["body"]["stream"])
+    self.assertNotIn("service_tier", captured["body"])
     self.assertEqual(captured["body"]["store"], False)
     self.assertEqual(captured["body"]["input"], [{"role": "user", "content": "Explain this"}])
     self.assertEqual(result["choices"][0]["message"]["content"], "ok")
@@ -11547,7 +11560,7 @@ class CodexOverflowTests(unittest.TestCase):
       def __enter__(self): return self
       def __exit__(self, *a): return False
       def read(self):
-        return json.dumps({
+        return codex_sse_response({
           "id": "resp-1", "model": "gpt-6-luna",
           "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
         }).encode()
