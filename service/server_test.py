@@ -11575,3 +11575,71 @@ class CodexOverflowTests(unittest.TestCase):
     with patch.object(server, "codex_credentials", return_value={}):
       with self.assertRaises(RuntimeError):
         server.execute_codex_overflow_job(self.job, {})
+
+  def test_try_overflow_forwards_to_codex_capable_peer_without_local_auth(self):
+    flagged = {**self.job, "externalOverflow": True}
+    server._JOBS[self.job["remoteJobId"]] = flagged
+    target = {"hostId": "mriczo", "url": "http://mriczo:18886",
+              "deviceId": "codex-overflow", "available": True, "immediate": True}
+    forwarded = []
+    def fake_forward(payload, job, route):
+      forwarded.append((payload, job, route))
+      job["status"] = "running"
+      job["forwarded"] = True
+      server._JOBS[job["remoteJobId"]] = job
+      return {"accepted": True, "remoteJobId": job["remoteJobId"], "peerHostId": "mriczo"}
+    with patch.object(server, "codex_credentials", return_value={}), \
+         patch.object(server, "codex_overflow_peer_target", return_value=target) as pick, \
+         patch.object(server, "forward_job_to_peer", side_effect=fake_forward) as forward, \
+         patch.object(server, "persist_durable_job"):
+      taken = server.try_external_overflow_job(self.job["remoteJobId"], {})
+    self.assertTrue(taken)
+    pick.assert_called_once()
+    forward.assert_called_once()
+    _payload, forwarded_job, route = forwarded[0]
+    self.assertEqual(forwarded_job["runtimeName"], "codex-overflow")
+    self.assertEqual(forwarded_job["deviceId"], "codex-overflow")
+    self.assertEqual(forwarded_job["jobSpec"]["kind"], "codex-overflow-chat")
+    self.assertEqual(forwarded_job["profileName"], "gpt-6-luna")
+    self.assertEqual(route["selected"], target)
+    self.assertEqual(route["selectionPolicy"], "codex-overflow")
+    stored = server._JOBS[self.job["remoteJobId"]]
+    self.assertTrue(stored["forwarded"])
+    self.assertNotIn("externalOverflow", stored)
+
+  def test_try_overflow_without_capable_peer_clears_flag_and_waits(self):
+    flagged = {**self.job, "externalOverflow": True}
+    server._JOBS[self.job["remoteJobId"]] = flagged
+    with patch.object(server, "codex_credentials", return_value={}), \
+         patch.object(server, "codex_overflow_peer_target", return_value={}), \
+         patch.object(server, "forward_job_to_peer") as forward:
+      taken = server.try_external_overflow_job(self.job["remoteJobId"], {})
+    self.assertFalse(taken)
+    forward.assert_not_called()
+    self.assertNotIn("externalOverflow", server._JOBS[self.job["remoteJobId"]])
+    self.assertEqual(server._JOBS[self.job["remoteJobId"]]["status"], "queued")
+
+  def test_submit_accepts_forwarded_codex_overflow_only_with_auth(self):
+    payload = {
+      "handleId": "forwarded-codex-1",
+      "runtimeName": "codex-overflow",
+      "profileName": "gpt-6-luna",
+      "jobSpec": {"kind": "codex-overflow-chat", "payload": {
+        "messages": [{"role": "user", "content": "Explain this"}],
+        "reasoning_effort": "xhigh", "max_tokens": 64}},
+      "routing": {"originHostId": "swac", "forwardDepth": 1, "visitedHosts": ["swac"]},
+    }
+    with patch.object(server, "persist_durable_job"):
+      result = server.submit_job(payload, {}, "mriczo")
+    self.assertTrue(result["accepted"])
+    self.assertFalse(result["forwarded"])
+    self.assertEqual(result["route"]["selectionPolicy"], "codex-overflow")
+    stored = server._JOBS[result["remoteJobId"]]
+    self.assertEqual(stored["runtimeName"], "codex-overflow")
+    self.assertEqual(stored["deviceId"], "codex-overflow")
+    self.assertEqual(stored["jobSpec"]["kind"], "codex-overflow-chat")
+    with patch.object(server, "codex_credentials", return_value={}), \
+         patch.object(server, "persist_durable_job"):
+      rejected = server.submit_job({**payload, "handleId": "forwarded-codex-2"}, {}, "macstudio")
+    self.assertFalse(rejected["accepted"])
+    self.assertIn("no Codex credentials", rejected["error"])

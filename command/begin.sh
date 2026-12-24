@@ -81,6 +81,32 @@ if [[ -z "${GPU_HOUSEKEEPER_HOST_ID:-}" ]]; then
   fi
 fi
 
+# Codex external overflow: only a host holding a Codex login may execute
+# overflowed jobs, so mount its auth file into the container only when the
+# host actually has one. Other hosts forward overflow jobs to it instead of
+# holding credentials themselves.
+COMPOSE_FILE_ARGS=(-f "$COMPOSE_FILE")
+CODEX_AUTH_HOST_PATH="${GPU_HOUSEKEEPER_CODEX_AUTH_HOST_PATH:-$HOME/.codex/auth.json}"
+CODEX_OVERRIDE_FILE="$ROOT_DIR/service/compose.codex.yaml"
+if [[ -f "$CODEX_AUTH_HOST_PATH" ]]; then
+  printf '%s\n' \
+    'services:' \
+    '  gpu-housekeeper:' \
+    '    environment:' \
+    '      - GPU_HOUSEKEEPER_CODEX_AUTH_FILE=/run/pyash/codex/auth.json' \
+    '    volumes:' \
+    '      - type: bind' \
+    '        source: ${GPU_HOUSEKEEPER_CODEX_AUTH_HOST_PATH:-${HOME}/.codex/auth.json}' \
+    '        target: /run/pyash/codex/auth.json' \
+    '        bind:' \
+    '          create_host_path: false' \
+    > "$CODEX_OVERRIDE_FILE"
+  COMPOSE_FILE_ARGS+=(-f "$CODEX_OVERRIDE_FILE")
+  echo "mounting host Codex auth file for external overflow ($CODEX_AUTH_HOST_PATH)"
+else
+  rm -f "$CODEX_OVERRIDE_FILE"
+fi
+
 bridge_ipv6_ipam="$(docker network inspect bridge --format '{{json .IPAM.Config}}')"
 export GPU_HOUSEKEEPER_IPV6_SUBNET="$(
   printf '%s' "$bridge_ipv6_ipam" \
@@ -145,7 +171,7 @@ fi
 
 if [[ "$network_migration_needed" == "true" ]]; then
   echo "recreating Housekeeper project network with IPv6 subnet $GPU_HOUSEKEEPER_IPV6_SUBNET"
-  docker compose "${COMPOSE_ENV_ARGS[@]}" -p gpu-housekeeper -f "$COMPOSE_FILE" down
+  docker compose "${COMPOSE_ENV_ARGS[@]}" -p gpu-housekeeper "${COMPOSE_FILE_ARGS[@]}" down
 fi
 
 glimmer_registered=false
@@ -189,7 +215,7 @@ if [[ "$glimmer_registered" == "true" ]]; then
   # Native disk spill may contain private prompt state. Never create it on Docker's root partition.
   (umask 077; mkdir -p "${GPU_HOUSEKEEPER_GLIMMER_CACHE_DIR:-$HOME/.cache/pyash/glimmer}")
   echo "recreating configured Glimmer container without starting it"
-  docker compose "${COMPOSE_ENV_ARGS[@]}" -p gpu-housekeeper -f "$COMPOSE_FILE" \
+  docker compose "${COMPOSE_ENV_ARGS[@]}" -p gpu-housekeeper "${COMPOSE_FILE_ARGS[@]}" \
     --profile managed-runtimes create --force-recreate --pull never --no-build glimmer
 fi
 
@@ -198,11 +224,11 @@ fi
 # then owned by Housekeeper through the glimmer registry entry.
 if [[ -f "$HOUSEKEEPER_ENV_FILE" ]] && grep -Eq '^(export )?GPU_HOUSEKEEPER_BETELGEUSE_DIR=.+' "$HOUSEKEEPER_ENV_FILE"; then
   echo "recreating configured Betelgeuse Glimmer container without starting it"
-  docker compose "${COMPOSE_ENV_ARGS[@]}" -p gpu-housekeeper -f "$COMPOSE_FILE" \
+  docker compose "${COMPOSE_ENV_ARGS[@]}" -p gpu-housekeeper "${COMPOSE_FILE_ARGS[@]}" \
     --profile managed-runtimes create --force-recreate --pull never --no-build betelgeuse-glimmer
 fi
 
-docker compose "${COMPOSE_ENV_ARGS[@]}" -p gpu-housekeeper -f "$COMPOSE_FILE" \
+docker compose "${COMPOSE_ENV_ARGS[@]}" -p gpu-housekeeper "${COMPOSE_FILE_ARGS[@]}" \
   up -d --build --force-recreate --remove-orphans
 echo "gpu-housekeeper service started"
 

@@ -4403,9 +4403,12 @@ def job_reasoning_effort(job: Dict[str, Any]) -> str:
 
 
 def external_overflow_eligible_jobs(now: Optional[float] = None) -> List[Dict[str, Any]]:
-  """Queued high/xhigh chat jobs past the external-overflow queue-wait guideline."""
+  """Queued high/xhigh chat jobs past the external-overflow queue-wait guideline.
+
+  Eligibility does not depend on local credentials: a host without a Codex
+  login flags the job and the handler forwards it to a peer that does."""
   threshold = external_overflow_queue_wait_seconds()
-  if threshold <= 0 or not codex_auth_available():
+  if threshold <= 0:
     return []
   current = time.time() if now is None else now
   eligible: List[Dict[str, Any]] = []
@@ -4461,11 +4464,15 @@ def request_external_overflow(job: Dict[str, Any]) -> bool:
 
 
 def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Dict[str, Any]]) -> bool:
-  """Rewrite a flagged queued job to the codex-overflow runtime and run it there.
+  """Overflow a flagged queued job to the Codex backend.
 
-  Returns True when the job was taken over; the caller (the worker's gate
-  handler) then returns instead of waiting for GPU capacity. The job record
-  stays under the same remote id so in-flight clients keep waiting on it.
+  When this host holds the Codex credentials the job is rewritten to the
+  codex-overflow runtime and re-dispatched through the non-GPU gate path;
+  otherwise the job is forwarded to a peer advertising Codex overflow
+  capacity, so credentials stay only on the host that owns them. Returns
+  True when the job was taken over; the caller (the worker's gate handler)
+  then returns instead of waiting for GPU capacity. The job record stays
+  under the same remote id so in-flight clients keep waiting on it.
   """
   with _LOCK:
     current = _JOBS.get(remote_job_id)
@@ -4477,29 +4484,109 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
       if event is not None:
         event.clear()
       return False
+    # Clear the flag up front so a failed attempt does not spin the worker;
+    # the sweep can re-flag on the next pass.
     current.pop("externalOverflow", None)
-    current["externalOverflowed"] = True
-    current["runtimeName"] = "codex-overflow"
-    current["deviceId"] = "codex-overflow"
-    spec = current.get("jobSpec") if isinstance(current.get("jobSpec"), dict) else {}
-    current["jobSpec"] = {**spec, "kind": "codex-overflow-chat"}
-    current["message"] = (
-      f"overflowed to Codex (gpt-6-luna xhigh) after exceeding the "
-      f"{external_overflow_queue_wait_seconds():.0f}s queue-wait guideline"
-    )
     event = _JOB_REHOME_EVENTS.get(remote_job_id)
     if event is not None:
       event.clear()
-    try:
-      persist_durable_job(current)
-    except Exception as persist_error:
-      print(f"[gpu-housekeeper] could not persist overflowed job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
+    local_auth = codex_auth_available()
+    if local_auth:
+      current["externalOverflowed"] = True
+      current["runtimeName"] = "codex-overflow"
+      current["deviceId"] = "codex-overflow"
+      spec = current.get("jobSpec") if isinstance(current.get("jobSpec"), dict) else {}
+      current["jobSpec"] = {**spec, "kind": "codex-overflow-chat"}
+      current["message"] = (
+        f"overflowed to Codex (gpt-6-luna xhigh) after exceeding the "
+        f"{external_overflow_queue_wait_seconds():.0f}s queue-wait guideline"
+      )
+      try:
+        persist_durable_job(current)
+      except Exception as persist_error:
+        print(f"[gpu-housekeeper] could not persist overflowed job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
+    job = dict(current)
+  if local_auth:
+    print(
+      f"[gpu-housekeeper] overflowed queued job {remote_job_id} to Codex gpt-6-luna xhigh "
+      f"(external overflow)", flush=True
+    )
+    execute_registered_job(remote_job_id, runtime_registry)
+    return True
+  target = codex_overflow_peer_target(job)
+  if not target:
+    print(f"[gpu-housekeeper] no Codex-capable peer available for overflow job {remote_job_id}", flush=True)
+    return False
+  forwarded_job = {
+    **job,
+    "runtimeName": "codex-overflow",
+    "deviceId": "codex-overflow",
+    "profileName": codex_overflow_config()["model"],
+    "jobSpec": {
+      **(job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}),
+      "kind": "codex-overflow-chat",
+    },
+  }
+  try:
+    result = forward_job_to_peer(
+      {"routing": job.get("routing") or {}},
+      forwarded_job,
+      {"selected": target, "candidates": [target], "selectionPolicy": "codex-overflow"},
+    )
+  except Exception as err:
+    result = {"accepted": False, "error": normalize_text(err) or "codex overflow forward failed"}
+  if result.get("accepted"):
+    with _LOCK:
+      tracked = _JOBS.get(remote_job_id)
+      if tracked is not None:
+        tracked.pop("externalOverflow", None)
+        tracked["message"] = (
+          f"overflowed to Codex (gpt-6-luna xhigh) via {normalize_text(target.get('hostId'))} "
+          f"after exceeding the {external_overflow_queue_wait_seconds():.0f}s queue-wait guideline"
+        )
+        try:
+          persist_durable_job(tracked)
+        except Exception as persist_error:
+          print(f"[gpu-housekeeper] could not persist forwarded overflow job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
+    print(
+      f"[gpu-housekeeper] overflowed queued job {remote_job_id} to Codex gpt-6-luna xhigh "
+      f"via {normalize_text(target.get('hostId'))} (external overflow)", flush=True
+    )
+    return True
   print(
-    f"[gpu-housekeeper] overflowed queued job {remote_job_id} to Codex gpt-6-luna xhigh "
-    f"(external overflow)", flush=True
+    f"[gpu-housekeeper] Codex overflow forward failed for {remote_job_id}: {normalize_text(result.get('error'))}",
+    flush=True,
   )
-  execute_registered_job(remote_job_id, runtime_registry)
-  return True
+  return False
+
+
+def codex_overflow_peer_target(job: Dict[str, Any]) -> Dict[str, Any]:
+  """First peer advertising Codex overflow capacity, or {} when none does."""
+  visited = {
+    normalize_text(item).lower()
+    for item in (job.get("routing") or {}).get("visitedHosts", [])
+    if isinstance(item, str)
+  }
+  visited.add(normalize_text(state.HOST_ID).lower())
+  for peer_host_id, peer_urls in configured_peers().items():
+    if normalize_text(peer_host_id).lower() in visited or peer_is_quarantined(peer_host_id):
+      continue
+    endpoints = [normalize_text(item) for item in peer_urls.split("|") if normalize_text(item)]
+    if not endpoints:
+      continue
+    try:
+      snapshot = peer_request_json(endpoints[0], "/snapshot", timeout_ms=peer_timeout_ms())
+    except Exception:
+      continue
+    if snapshot.get("codexOverflow"):
+      return {
+        "hostId": peer_host_id,
+        "url": endpoints[0],
+        "deviceId": "codex-overflow",
+        "available": True,
+        "immediate": True,
+      }
+  return {}
 
 
 def external_overflow_sweep_once() -> List[str]:
@@ -5207,6 +5294,7 @@ def make_snapshot(host_id: str) -> Dict[str, Any]:
     "hostId": host_id,
     "routePriority": route_priority(),
     "routeThroughputPrior": throughput_prior,
+    "codexOverflow": codex_auth_available(),
     "accelerator": {
       "memoryBackend": telemetry.get("backend") or accelerator_memory_backend(),
       "memoryModel": (telemetry.get("devices") or [{}])[0].get("memoryModel", "dedicated")
@@ -5891,7 +5979,26 @@ def submit_job(
     qwen4_pool_job = is_logical_qwen4_pool_job(job)
     llm_pool_job = is_logical_llm_pool_job(job)
     llm_pool_digest = llm_pool_request_digest(job) if llm_pool_job else ""
-    if dispatch_paused() and target_host_id in {"", selected_host}:
+    if runtime_name == "codex-overflow":
+      # A forwarded external-overflow job: only a host holding the Codex
+      # credentials may accept it, and it runs locally on the non-GPU
+      # codex gate without any GPU routing.
+      if not codex_auth_available():
+        return {
+          "accepted": False,
+          "error": "this host has no Codex credentials for external overflow"
+        }
+      job["deviceId"] = "codex-overflow"
+      if isinstance(job.get("jobSpec"), dict):
+        job["jobSpec"] = {**job["jobSpec"], "kind": "codex-overflow-chat"}
+      route = {
+        "selected": {"hostId": selected_host, "deviceId": "codex-overflow",
+                     "available": True, "immediate": True, "routePriority": 0},
+        "candidates": [], "forwarded": False,
+        "selectionPolicy": "codex-overflow",
+        "reason": "forwarded to the Codex-credential host for external overflow"
+      }
+    elif dispatch_paused() and target_host_id in {"", selected_host}:
       if llm_pool_job:
         local_route = select_llm_pool_route(
           {**payload, "targetHostId": selected_host}, job, runtime_registry, selected_host
@@ -11653,7 +11760,7 @@ def codex_overflow_config() -> Dict[str, Any]:
     "clientId": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_CLIENT_ID")) or DEFAULT_CODEX_CLIENT_ID,
     "model": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_MODEL")) or DEFAULT_CODEX_MODEL,
     "effort": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_EFFORT")).lower() or DEFAULT_CODEX_EFFORT,
-    "serviceTier": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_SERVICE_TIER", DEFAULT_CODEX_SERVICE_TIER)),
+    "serviceTier": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_SERVICE_TIER")) or DEFAULT_CODEX_SERVICE_TIER,
     "timeoutSec": timeout,
   }
 
