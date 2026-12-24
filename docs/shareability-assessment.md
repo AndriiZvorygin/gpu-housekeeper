@@ -155,6 +155,16 @@ on mriczo, three parallel qwen4 subagents serialized on SWAC
 exactly one host. The `llm` pool is the fix for that: it can use
 Mac Studio's Glimmer as well as SWAC's Qwen4.
 
+Limit of the helper, found by redeploying the audits through it:
+`command/subagent.py` submits a single chat completion. The model
+has no filesystem, grep, or shell access, so it cannot audit a
+repo. Low-effort runs produced plausible-looking findings with
+invented `file:line` citations; a high-effort run correctly
+refused and asked for the files to be pasted. DSH subagents remain
+the right tool for file-reading work; the Housekeeper helper is
+for one-shot tasks (summaries, drafts, reviews of pasted content)
+that should route through the pool instead of a pinned model.
+
 ## Portability, security, packaging
 
 - **Dependencies:** service is standard-library Python only — a real
