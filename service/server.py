@@ -295,12 +295,20 @@ def model_loading_observations(limit: int = 500) -> List[Dict[str, Any]]:
   return [record for path in paths if (record := read_loading_observation(path))]
 
 
-def runtime_call_observations(limit: int = METRIC_OBSERVATION_RETENTION) -> List[Dict[str, Any]]:
+def runtime_call_observations(
+  limit: int = METRIC_OBSERVATION_RETENTION, since: Optional[datetime] = None
+) -> List[Dict[str, Any]]:
   root = pya_loading_dir()
   try:
-    paths = sorted(root.glob("call-*.pya"), key=lambda item: item.name, reverse=True)[:max(1, int(limit))]
+    paths = sorted(root.glob("call-*.pya"), key=lambda item: item.name, reverse=True)
   except OSError:
     return []
+  if since is not None:
+    # Observation filenames embed a fixed-width UTC stamp, so a string
+    # comparison pre-filters stale files before any parsing happens.
+    cutoff = since.strftime("%Y%m%dT%H%M%S%fZ")
+    paths = [path for path in paths if path.name[5:] >= cutoff]
+  paths = paths[:max(1, int(limit))]
   return [record for path in paths if (record := read_runtime_call_observation(path))]
 
 
@@ -723,7 +731,6 @@ def token_usage_window(
   from that instead. Records without a parseable timestamp, outside the
   window, or with a non-success outcome are excluded.
   """
-  records = observations if isinstance(observations, list) else runtime_call_observations()
   try:
     hours = float(window_hours)
   except (TypeError, ValueError):
@@ -733,6 +740,11 @@ def token_usage_window(
   hours = min(24 * 365, max(0.0, hours))
   end = datetime.now(timezone.utc)
   start = end - timedelta(hours=hours)
+  # Pre-filter by filename stamp so a snapshot parses only in-window files;
+  # the exact ``observed timestamp`` filter below still applies.
+  records = observations if isinstance(observations, list) else runtime_call_observations(
+    limit=METRIC_OBSERVATION_RETENTION, since=start - timedelta(minutes=5)
+  )
   job_count = 0
   prompt_tokens = 0
   cached_prompt_tokens = 0
@@ -975,6 +987,56 @@ def glimmer_pool_job_for_llama_cpp(job: Dict[str, Any], model_name: str) -> Dict
   job_spec = rewritten.get("jobSpec")
   if isinstance(job_spec, dict):
     rewritten["jobSpec"] = {**job_spec, "kind": "llama.cpp-chat"}
+  return rewritten
+
+
+def llama_cpp_job_is_glimmer(job: Dict[str, Any]) -> bool:
+  """True when a llama.cpp job's model is a Glimmer model.
+
+  Glimmer is runtime-independent in both directions: the same model is
+  served by the dedicated Glimmer runtime and by llama.cpp runtimes whose
+  model ID contains ``glimmer``, so a llama.cpp Glimmer job can rehome to
+  either. The destination runtime is incidental to the originating call.
+  """
+  if normalize_text(job.get("runtimeName")).lower() != QWEN4_POOL_RUNTIME:
+    return False
+  job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  payload = job_spec.get("payload") if isinstance(job_spec.get("payload"), dict) else {}
+  names = [job.get("resolvedModel"), job.get("profileName"), payload.get("model")]
+  return any(GLIMMER_MODEL_ALIAS in normalize_text(name).lower() for name in names)
+
+
+def glimmer_job_for_glimmer_runtime(job: Dict[str, Any], model_name: str) -> Dict[str, Any]:
+  """Dispatch a llama.cpp Glimmer job onto a peer's dedicated Glimmer runtime."""
+  resolved = normalize_text(model_name)
+  if not resolved:
+    return dict(job)
+  rewritten = job_with_resolved_model(job, resolved)
+  rewritten["runtimeName"] = "glimmer"
+  job_spec = rewritten.get("jobSpec")
+  if isinstance(job_spec, dict):
+    rewritten["jobSpec"] = {**job_spec, "kind": "glimmer-chat"}
+  return rewritten
+
+
+# GPU chat kinds whose originating call is a chat completion a peer may
+# serve through any runtime. Rehome eligibility keys on this call family,
+# not on the destination runtimeName: the same llm-pool call lands on
+# strata, glimmer, or llama.cpp depending on routing, and keying on the
+# runtime missed every llama.cpp landing.
+REHOMEABLE_CHAT_JOB_KINDS = {
+  "glimmer-chat", "llama.cpp-chat", "llm-chat", "qwen4-fast-chat", "strata-chat",
+}
+
+
+def job_is_rehomeable_chat_call(job: Dict[str, Any]) -> bool:
+  """True when the job's originating call is a GPU chat completion.
+
+  Ollama and already-external kinds are excluded: local small models keep
+  their current local-only behavior, and external jobs need no rehome.
+  """
+  job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  return normalize_text(job_spec.get("kind")).lower() in REHOMEABLE_CHAT_JOB_KINDS
   return rewritten
 
 
@@ -3526,6 +3588,27 @@ def peer_route_candidate(
       candidate_job["resolvedModel"] = advertised
       runtime_name = normalize_text(candidate_job.get("runtimeName")).lower()
       runtime = next((item for item in runtimes if normalize_text(item.get("runtimeName")).lower() == runtime_name), None)
+  if runtime_name == "llama.cpp" and llama_cpp_job_is_glimmer(job):
+    # Reverse of the Glimmer fallback: a peer whose llama.cpp cannot serve
+    # the Glimmer model (e.g. stopped, configured for Qwen4) can still
+    # serve the job through its dedicated Glimmer runtime. The advertised
+    # llama.cpp entry may exist yet be unusable, so this must not wait for
+    # the runtime to be absent.
+    if not glimmer_llama_cpp_model(runtimes, snapshot.get("llamaCppDisabledModels", [])):
+      glimmer_runtime = next(
+        (item for item in runtimes if normalize_text(item.get("runtimeName")).lower() == "glimmer"),
+        None,
+      )
+      if isinstance(glimmer_runtime, dict):
+        advertised = (
+          normalize_text(glimmer_runtime.get("model"))
+          or normalize_text(glimmer_runtime.get("openaiModelId"))
+        )
+        if advertised:
+          candidate_job = glimmer_job_for_glimmer_runtime(job, advertised)
+          candidate_job["resolvedModel"] = advertised
+          runtime_name = "glimmer"
+          runtime = glimmer_runtime
   if not isinstance(runtime, dict):
     return {"hostId": peer_host_id, "url": peer_url, "available": False, "reason": f"runtime not advertised: {runtime_name}"}
   # Exclusive-GPU reservations are judged against the resolved runtime, not
@@ -4173,7 +4256,13 @@ def job_queue_wait_seconds(job: Dict[str, Any], now: Optional[float] = None) -> 
 
 
 def latency_guideline_eligible_jobs(now: Optional[float] = None) -> List[Dict[str, Any]]:
-  """Queued local Strata/Glimmer jobs that exceeded the queue-wait guideline."""
+  """Queued GPU chat-call jobs that exceeded the queue-wait guideline.
+
+  Eligibility keys on the originating chat call, not the destination
+  runtime: the same llm-pool call lands on strata, glimmer, or llama.cpp
+  depending on routing, and runtime-keyed eligibility missed every
+  llama.cpp landing (a Glimmer job queued 18 minutes on macstudio).
+  """
   max_wait = max_queue_wait_seconds()
   if max_wait <= 0:
     return []
@@ -4188,7 +4277,7 @@ def latency_guideline_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
         continue
       if bool(job.get("forwarded", False)):
         continue
-      if normalize_text(job.get("runtimeName")).lower() not in {"strata", "glimmer"}:
+      if not job_is_rehomeable_chat_call(job):
         continue
       rehome_event = _JOB_REHOME_EVENTS.get(remote_job_id)
       if rehome_event is not None and rehome_event.is_set():
@@ -4224,7 +4313,9 @@ def latency_guideline_peer_target(
     try:
       if wait_for_probe:
         candidate = peer_route_candidate_with_fallback(peer_host_id, peer_urls, job)
-      elif normalize_text(job.get("runtimeName")).lower() == "glimmer":
+      elif normalize_text(job.get("runtimeName")).lower() == "glimmer" or llama_cpp_job_is_glimmer(job):
+        # A Glimmer call landed on either runtime waits the same probe
+        # budget: the call family, not the destination runtime, sets it.
         candidate = peer_route_candidate_quick(
           peer_host_id, peer_urls, job,
           wait_seconds=_QWEN4_BUSY_PEER_ROUTE_WAIT_SEC
@@ -4368,11 +4459,16 @@ def try_rehome_job(remote_job_id: str, initial: Dict[str, Any]) -> bool:
 
 
 def latency_guideline_preflight_rehome(remote_job_id: str, job: Dict[str, Any]) -> bool:
-  """Try an overdue queued Strata/Glimmer handoff before its local execution gate."""
+  """Try an overdue queued chat-call handoff before its local execution gate.
+
+  Keyed on the originating chat call, not the destination runtime, so a
+  chat call that landed on llama.cpp rehomes the same way as one that
+  landed on strata or glimmer.
+  """
   if (
     normalize_text(job.get("status")).lower() != "queued"
     or bool(job.get("forwarded", False))
-    or normalize_text(job.get("runtimeName")).lower() not in {"strata", "glimmer"}
+    or not job_is_rehomeable_chat_call(job)
     or job_queue_wait_seconds(job) <= max_queue_wait_seconds()
   ):
     return False
@@ -5396,6 +5492,13 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
       job,
       normalize_text(selected.get("resolvedModel"))
       or glimmer_llama_cpp_model(state.RUNTIME_REGISTRY)
+    )
+  elif llama_cpp_job_is_glimmer(job) and normalize_text(selected.get("runtimeName")).lower() == "glimmer":
+    # Reverse of the Glimmer fallback: a llama.cpp Glimmer job rehomed to a
+    # peer's dedicated Glimmer runtime is forwarded as a Glimmer envelope.
+    forwarded_job = glimmer_job_for_glimmer_runtime(
+      job,
+      normalize_text(selected.get("resolvedModel")) or normalize_text(job.get("profileName"))
     )
   if is_logical_qwen4_pool_job(forwarded_job):
     forwarded_job = qwen4_pool_job_for_peer_device(forwarded_job, selected_device)

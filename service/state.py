@@ -158,7 +158,10 @@ JOB_RECORD_ROOT = "gpu housekeeper durable job"
 ROUTING_CONFIG_ROOT = "gpu housekeeper routing configuration"
 SESSION_AFFINITY_STATE_ROOT = "gpu housekeeper session affinity state"
 DEFAULT_SOFT_QUEUE_CAP = 500
-METRIC_OBSERVATION_RETENTION = 500
+# Call/queue observations must survive a full 24h usage window. At fleet
+# rates 500 files span only ~100 minutes, which froze "Usage 24h" at
+# ~500 jobs per host; 20,000 files cover ~2.8 days at ~300 calls/hour.
+METRIC_OBSERVATION_RETENTION = 20_000
 DEFAULT_LLAMACPP_MODEL_ID = "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF"
 LEGACY_LLAMACPP_MODEL_IDS = {"jakeatx-coding"}
 

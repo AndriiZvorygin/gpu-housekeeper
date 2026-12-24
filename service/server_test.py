@@ -6238,6 +6238,74 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertFalse(candidate["available"])
     self.assertIn("runtime not advertised: glimmer", candidate["reason"])
 
+  def _llama_cpp_glimmer_peer_snapshot(self, **extra):
+    # A peer like mriczo: llama.cpp stopped and configured for Qwen4, but a
+    # dedicated Glimmer runtime loaded.
+    snapshot = {
+      "capabilities": {"strataModelAliases": 1},
+      "gpuReservations": [],
+      "runtimes": [
+        {
+          "runtimeName": "llama.cpp", "runtimeMode": "llama.cpp-openai",
+          "status": "stopped", "loaded": False,
+          "openaiModelId": "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF",
+          "contextLength": 0,
+        },
+        {
+          "runtimeName": "glimmer", "status": "running", "loaded": True,
+          "model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+          "openaiModelId": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+          "contextLength": 524288,
+        },
+      ],
+      "profiles": [],
+      "modelLoadEstimates": [],
+      "modelCallEstimates": [],
+      "routePriority": 300,
+      "routeThroughputPrior": {},
+      "executionSlots": [],
+      "devices": [{"deviceId": "gpu0"}],
+      "queueDepth": 0,
+      **extra
+    }
+    return snapshot
+
+  def _llama_cpp_glimmer_job(self):
+    return {
+      "runtimeName": "llama.cpp",
+      "profileName": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+        "model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+        "messages": [{"role": "user", "content": "hello"}], "max_tokens": 16}},
+    }
+
+  def test_peer_route_candidate_serves_llama_cpp_glimmer_via_peer_glimmer_runtime(self):
+    snapshot = self._llama_cpp_glimmer_peer_snapshot()
+    responses = iter([snapshot, {"feasible": True, "decision": "fits"}])
+    with patch.object(server, "peer_request_json", lambda *_args, **_kwargs: next(responses)), \
+         patch.object(server, "device_candidates_for_job", return_value=["gpu0"]), \
+         patch.object(server, "capacity_plan_for_job", return_value={"decision": "fits"}):
+      candidate = server.peer_route_candidate("mriczo", "http://mriczo:18886", self._llama_cpp_glimmer_job())
+    self.assertTrue(candidate["available"], candidate.get("reason"))
+    self.assertEqual(candidate["runtimeName"], "glimmer")
+    self.assertEqual(candidate["resolvedModel"], "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K")
+
+  def test_peer_route_candidate_prefers_llama_cpp_glimmer_over_glimmer_runtime(self):
+    snapshot = self._llama_cpp_glimmer_peer_snapshot()
+    snapshot["runtimes"][0] = {
+      "runtimeName": "llama.cpp", "runtimeMode": "llama.cpp-openai",
+      "status": "running", "loaded": True,
+      "openaiModelId": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "contextLength": 524288,
+    }
+    responses = iter([snapshot, {"feasible": True, "decision": "fits"}])
+    with patch.object(server, "peer_request_json", lambda *_args, **_kwargs: next(responses)), \
+         patch.object(server, "device_candidates_for_job", return_value=["gpu0"]), \
+         patch.object(server, "capacity_plan_for_job", return_value={"decision": "fits"}):
+      candidate = server.peer_route_candidate("mriczo", "http://mriczo:18886", self._llama_cpp_glimmer_job())
+    self.assertTrue(candidate["available"], candidate.get("reason"))
+    self.assertEqual(candidate["runtimeName"], "llama.cpp")
+
   def test_remote_pinned_job_does_not_reserve_this_local_host(self):
     server._JOBS["remote-strata"] = {
       "remoteJobId": "remote-strata",
@@ -6597,6 +6665,76 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertEqual(window["cachedPromptTokens"], 10)
     self.assertEqual(window["outputTokens"], 28)
     self.assertEqual(window["totalTokens"], 148)
+
+  def _write_call_observation_file(self, root, stamp, *, runtime="glimmer",
+                                   model="meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+                                   outcome="success", observed_at=None, output=10,
+                                   prompt=100, cached=90):
+    """Write a call-*.pya observation file directly (no fsync), with a
+    caller-chosen filename stamp so tests can span >500 files quickly."""
+    import uuid as _uuid
+    observed = observed_at or (stamp[:8] + "T" + stamp[9:15] + "Z")
+    lines = [
+      "su name gpu runtime call observation be json map def",
+      f'su name schema version ob num 1 ya',
+      f'su name observation id ob text "{_uuid.uuid4()}" ya',
+      'su name host id ob text "mriczo" ya',
+      f'su name runtime name ob text "{runtime}" ya',
+      f'su name model name ob text "{model}" ya',
+      'su name job kind ob text "glimmer-chat" ya',
+      "su name execution seconds ob num 2.0 ya",
+      f'su name outcome ob text "{outcome}" ya',
+      f'su name observed timestamp ob text "{observed}" ya',
+      f"su name output tokens ob num {output} ya",
+      f"su name prompt tokens ob num {prompt} ya",
+      f"su name cached prompt tokens ob num {cached} ya",
+      "prah",
+      "",
+    ]
+    path = pathlib.Path(root) / f"call-{stamp}-{_uuid.uuid4()}.pya"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+  def test_token_usage_window_counts_more_than_500_observations(self):
+    # The retention cap must not truncate a real 24h window: at fleet rates
+    # 500 files span only ~100 minutes, so the window used to freeze at
+    # ~500 jobs per host.
+    now = datetime.now(timezone.utc)
+    with tempfile.TemporaryDirectory() as observation_dir, patch.dict(os.environ, {
+      "GPU_HOUSEKEEPER_PYA_DIR": observation_dir
+    }):
+      for index in range(505):
+        moment = now - timedelta(minutes=index)
+        stamp = moment.strftime("%Y%m%dT%H%M%S%fZ")
+        self._write_call_observation_file(
+          observation_dir, stamp,
+          observed_at=moment.isoformat().replace("+00:00", "Z"),
+        )
+      window = server.token_usage_window()
+    self.assertEqual(window["jobCount"], 505)
+    self.assertEqual(window["promptTokens"], 505 * 100)
+    self.assertEqual(window["outputTokens"], 505 * 10)
+
+  def test_runtime_call_observations_since_prefilters_by_filename(self):
+    now = datetime.now(timezone.utc)
+    with tempfile.TemporaryDirectory() as observation_dir, patch.dict(os.environ, {
+      "GPU_HOUSEKEEPER_PYA_DIR": observation_dir
+    }):
+      recent = now - timedelta(minutes=5)
+      stale = now - timedelta(hours=30)
+      self._write_call_observation_file(
+        observation_dir, recent.strftime("%Y%m%dT%H%M%S%fZ"),
+        observed_at=recent.isoformat().replace("+00:00", "Z"),
+      )
+      self._write_call_observation_file(
+        observation_dir, stale.strftime("%Y%m%dT%H%M%S%fZ"),
+        observed_at=stale.isoformat().replace("+00:00", "Z"),
+      )
+      records = server.runtime_call_observations(
+        since=now - timedelta(hours=1)
+      )
+    self.assertEqual(len(records), 1)
+    self.assertEqual(records[0]["observed timestamp"], recent.isoformat().replace("+00:00", "Z"))
 
   def test_ollama_generation_metrics_use_output_eval_count_and_duration(self):
     self.assertEqual(
@@ -8708,13 +8846,16 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
 
   def test_latency_guideline_eligibility_requires_strata_queued_over_budget(self):
     now = time.time()
+    chat = {"kind": "strata-chat", "payload": {"messages": []}}
     server._JOBS.update({
-      "old-queued": {"remoteJobId": "old-queued", "status": "queued", "runtimeName": "strata", "submittedEpoch": now - 61, "forwarded": False},
-      "at-budget": {"remoteJobId": "at-budget", "status": "queued", "runtimeName": "strata", "submittedEpoch": now - 60, "forwarded": False},
-      "young-queued": {"remoteJobId": "young-queued", "status": "queued", "runtimeName": "strata", "submittedEpoch": now - 10, "forwarded": False},
-      "running-strata": {"remoteJobId": "running-strata", "status": "running", "runtimeName": "strata", "submittedEpoch": now - 120, "forwarded": False},
-      "forwarded-job": {"remoteJobId": "forwarded-job", "status": "queued", "runtimeName": "strata", "submittedEpoch": now - 120, "forwarded": True},
-      "old-ollama": {"remoteJobId": "old-ollama", "status": "queued", "runtimeName": "ollama", "submittedEpoch": now - 120, "forwarded": False},
+      "old-queued": {"remoteJobId": "old-queued", "status": "queued", "runtimeName": "strata", "jobSpec": chat, "submittedEpoch": now - 61, "forwarded": False},
+      "at-budget": {"remoteJobId": "at-budget", "status": "queued", "runtimeName": "strata", "jobSpec": chat, "submittedEpoch": now - 60, "forwarded": False},
+      "young-queued": {"remoteJobId": "young-queued", "status": "queued", "runtimeName": "strata", "jobSpec": chat, "submittedEpoch": now - 10, "forwarded": False},
+      "running-strata": {"remoteJobId": "running-strata", "status": "running", "runtimeName": "strata", "jobSpec": chat, "submittedEpoch": now - 120, "forwarded": False},
+      "forwarded-job": {"remoteJobId": "forwarded-job", "status": "queued", "runtimeName": "strata", "jobSpec": chat, "submittedEpoch": now - 120, "forwarded": True},
+      "old-ollama": {"remoteJobId": "old-ollama", "status": "queued", "runtimeName": "ollama",
+                     "jobSpec": {"kind": "ollama-chat", "payload": {"messages": []}},
+                     "submittedEpoch": now - 120, "forwarded": False},
     })
     server._JOB_REHOME_EVENTS["old-queued"] = threading.Event()
     with patch.dict(os.environ, {"GPU_HOUSEKEEPER_MAX_QUEUE_WAIT_SEC": "60"}):
@@ -8724,14 +8865,54 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
   def test_latency_guideline_eligibility_includes_overdue_glimmer_only(self):
     now = time.time()
     server._JOBS.update({
-      "old-glimmer": {"remoteJobId": "old-glimmer", "status": "queued", "runtimeName": "glimmer", "submittedEpoch": now - 61, "forwarded": False},
-      "young-glimmer": {"remoteJobId": "young-glimmer", "status": "queued", "runtimeName": "glimmer", "submittedEpoch": now - 10, "forwarded": False},
-      "old-llm-pool": {"remoteJobId": "old-llm-pool", "status": "queued", "runtimeName": "llm", "submittedEpoch": now - 120, "forwarded": False},
+      "old-glimmer": {"remoteJobId": "old-glimmer", "status": "queued", "runtimeName": "glimmer",
+                      "jobSpec": {"kind": "glimmer-chat", "payload": {"messages": []}},
+                      "submittedEpoch": now - 61, "forwarded": False},
+      "young-glimmer": {"remoteJobId": "young-glimmer", "status": "queued", "runtimeName": "glimmer",
+                        "jobSpec": {"kind": "glimmer-chat", "payload": {"messages": []}},
+                        "submittedEpoch": now - 10, "forwarded": False},
+      "old-llm-pool": {"remoteJobId": "old-llm-pool", "status": "queued", "runtimeName": "llm",
+                        "jobSpec": {"kind": "llm-chat", "payload": {"messages": []}},
+                        "submittedEpoch": now - 120, "forwarded": False},
       "old-forwarded-glimmer": {"remoteJobId": "old-forwarded-glimmer", "status": "queued", "runtimeName": "glimmer", "submittedEpoch": now - 120, "forwarded": True},
     })
     with patch.dict(os.environ, {"GPU_HOUSEKEEPER_MAX_QUEUE_WAIT_SEC": "60"}):
       eligible_ids = {job["remoteJobId"] for job in server.latency_guideline_eligible_jobs(now)}
-    self.assertEqual(eligible_ids, {"old-glimmer"})
+    self.assertEqual(eligible_ids, {"old-glimmer", "old-llm-pool"})
+
+  def test_latency_guideline_eligibility_keys_on_chat_call_not_runtime(self):
+    # The same originating chat call can land on different runtimes; rehome
+    # eligibility is keyed on the call kind, not the destination runtime.
+    now = time.time()
+    server._JOBS.update({
+      "old-llama-glimmer": {
+        "remoteJobId": "old-llama-glimmer", "status": "queued", "runtimeName": "llama.cpp",
+        "profileName": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+        "jobSpec": {"kind": "llama.cpp-chat", "payload": {"model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"}},
+        "submittedEpoch": now - 120, "forwarded": False,
+      },
+      "old-llama-qwen4": {
+        "remoteJobId": "old-llama-qwen4", "status": "queued", "runtimeName": "llama.cpp",
+        "profileName": "jakeatx/Qwen4-35B-A3B-ATX-12GB-3.5bpw-GGUF",
+        "jobSpec": {"kind": "llama.cpp-chat", "payload": {"model": "jakeatx/Qwen4-35B-A3B-ATX-12GB-3.5bpw-GGUF"}},
+        "submittedEpoch": now - 120, "forwarded": False,
+      },
+      "old-ollama": {
+        "remoteJobId": "old-ollama", "status": "queued", "runtimeName": "ollama",
+        "profileName": "qwen3.8:27b",
+        "jobSpec": {"kind": "ollama-chat", "payload": {"model": "qwen3.8:27b"}},
+        "submittedEpoch": now - 120, "forwarded": False,
+      },
+      "old-comfyui": {
+        "remoteJobId": "old-comfyui", "status": "queued", "runtimeName": "comfyui",
+        "profileName": "Z-Image-TSV",
+        "jobSpec": {"kind": "comfyui-draw", "payload": {}},
+        "submittedEpoch": now - 120, "forwarded": False,
+      },
+    })
+    with patch.dict(os.environ, {"GPU_HOUSEKEEPER_MAX_QUEUE_WAIT_SEC": "60"}):
+      eligible_ids = {job["remoteJobId"] for job in server.latency_guideline_eligible_jobs(now)}
+    self.assertEqual(eligible_ids, {"old-llama-glimmer", "old-llama-qwen4"})
 
   def test_latency_guideline_peer_target_waits_longer_for_glimmer(self):
     observed_waits = []
@@ -8772,6 +8953,35 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.assertTrue(result)
     self.assertTrue(server._JOBS["stale-glimmer"]["forwarded"])
     self.assertEqual(server._LATENCY_GUIDELINE_STATS["rehomed"], 1)
+
+  def test_forward_job_to_peer_rewrites_llama_cpp_glimmer_for_glimmer_runtime(self):
+    captured = {}
+
+    def fake_submit(_url, payload, **_kwargs):
+      captured.update(payload)
+      return {"accepted": True, "remoteJobId": "peer-glimmer-job"}
+
+    job = {
+      "remoteJobId": "stale-llama-glimmer", "handleId": "openai-abc123",
+      "runtimeName": "llama.cpp",
+      "profileName": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "priority": 100,
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+        "model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+        "messages": [{"role": "user", "content": "hello"}]}},
+    }
+    route = {"selected": {
+      "hostId": "mriczo", "url": "http://mriczo:18886", "runtimeName": "glimmer",
+      "resolvedModel": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+    }, "candidates": []}
+    with patch.object(server, "peer_submit_request_json", side_effect=fake_submit), \
+         patch.object(server, "peer_forward_submit_timeout_ms", return_value=10), \
+         patch.object(server, "peer_forward_submit_retry_seconds", return_value=0):
+      result = server.forward_job_to_peer({"routing": {"originHostId": "macstudio"}}, job, route)
+    self.assertTrue(result.get("accepted"), result)
+    self.assertEqual(captured["runtimeName"], "glimmer")
+    self.assertEqual(captured["profileName"], "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K")
+    self.assertEqual(captured["jobSpec"]["kind"], "glimmer-chat")
 
   def test_latency_guideline_peer_target_prefers_immediate_peer(self):
     server.configured_peers = lambda: {"swac": "http://swac:18886", "macstudio": "http://macstudio:18886"}
