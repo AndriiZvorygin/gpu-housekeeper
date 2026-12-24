@@ -5278,6 +5278,111 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertEqual(job["error"]["executionHostId"], "swac")
     self.assertNotIn("job-orphan-lost", server._ACTIVE_FORWARDED_JOB_IDS)
 
+  def test_publish_job_chunk_records_progress(self):
+    remote_job_id = "job-progress-chunk"
+    server._JOBS[remote_job_id] = {"remoteJobId": remote_job_id, "status": "running"}
+    try:
+      server.publish_job_chunk(remote_job_id, {"choices": [{"index": 0, "delta": {"content": "hi"}}]})
+      record = server._JOB_PROGRESS[remote_job_id]
+      self.assertEqual(record["chunks"], 1)
+      self.assertLessEqual(abs(time.monotonic() - record["lastProgress"]), 5)
+    finally:
+      server._JOBS.pop(remote_job_id, None)
+      server._JOB_PROGRESS.pop(remote_job_id, None)
+      server._JOB_CHUNKS.pop(remote_job_id, None)
+
+  def test_stalled_job_watchdog_cancels_streaming_job_without_progress(self):
+    remote_job_id = "job-stalled-stream"
+    server._JOBS[remote_job_id] = {
+      "remoteJobId": remote_job_id, "status": "running", "runtimeName": "ollama",
+      "profileName": "qwen3.5:27b", "jobSpec": {"kind": "ollama-chat"},
+      "startedEpoch": time.time() - 60,
+    }
+    server._JOB_PROGRESS[remote_job_id] = {"lastProgress": time.monotonic() - 900, "chunks": 12}
+    try:
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_JOB_STALL_SECONDS": "300"}), \
+           patch.object(server, "persist_durable_job"):
+        cancelled = server.run_stalled_job_watchdog_once()
+      self.assertEqual(cancelled, [remote_job_id])
+      self.assertTrue(server._JOBS[remote_job_id]["cancelRequested"])
+      self.assertIn("no streaming progress", server._JOBS[remote_job_id]["watchdogCancel"])
+    finally:
+      server._JOBS.pop(remote_job_id, None)
+      server._JOB_PROGRESS.pop(remote_job_id, None)
+
+  def test_stalled_job_watchdog_ignores_job_with_recent_progress(self):
+    remote_job_id = "job-fresh-stream"
+    server._JOBS[remote_job_id] = {
+      "remoteJobId": remote_job_id, "status": "running", "runtimeName": "ollama",
+      "profileName": "qwen3.5:27b", "jobSpec": {"kind": "ollama-chat"},
+      "startedEpoch": time.time() - 60,
+    }
+    server._JOB_PROGRESS[remote_job_id] = {"lastProgress": time.monotonic(), "chunks": 3}
+    try:
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_JOB_STALL_SECONDS": "300"}), \
+           patch.object(server, "persist_durable_job"):
+        cancelled = server.run_stalled_job_watchdog_once()
+      self.assertEqual(cancelled, [])
+      self.assertNotIn("cancelRequested", server._JOBS[remote_job_id])
+    finally:
+      server._JOBS.pop(remote_job_id, None)
+      server._JOB_PROGRESS.pop(remote_job_id, None)
+
+  def test_stalled_job_watchdog_cancels_overrun_chat_job_without_chunks(self):
+    remote_job_id = "job-overrun-chat"
+    server._JOBS[remote_job_id] = {
+      "remoteJobId": remote_job_id, "status": "running", "runtimeName": "ollama",
+      "profileName": "prometheus-7b", "jobSpec": {"kind": "ollama-chat"},
+      "startedEpoch": time.time() - 4000,
+    }
+    try:
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_JOB_MAX_SECONDS": "3600"}), \
+           patch.object(server, "persist_durable_job"):
+        cancelled = server.run_stalled_job_watchdog_once()
+      self.assertEqual(cancelled, [remote_job_id])
+      self.assertIn("exceeds job limit", server._JOBS[remote_job_id]["watchdogCancel"])
+    finally:
+      server._JOBS.pop(remote_job_id, None)
+      server._JOB_PROGRESS.pop(remote_job_id, None)
+
+  def test_stalled_job_watchdog_uses_longer_limit_for_comfyui(self):
+    remote_job_id = "job-comfyui-long"
+    server._JOBS[remote_job_id] = {
+      "remoteJobId": remote_job_id, "status": "running", "runtimeName": "comfyui",
+      "profileName": "draw", "jobSpec": {"kind": "comfyui-draw"},
+      "startedEpoch": time.time() - 4000,
+    }
+    try:
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_JOB_MAX_SECONDS": "3600"}), \
+           patch.object(server, "persist_durable_job"):
+        cancelled = server.run_stalled_job_watchdog_once()
+      self.assertEqual(cancelled, [])
+      self.assertNotIn("cancelRequested", server._JOBS[remote_job_id])
+    finally:
+      server._JOBS.pop(remote_job_id, None)
+      server._JOB_PROGRESS.pop(remote_job_id, None)
+
+  def test_stalled_job_watchdog_skips_forwarded_and_queued_jobs(self):
+    forwarded_id = "job-forwarded-stale"
+    queued_id = "job-queued-stale"
+    server._JOBS[forwarded_id] = {
+      "remoteJobId": forwarded_id, "status": "running", "forwarded": True,
+      "runtimeName": "ollama", "jobSpec": {"kind": "ollama-chat"},
+      "startedEpoch": time.time() - 99999,
+    }
+    server._JOBS[queued_id] = {
+      "remoteJobId": queued_id, "status": "queued",
+      "runtimeName": "ollama", "jobSpec": {"kind": "ollama-chat"},
+      "startedEpoch": time.time() - 99999,
+    }
+    try:
+      with patch.object(server, "persist_durable_job"):
+        cancelled = server.run_stalled_job_watchdog_once()
+      self.assertEqual(cancelled, [])
+    finally:
+      server._JOBS.pop(forwarded_id, None)
+      server._JOBS.pop(queued_id, None)
+
   def test_peer_is_quarantined_after_repeated_probe_failures(self):
     server.configured_peers = lambda: {"macstudio": "http://macstudio:18886"}
     server.local_route_state = lambda _job, _registry, _host: {
@@ -10194,6 +10299,38 @@ class HousekeeperGlimmerRuntimeTests(unittest.TestCase):
     self.assertEqual(len(candidates), 1)
     self.assertFalse(candidates[0]["available"])
     self.assertIn("image", candidates[0]["reason"])
+
+  def test_llm_pool_blocks_ollama_embedding_models_from_chat(self):
+    status = {"runtimeName": "ollama", "runtimeMode": "native-ollama", "status": "running"}
+    catalog = {
+      "available": True,
+      "models": [
+        {"name": "mxbai-embed-large:latest", "capabilities": ["embedding"]},
+        {"name": "qwen3.5:27b", "capabilities": ["completion", "vision", "tools"]},
+      ],
+    }
+    job = {
+      "runtimeName": "llm", "profileName": "llm",
+      "jobSpec": {"kind": "llm-chat", "payload": {"model": "llm", "messages": []}}
+    }
+    probed = []
+    def local_route(provider_job, runtime_registry, host_id):
+      probed.append(provider_job.get("profileName"))
+      return {"hostId": host_id, "available": True, "immediate": True, "warm": True,
+              "estimatedCallSeconds": 5, "queueDepth": 0}
+    with patch.object(server, "list_runtime_statuses", return_value=[status]), \
+         patch.object(server, "ollama_model_catalog", return_value=catalog), \
+         patch.object(server, "configured_peers", return_value={}), \
+         patch.object(server, "local_route_state", side_effect=local_route):
+      candidates = server.llm_pool_route_candidates(
+        {}, job, {"ollama": {"runtimeName": "ollama"}}, "mriczo"
+      )
+    by_model = {item.get("modelName"): item for item in candidates}
+    self.assertFalse(by_model["mxbai-embed-large:latest"]["available"])
+    self.assertIn("text", by_model["mxbai-embed-large:latest"]["reason"])
+    self.assertTrue(by_model["qwen3.5:27b"]["available"])
+    # The embedding model must never be probed as a chat route.
+    self.assertEqual(probed, ["qwen3.5:27b"])
 
   def test_llm_pool_does_not_probe_a_stopped_local_runtime_without_start_action(self):
     status = {

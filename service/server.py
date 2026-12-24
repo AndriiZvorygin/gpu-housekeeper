@@ -203,6 +203,15 @@ DEFAULT_FORWARDED_JOB_WATCHDOG_INTERVAL_SECONDS = 5
 DEFAULT_FORWARDED_JOB_WATCHDOG_CONCURRENCY = 8
 DEFAULT_FORWARDED_JOB_MISSING_GRACE_SECONDS = 120
 DEFAULT_FORWARDED_JOB_MAX_LIFETIME_SECONDS = 6 * 60 * 60
+# A local running job that stops publishing stream chunks, or that runs past
+# its kind's lifetime bound, is cancelled through the normal cancel path so
+# one looping generation cannot hold a GPU slot forever. Stall detection
+# needs a chunk signal, so only jobs that have published at least one chunk
+# can stall; every kind gets a wall-clock bound (renders run far longer).
+DEFAULT_STALLED_JOB_WATCHDOG_INTERVAL_SECONDS = 30
+DEFAULT_JOB_STALL_SECONDS = 300
+DEFAULT_JOB_MAX_SECONDS = 3600
+DEFAULT_COMFYUI_JOB_MAX_SECONDS = 4 * 60 * 60
 
 
 def utc_now_iso() -> str:
@@ -5697,6 +5706,20 @@ def submit_job(
 # In-memory replay only. Clients outside the window reconcile against the durable final result.
 _JOB_CHUNKS: Dict[str, OrderedDict] = {}
 
+# Liveness bookkeeping for the stalled-job watchdog: the monotonic time of
+# the last progress signal and how many stream chunks have been published.
+# Only jobs that have published at least one chunk can stall; execution
+# start (capacity_ready) resets the record.
+_JOB_PROGRESS: Dict[str, Dict[str, Any]] = {}
+
+
+def record_job_progress(remote_job_id: str, *, chunk: bool = False) -> None:
+  """Bump liveness for a running job. Caller must hold _LOCK."""
+  record = _JOB_PROGRESS.setdefault(remote_job_id, {"lastProgress": time.monotonic(), "chunks": 0})
+  record["lastProgress"] = time.monotonic()
+  if chunk:
+    record["chunks"] = int(record.get("chunks") or 0) + 1
+
 
 def publish_job_chunk(remote_job_id: str, chunk: Dict[str, Any]) -> None:
   with _LOCK:
@@ -5706,6 +5729,7 @@ def publish_job_chunk(remote_job_id: str, chunk: Dict[str, Any]) -> None:
     chunks[next(reversed(chunks), -1) + 1] = chunk
     if len(chunks) > 4096:
       chunks.popitem(last=False)
+    record_job_progress(remote_job_id, chunk=True)
     event = _JOB_STATUS_EVENTS.get(remote_job_id)
     if event is not None:
       event.set()
@@ -5908,6 +5932,92 @@ def forwarded_job_watchdog_loop() -> None:
     except Exception as err:
       print(f"[gpu-housekeeper] forwarded job watchdog error: {normalize_text(err)}", flush=True)
     time.sleep(forwarded_job_watchdog_interval_seconds())
+
+
+def stalled_job_watchdog_interval_seconds() -> int:
+  return _env_seconds(
+    "GPU_HOUSEKEEPER_STALLED_JOB_WATCHDOG_INTERVAL_SEC",
+    DEFAULT_STALLED_JOB_WATCHDOG_INTERVAL_SECONDS,
+    minimum=1,
+    maximum=300
+  )
+
+
+def stalled_job_limits(job: Dict[str, Any]) -> tuple[Optional[int], int]:
+  """Return (stall_seconds, max_seconds); stall_seconds None disables stall detection."""
+  runtime_name = normalize_text(job.get("runtimeName")).lower()
+  job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  kind = normalize_text(job_spec.get("kind")).lower()
+  if runtime_name == "comfyui" or kind.startswith("comfyui"):
+    # Renders publish no chunks and legitimately run for hours.
+    return None, _env_seconds(
+      "GPU_HOUSEKEEPER_COMFYUI_JOB_MAX_SECONDS",
+      DEFAULT_COMFYUI_JOB_MAX_SECONDS,
+      minimum=0,
+      maximum=24 * 60 * 60
+    )
+  return (
+    _env_seconds("GPU_HOUSEKEEPER_JOB_STALL_SECONDS", DEFAULT_JOB_STALL_SECONDS, minimum=0, maximum=24 * 60 * 60),
+    _env_seconds("GPU_HOUSEKEEPER_JOB_MAX_SECONDS", DEFAULT_JOB_MAX_SECONDS, minimum=0, maximum=24 * 60 * 60)
+  )
+
+
+def run_stalled_job_watchdog_once() -> List[str]:
+  """Cancel local running jobs that stopped streaming or overran their bound.
+
+  Forwarded jobs are owned by the execution host's own sweep. Cancellation
+  goes through cancel_job, so the in-flight runtime request is aborted the
+  same way as an operator cancel.
+  """
+  now = time.monotonic()
+  wall = time.time()
+  targets: List[str] = []
+  with _LOCK:
+    for remote_job_id, job in list(_JOBS.items()):
+      if normalize_text(job.get("status")).lower() != "running":
+        continue
+      if job.get("forwarded") or job.get("cancelRequested"):
+        continue
+      stall_seconds, max_seconds = stalled_job_limits(job)
+      progress = _JOB_PROGRESS.get(remote_job_id)
+      reason = ""
+      if (
+        stall_seconds
+        and progress
+        and int(progress.get("chunks") or 0) > 0
+        and now - float(progress.get("lastProgress") or 0) >= stall_seconds
+      ):
+        reason = (
+          f"no streaming progress for {int(now - float(progress.get('lastProgress') or 0))}s "
+          f"(stall limit {stall_seconds}s)"
+        )
+      elif max_seconds and job.get("startedEpoch"):
+        age = wall - float(job.get("startedEpoch") or 0)
+        if age >= max_seconds:
+          reason = f"running for {int(age)}s exceeds job limit {max_seconds}s"
+      if reason:
+        job["watchdogCancel"] = reason
+        targets.append(remote_job_id)
+    # Drop liveness records for jobs that have left the running state.
+    for remote_job_id in [key for key in _JOB_PROGRESS if normalize_text(_JOBS.get(key, {}).get("status")).lower() != "running"]:
+      _JOB_PROGRESS.pop(remote_job_id, None)
+  for remote_job_id in targets:
+    if cancel_job({"remoteJobId": remote_job_id}).get("accepted"):
+      print(
+        f"[gpu-housekeeper] stalled-job watchdog cancelled {remote_job_id}: "
+        f"{normalize_text(_JOBS.get(remote_job_id, {}).get('watchdogCancel'))}",
+        flush=True,
+      )
+  return targets
+
+
+def stalled_job_watchdog_loop() -> None:
+  while True:
+    try:
+      run_stalled_job_watchdog_once()
+    except Exception as err:
+      print(f"[gpu-housekeeper] stalled-job watchdog error: {normalize_text(err)}", flush=True)
+    time.sleep(stalled_job_watchdog_interval_seconds())
 
 
 def job_status(remote_job_id: str, *, refresh: bool = True) -> Optional[Dict[str, Any]]:
@@ -12551,6 +12661,10 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
           ) from persist_error
         _RUNNING_JOB_IDS.setdefault(device_id, set()).add(remote_job_id)
         state._RUNNING_JOB_ID = remote_job_id
+        # Fresh execution attempt: liveness restarts here so a previous
+        # attempt's chunk history cannot mask a fresh stall.
+        _JOB_PROGRESS.pop(remote_job_id, None)
+        record_job_progress(remote_job_id)
       record_queue_transition(execution_host_id, "started")
       execution_started = time.monotonic()
     if normalize_text(job.get("runtimeName")).lower() == "glimmer":
@@ -13675,6 +13789,11 @@ def main() -> None:
         threading.Thread(
           target=forwarded_job_watchdog_loop,
           name="gpu-forwarded-job-watchdog",
+          daemon=True
+        ).start()
+        threading.Thread(
+          target=stalled_job_watchdog_loop,
+          name="gpu-stalled-job-watchdog",
           daemon=True
         ).start()
         threading.Thread(

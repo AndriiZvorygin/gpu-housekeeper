@@ -47,9 +47,13 @@ no Kubernetes, no changes to your models. Standard-library Python, Apache
   crashing a resident model mid-run.
 - **One queue, best host.** The `llm` pool is idle-first across hosts: a
   configured route priority wins among idle hosts, then a warm idle entry
-  host beats peers, then destinations are tiered Glimmer > Qwen4 family >
-  Ollama with expected-finish time (or measured throughput after three
-  samples) deciding within a tier.
+  host beats peers, then destinations are tiered Glimmer > Qwen4 family
+  with expected-finish time (or measured throughput after three samples)
+  deciding within a tier. Ollama is never a generic-pool destination —
+  it is used only when a caller specifically requests an Ollama job
+  or model (a warm Ollama model cannot win merely because a
+  Glimmer/Qwen4 host is busy), and embedding-only Ollama models are
+  never chat candidates.
 - **Runtimes managed for you.** The Housekeeper starts, stops and restarts
   registered containers and keeps warm models loaded, so a client never has
   to babysit container state.
@@ -70,7 +74,7 @@ First-class job kinds, all through the same queue and admission path:
 | Hugging Face | `huggingface-generate` | Built-in default |
 | Katago | `katago-analyze`, `katago-begin`, `katago-discharge`, `katago-restart`, `katago-status` | Go engine management |
 | PyAC VLIW | `vliw-*` | Compiled `.pya` packs, submitted as authenticated uploads |
-| Generic pool | `llm-chat` | Capability-aware, idle-first pool across eligible chat models (route priority, then warm entry host, then Glimmer > Qwen4 > Ollama tiers) |
+| Generic pool | `llm-chat` | Capability-aware, idle-first pool across Glimmer and Qwen4 destinations (route priority, then warm entry host, then tiers; Ollama only when specifically requested) |
 
 The `qwen4` and `llm` model aliases in the DSH plugin
 ([dsh-gpu-housekeeper](https://github.com/AndriiZvorygin/dsh-gpu-housekeeper))

@@ -66,7 +66,7 @@ def select_fastest_route_candidate(
 
 
 def _llm_pool_tier(item: Dict[str, Any]) -> int:
-  """Rank pool destinations: Glimmer, then Qwen4 family, then Ollama."""
+  """Rank pool destinations: Glimmer, then Qwen4 family. Ollama is not one."""
   runtime = normalize_runtime(item)
   if runtime == "glimmer":
     return 0
@@ -81,18 +81,21 @@ def select_llm_pool_candidate(
 ) -> tuple[Any, str]:
   """Choose an eligible generic LLM route by expected completion time.
 
-  Idle (immediate) hosts always beat busy or capacity-waiting ones. When
-  route priorities are configured, the highest-priority idle host wins.
-  Otherwise a warm, idle entry host beats every peer. When the entry host is
-  not warm-immediate, Glimmer
-  ranks first,
-  Qwen4 destinations as fallback, and Ollama as a last resort. Within a
-  tier, the latency rules decide.
+  Ollama is never a generic-pool destination: it is only used when a
+  caller specifically requests an Ollama job, so a warm Ollama model
+  cannot win merely because a Glimmer/Qwen4 host is busy or cold. When
+  no Glimmer/Qwen4-family host is available the pool defers instead of
+  falling back to Ollama. Within the pool, idle (immediate) hosts beat
+  busy or capacity-waiting ones. When route priorities are configured,
+  the highest-priority idle host wins. Otherwise a warm, idle entry
+  host beats every peer. Glimmer ranks first and Qwen4 destinations as
+  fallback; within a tier, the latency rules decide.
   """
-  available = [item for item in candidates if item.get("available")]
+  available = [item for item in candidates if item.get("available") and _llm_pool_tier(item) < 2]
   if not available:
     return None, "llm-no-compatible-route"
-  immediate = [item for item in available if item.get("immediate")]
+  pool_base = available
+  immediate = [item for item in pool_base if item.get("immediate")]
   if immediate:
     prioritized = [item for item in immediate if int(item.get("routePriority") or 0) > 0]
     if prioritized:
@@ -105,7 +108,7 @@ def select_llm_pool_candidate(
                        if item.get("hostId") == host_id and item.get("warm") is True]
     pool = local_immediate or immediate
   else:
-    pool = available
+    pool = pool_base
   priority_ordered = bool(immediate and any(int(item.get("routePriority") or 0) > 0 for item in immediate))
   best_tier = min(_llm_pool_tier(item) for item in pool)
   pool = [item for item in pool if _llm_pool_tier(item) == best_tier]

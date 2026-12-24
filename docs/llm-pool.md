@@ -10,8 +10,11 @@ The `llm` pool is a different route, not a different Ollama model:
 each request is picked up by the best eligible managed chat model
 across the fleet — idle-first, with capability and context filtering
 (route-priority idle hosts first, then warm idle entry host, then
-Glimmer > Qwen4 > Ollama tiers). Switching means changing the
-call shape, not just the model string.
+Glimmer > Qwen4 tiers). Ollama is never a generic-pool destination:
+it is used only when a caller specifically requests an Ollama job or
+model (a warm Ollama model cannot win merely because a Glimmer/Qwen4
+host is busy), and embedding-only models are never chat candidates.
+Switching means changing the call shape, not just the model string.
 
 ## Why changing the model name alone does not work
 

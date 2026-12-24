@@ -306,7 +306,7 @@ class HousekeeperPolicyTests(unittest.TestCase):
     self.assertIs(selected, macstudio)
     self.assertEqual(policy, "llm-priority-immediate")
 
-  def test_llm_pool_uses_ollama_only_as_last_resort(self):
+  def test_llm_pool_never_selects_ollama(self):
     warm_ollama = {
       "hostId": "macstudio", "runtimeName": "ollama", "resolvedModel": "qwen3.8:27b",
       "available": True, "immediate": True, "warm": True, "queueDepth": 0,
@@ -320,8 +320,40 @@ class HousekeeperPolicyTests(unittest.TestCase):
     selected, _policy = routing.select_llm_pool_candidate([warm_ollama, cold_glimmer], "mriczo")
     self.assertIs(selected, cold_glimmer)
 
-    selected, _policy = routing.select_llm_pool_candidate([warm_ollama], "mriczo")
-    self.assertIs(selected, warm_ollama)
+    # Ollama alone is not a pool destination: the generic pool defers
+    # rather than falling back to an explicitly-requested-only runtime.
+    selected, policy = routing.select_llm_pool_candidate([warm_ollama], "mriczo")
+    self.assertIsNone(selected)
+    self.assertEqual(policy, "llm-no-compatible-route")
+
+  def test_llm_pool_prefers_busy_glimmer_over_immediate_ollama(self):
+    busy_glimmer = {
+      "hostId": "mriczo", "runtimeName": "glimmer", "resolvedModel": "Glimmer",
+      "available": True, "immediate": False, "warm": True, "queueDepth": 1,
+      "estimatedCallSeconds": 10, "estimatedLoadSeconds": 0
+    }
+    immediate_ollama = {
+      "hostId": "macstudio", "runtimeName": "ollama", "resolvedModel": "qwen3.8:27b",
+      "available": True, "immediate": True, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 3, "estimatedLoadSeconds": 0
+    }
+    selected, _policy = routing.select_llm_pool_candidate([busy_glimmer, immediate_ollama], "mriczo")
+    self.assertIs(selected, busy_glimmer)
+
+  def test_llm_pool_prefers_busy_qwen4_over_immediate_ollama(self):
+    busy_qwen4 = {
+      "hostId": "swac", "runtimeName": "llama.cpp",
+      "resolvedModel": "jakeatx/Qwen4-35B-A3B-ATX-12GB-3.5bpw-GGUF",
+      "available": True, "immediate": False, "warm": True, "queueDepth": 1,
+      "estimatedCallSeconds": 5, "estimatedLoadSeconds": 0
+    }
+    immediate_ollama = {
+      "hostId": "macstudio", "runtimeName": "ollama", "resolvedModel": "qwen3.8:27b",
+      "available": True, "immediate": True, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 3, "estimatedLoadSeconds": 0
+    }
+    selected, _policy = routing.select_llm_pool_candidate([busy_qwen4, immediate_ollama], "mriczo")
+    self.assertIs(selected, busy_qwen4)
 
   def test_llm_pool_uses_glimmer_only_when_no_qwen4_destination_is_available(self):
     unavailable_qwen = {
@@ -369,11 +401,11 @@ class HousekeeperPolicyTests(unittest.TestCase):
 
   def test_llm_pool_does_not_assume_an_unknown_cold_load_is_zero(self):
     warm = {
-      "hostId": "swac", "available": True, "immediate": True, "warm": True,
+      "hostId": "swac", "runtimeName": "llama.cpp", "available": True, "immediate": True, "warm": True,
       "queueDepth": 0, "estimatedCallSeconds": 6, "estimatedLoadSeconds": 0
     }
     unknown_cold = {
-      "hostId": "mriczo", "available": True, "immediate": True, "warm": False,
+      "hostId": "mriczo", "runtimeName": "llama.cpp", "available": True, "immediate": True, "warm": False,
       "queueDepth": 0, "estimatedCallSeconds": 1, "estimatedLoadSeconds": None
     }
     selected, _policy = routing.select_llm_pool_candidate([warm, unknown_cold], "mriczo")
@@ -381,12 +413,12 @@ class HousekeeperPolicyTests(unittest.TestCase):
 
   def test_llm_pool_uses_prompt_and_decode_speed_as_latency_tiebreakers(self):
     slow = {
-      "hostId": "swac", "available": True, "immediate": True, "warm": True,
+      "hostId": "swac", "runtimeName": "llama.cpp", "available": True, "immediate": True, "warm": True,
       "queueDepth": 0, "estimatedCallSeconds": 5, "estimatedLoadSeconds": 0,
       "measuredPromptTokensPerSecond": 300, "measuredTokensPerSecond": 40
     }
     fast = {
-      "hostId": "mriczo", "available": True, "immediate": True, "warm": True,
+      "hostId": "mriczo", "runtimeName": "llama.cpp", "available": True, "immediate": True, "warm": True,
       "queueDepth": 0, "estimatedCallSeconds": 5, "estimatedLoadSeconds": 0,
       "measuredPromptTokensPerSecond": 700, "measuredTokensPerSecond": 100
     }
