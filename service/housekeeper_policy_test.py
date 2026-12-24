@@ -1,9 +1,37 @@
 import unittest
 
-from housekeeper_policy import metrics, models, routing
+from housekeeper_policy import metrics, models, routing, tiering
+
+
+def _chat_job(content, **extra):
+  payload = {"messages": [{"role": "user", "content": content}], **extra}
+  return {"runtimeName": "llama.cpp", "profileName": "glimmer",
+          "jobSpec": {"kind": "llama.cpp-chat", "payload": payload}}
 
 
 class HousekeeperPolicyTests(unittest.TestCase):
+  def test_explicit_tier_and_llm_low_alias_win(self):
+    self.assertEqual(tiering.classify_job_tier({**_chat_job("write a python parser"), "jobTier": "low"}), "low")
+    self.assertEqual(tiering.classify_job_tier(_chat_job("summarize this", model="llm-low")), "low")
+    self.assertEqual(tiering.classify_job_tier({**_chat_job("summarize this"), "jobTier": "high"}), "high")
+
+  def test_scan_classifies_text_work_low_and_code_high(self):
+    self.assertEqual(tiering.classify_job_tier(_chat_job("Summarize this paragraph in one line")), "low")
+    self.assertEqual(tiering.classify_job_tier(_chat_job("Extract the email addresses from this")), "low")
+    self.assertEqual(tiering.classify_job_tier(_chat_job("Write a Python function that sorts")), "high")
+    self.assertEqual(tiering.classify_job_tier(_chat_job("```python\nprint(1)\n```")), "high")
+    self.assertEqual(tiering.classify_job_tier(_chat_job("hello there")), "high")
+    self.assertEqual(tiering.classify_job_tier(_chat_job("summarize this", tools=[{"type": "function"}])), "high")
+    self.assertEqual(tiering.classify_job_tier(_chat_job("Summarize " + "x" * 5000)), "high")
+
+  def test_latest_turn_decides_when_earlier_turns_have_code(self):
+    job = _chat_job("")
+    job["jobSpec"]["payload"]["messages"] = [
+      {"role": "user", "content": "```python\ndef f(): pass\n```"},
+      {"role": "assistant", "content": "done"},
+      {"role": "user", "content": "Summarize what that function does in one sentence"},
+    ]
+    self.assertEqual(tiering.classify_job_tier(job), "low")
   def test_glimmer_runtime_alias_resolves_to_its_configured_model_id(self):
     entry = {"openaiModelId": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"}
     self.assertEqual(models.resolve_glimmer_model("glimmer", entry), entry["openaiModelId"])

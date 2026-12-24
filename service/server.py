@@ -67,6 +67,7 @@ from housekeeper_policy.routing import (
   select_fastest_route_candidate,
   select_llm_pool_candidate
 )
+from housekeeper_policy.tiering import classify_job_tier
 
 
 import state
@@ -5491,9 +5492,25 @@ def submit_job(
       # asynchronously and fills the route cache, so retry selection within a
       # bounded budget instead of failing the turn outright.
       retry_deadline = time.monotonic() + _ROUTE_RETRY_BUDGET_SEC
-      while not route.get("selected") and route.get("retryable") and time.monotonic() < retry_deadline:
+    while not route.get("selected") and route.get("retryable") and time.monotonic() < retry_deadline:
         time.sleep(_ROUTE_RETRY_INTERVAL_SEC)
         route = select_route(payload, job, runtime_registry, selected_host)
+    if commandcode_overflow_eligible(job):
+      # Low-tier text work overflows to free external capacity instead of
+      # queueing behind GPU jobs. The local registration path below runs it
+      # through execute_commandcode_job on a dedicated non-GPU gate.
+      job["runtimeName"] = "commandcode"
+      job["deviceId"] = "commandcode"
+      job["jobSpec"] = {**job["jobSpec"], "kind": "commandcode-chat"}
+      route = {
+        "selected": {"hostId": "commandcode", "deviceId": "commandcode",
+                     "available": True, "immediate": True},
+        "candidates": [],
+        "forwarded": False,
+        "selectionPolicy": "commandcode-overflow",
+        "reason": "low-tier job overflowed to free CommandCode capacity "
+                  f"({fleet_concurrent_jobs()} concurrent jobs)",
+      }
     selected = route.get("selected") or {}
     qwen4_route_reserved = normalize_text(route.get("selectionPolicy")).startswith("qwen4-pool-")
     glimmer_route_reserved = (
@@ -10936,6 +10953,107 @@ def execute_strata_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[str
   return result
 
 
+COMMANDCODE_DEFAULT_MODELS = (
+  "reflection/beam-contributor:free",
+  "recursive/flint-v1.1:free",
+  "stealth/crux-alpha:free",
+)
+
+
+def commandcode_config() -> Dict[str, Any]:
+  """External free-model overflow capacity (CommandCode Provider API)."""
+  raw_models = normalize_text(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_MODELS"))
+  models = [item.strip() for item in raw_models.split(",") if item.strip()] or list(COMMANDCODE_DEFAULT_MODELS)
+  try:
+    threshold = max(1, int(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_OVERFLOW_CONCURRENT", "3")))
+  except (TypeError, ValueError):
+    threshold = 3
+  return {
+    "baseUrl": normalize_text(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_BASE_URL"))
+      or "https://api.commandcode.ai/provider/v1",
+    "apiKey": normalize_text(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_API_KEY")),
+    "models": models,
+    "threshold": threshold,
+  }
+
+
+def commandcode_enabled() -> bool:
+  return bool(commandcode_config()["apiKey"])
+
+
+def fleet_concurrent_jobs() -> int:
+  """In-flight (queued or running) jobs on this Housekeeper.
+
+  Jobs waiting behind a GPU gate still carry status ``queued``; counting only
+  ``running`` would miss a saturated fleet. The entry host sees its own load.
+  """
+  with _LOCK:
+    return sum(1 for job in _JOBS.values()
+                if normalize_text(job.get("status")).lower() in {"queued", "running"})
+
+
+def commandcode_overflow_eligible(job: Dict[str, Any]) -> bool:
+  if not commandcode_enabled() or dispatch_paused():
+    return False
+  if normalize_text(job.get("targetHostId")).lower():
+    return False
+  if normalize_text(job.get("sessionAffinityId")) or normalize_text(job.get("sessionAffinityKey")):
+    return False
+  spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  if not isinstance(spec.get("payload"), dict) or not isinstance(spec["payload"].get("messages"), list):
+    return False
+  return classify_job_tier(job) == "low" and fleet_concurrent_jobs() >= commandcode_config()["threshold"]
+
+
+def execute_commandcode_job(
+  job: Dict[str, Any],
+  runtime_registry: Dict[str, Any],
+  cancel_event=None
+) -> Dict[str, Any]:
+  """Chat completion via the CommandCode Provider API, with model fallback."""
+  config = commandcode_config()
+  if not config["apiKey"]:
+    raise RuntimeError("commandcode overflow is not configured (no API key)")
+  payload = job.get("jobSpec", {}).get("payload", {})
+  # Free models spend tokens on hidden reasoning; a small caller budget
+  # can return empty content, so enforce a floor for overflow work.
+  requested = int(payload.get("max_tokens") or payload.get("max_completion_tokens") or 1024)
+  request = {
+    "messages": payload.get("messages"),
+    "temperature": payload.get("temperature", 0),
+    "max_tokens": max(requested, 256),
+    "stream": False,
+  }
+  session_id = normalize_text(job.get("sessionAffinityId")) or str(uuid.uuid4())
+  errors = []
+  for model in config["models"]:
+    if cancel_event is not None and cancel_event.is_set():
+      raise CancelledJobError("job cancelled before commandcode execution")
+    body = json.dumps({**request, "model": model}, ensure_ascii=False).encode("utf-8")
+    req = Request(
+      config["baseUrl"].rstrip("/") + "/chat/completions",
+      data=body,
+      headers={
+        "Authorization": f"Bearer {config['apiKey']}",
+        "Content-Type": "application/json",
+        "CommandCode-Session-Id": session_id,
+        # Cloudflare rejects non-browser signatures with 1010.
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+      },
+      method="POST",
+    )
+    try:
+      with urlopen(req, timeout=max(5, int(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_TIMEOUT_SEC", "120")))) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+      if not data.get("choices"):
+        raise RuntimeError("empty choices from commandcode")
+      return {**data, "commandcodeModel": model}
+    except (HTTPError, URLError, json.JSONDecodeError, KeyError, RuntimeError) as err:
+      detail = normalize_text(getattr(err, "reason", err)) or "commandcode request failed"
+      errors.append(f"{model}: {detail}")
+  raise RuntimeError("all commandcode models failed: " + "; ".join(errors))
+
+
 def execute_llama_cpp_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
   job_spec = job.get("jobSpec")
   if not isinstance(job_spec, dict) or normalize_text(job_spec.get("kind")).lower() != "llama.cpp-chat":
@@ -11613,6 +11731,8 @@ def execute_job(
     raise CancelledJobError("job cancelled before execution")
   runtime_name = normalize_text(job.get("runtimeName")).lower()
   job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  if runtime_name == "commandcode":
+    return execute_commandcode_job(job, runtime_registry, cancel_event=cancel_event)
   if runtime_name == "ollama" and normalize_text(job_spec.get("kind")).lower() == "ollama-ensure-model":
     if callable(on_capacity_ready):
       on_capacity_ready()
@@ -12080,14 +12200,21 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
       return
     cancel_event = _JOB_CANCEL_EVENTS.setdefault(remote_job_id, threading.Event())
     rehome_event = _JOB_REHOME_EVENTS.setdefault(remote_job_id, threading.Event())
-    device_id = execution_device_id(initial)
     runtime_name = normalize_text(initial.get("runtimeName")).lower()
+    if runtime_name == "commandcode":
+      # External HTTP capacity: no GPU gate, unlimited concurrency.
+      device_id = "commandcode"
+      vram_required_mb = 0
+      shared = True
+    else:
+      device_id = execution_device_id(initial)
     pause_event = _RUNTIME_PAUSE_EVENTS.setdefault(runtime_name, threading.Event())
-    vram_required_mb = declared_vram_mb(initial)
-    shared = bool(
-      (runtime_registry.get(runtime_name) or {}).get("concurrencySafe", False)
-      and vram_required_mb > 0
-    )
+    if runtime_name != "commandcode":
+      vram_required_mb = declared_vram_mb(initial)
+      shared = bool(
+        (runtime_registry.get(runtime_name) or {}).get("concurrencySafe", False)
+        and vram_required_mb > 0
+      )
   gate = execution_gate_for(device_id)
   try:
     wait_for_dispatch_resume(cancel_event)

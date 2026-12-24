@@ -10867,3 +10867,65 @@ class DischargeSafetyTests(unittest.TestCase):
     begin = (pathlib.Path(__file__).parents[1] / "command" / "begin.sh").read_text()
     self.assertIn('if "," in raw_peers:', begin)
     self.assertIn("GPU_HOUSEKEEPER_PEERS must use ';' as separator", begin)
+
+
+class CommandCodeOverflowTests(unittest.TestCase):
+  def setUp(self):
+    self.env = patch.dict(os.environ, {
+      "GPU_HOUSEKEEPER_COMMANDCODE_API_KEY": "test-key",
+      "GPU_HOUSEKEEPER_COMMANDCODE_OVERFLOW_CONCURRENT": "3",
+    })
+    self.env.start()
+    server._JOBS.clear()
+    self.job = {
+      "runtimeName": "llama.cpp", "profileName": "glimmer",
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+        "messages": [{"role": "user", "content": "Summarize this paragraph in one line"}],
+        "max_tokens": 64, "stream": False}},
+    }
+
+  def tearDown(self):
+    self.env.stop()
+    server._JOBS.clear()
+
+  def _seed_running(self, n):
+    for i in range(n):
+      server._JOBS[f"job-{i}"] = {"status": "running"}
+
+  def test_eligibility_requires_low_tier_and_threshold(self):
+    self.assertFalse(server.commandcode_overflow_eligible(self.job))
+    self._seed_running(3)
+    self.assertTrue(server.commandcode_overflow_eligible(self.job))
+    high = {**self.job, "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+      "messages": [{"role": "user", "content": "Write a Python function that sorts"}]}}}
+    self.assertFalse(server.commandcode_overflow_eligible(high))
+    self.assertFalse(server.commandcode_overflow_eligible(
+      {**self.job, "sessionAffinityId": "a" * 64}))
+    self.assertFalse(server.commandcode_overflow_eligible(
+      {**self.job, "targetHostId": "swac"}))
+
+  def test_executor_falls_back_to_next_model(self):
+    calls = []
+
+    class Resp:
+      def __enter__(self): return self
+      def __exit__(self, *a): return False
+      def read(self): return json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
+
+    def fake_urlopen(req, timeout=None):
+      calls.append(json.loads(req.data)["model"])
+      if len(calls) == 1:
+        raise HTTPError(req.full_url, 429, "rate limited", {}, None)
+      return Resp()
+
+    job = {**self.job, "runtimeName": "commandcode",
+           "jobSpec": {**self.job["jobSpec"], "kind": "commandcode-chat"}}
+    with patch.object(server, "urlopen", side_effect=fake_urlopen):
+      result = server.execute_commandcode_job(job, {})
+    self.assertEqual(result["commandcodeModel"], server.COMMANDCODE_DEFAULT_MODELS[1])
+    self.assertEqual(len(calls), 2)
+
+  def test_executor_requires_key(self):
+    with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMMANDCODE_API_KEY": ""}, clear=False):
+      with self.assertRaises(RuntimeError):
+        server.execute_commandcode_job(self.job, {})
