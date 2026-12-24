@@ -116,18 +116,20 @@ class SlotsSampler:
 def run_pinned(transport: BenchTransport, *, target_host: str,
                model: str, messages: List[Dict[str, Any]], max_tokens: int,
                slots_url: Optional[str] = None,
-               session: Optional[str] = None) -> Dict[str, Any]:
+               session: Optional[str] = None,
+               runtime_name: str = "glimmer",
+               job_kind: str = "glimmer-chat") -> Dict[str, Any]:
     """One pinned Glimmer submission; TTFT from the first content chunk."""
     started = time.monotonic()
     payload: Dict[str, Any] = {
         "handleId": f"cache-swap-bench-{uuid.uuid4().hex[:12]}",
-        "runtimeName": "glimmer",
+        "runtimeName": runtime_name,
         "profileName": "glimmer",
         "targetHostId": target_host,
         "priority": 100,
         **({"sessionAffinityKey": f"cache-swap-bench-{session}"} if session else {}),
         "jobSpec": {
-            "kind": "glimmer-chat",
+            "kind": job_kind,
             "payload": {
                 "model": model, "messages": messages,
                 "temperature": 0, "max_tokens": max_tokens, "stream": True,
@@ -214,7 +216,9 @@ def sample_slots(transport: BenchTransport, slots_url: str) -> Optional[Dict[str
 
 def run_benchmark(transport: BenchTransport, *, target_host: str,
                   model: str, slots_url: Optional[str] = None,
-                  prefix_tokens: int = 20000, max_tokens: int = 64) -> Dict[str, Any]:
+                  prefix_tokens: int = 20000, max_tokens: int = 64,
+                  runtime_name: str = "glimmer",
+                  job_kind: str = "glimmer-chat") -> Dict[str, Any]:
     """Run the cold/warm/restore sequence pinned to one host."""
     runs: List[Dict[str, Any]] = []
     run_id = uuid.uuid4().hex
@@ -225,7 +229,8 @@ def run_benchmark(transport: BenchTransport, *, target_host: str,
         result = run_pinned(
             transport, target_host=target_host, model=model,
             messages=step["messages"], max_tokens=max_tokens,
-            slots_url=slots_url, session=f"{run_id}-{step['session']}")
+            slots_url=slots_url, session=f"{run_id}-{step['session']}",
+            runtime_name=runtime_name, job_kind=job_kind)
         record = {"session": step["session"], "kind": step["kind"], **result}
         if slots_url:
             record["slotsAfter"] = sample_slots(transport, slots_url)
@@ -290,6 +295,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--target-host", required=True,
                         help="Host to pin every run to, e.g. swac")
     parser.add_argument("--model", default="glimmer")
+    parser.add_argument("--runtime-name", default="glimmer",
+                        help="Housekeeper runtime name, e.g. llama.cpp on Mac Studio")
+    parser.add_argument("--job-kind", default="glimmer-chat",
+                        help="Job kind, e.g. llama.cpp-chat on Mac Studio")
     parser.add_argument("--slots-url", default=None,
                         help="Optional runtime /slots base URL for cache sampling")
     parser.add_argument("--prefix-tokens", type=int, default=20000)
@@ -302,6 +311,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         target_host=args.target_host, model=args.model,
         slots_url=args.slots_url, prefix_tokens=args.prefix_tokens,
         max_tokens=args.max_tokens,
+        runtime_name=args.runtime_name, job_kind=args.job_kind,
     )
     print(json.dumps(report, indent=2))
     if args.out:
