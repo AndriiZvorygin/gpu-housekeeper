@@ -4289,8 +4289,14 @@ def latency_guideline_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
 
 
 def rehome_allowed(job: Dict[str, Any], host: str) -> bool:
+  # A self-pin (targetHostId == this host) is the chat handler's default
+  # placement, not an explicit remote request: the latency guideline may
+  # still rehome such a job to a faster peer. Pins to another host stay
+  # hard, because they represent a deliberate remote placement.
+  target_host_id = normalize_text(job.get("targetHostId")).lower()
   return (
-    not job.get("targetHostId") and not host_strata_model_target(job)
+    (not target_host_id or target_host_id == normalize_text(state.HOST_ID).lower())
+    and not host_strata_model_target(job)
     and route_forward_depth(job) < MAX_ROUTE_FORWARD_DEPTH
     and normalize_text(host).lower() not in route_visited_hosts(job)
   )

@@ -8954,6 +8954,48 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.assertTrue(server._JOBS["stale-glimmer"]["forwarded"])
     self.assertEqual(server._LATENCY_GUIDELINE_STATS["rehomed"], 1)
 
+  def test_rehome_allowed_allows_self_pin_rejects_remote_pin(self):
+    # The chat handler self-pins targetHostId to the receiving host; that is
+    # default placement, not an explicit remote request, so the latency
+    # guideline may still rehome it. A pin to another host stays hard.
+    self.assertTrue(server.rehome_allowed({"targetHostId": "mriczo"}, "macstudio"))
+    self.assertTrue(server.rehome_allowed({}, "macstudio"))
+    self.assertFalse(server.rehome_allowed({"targetHostId": "swac"}, "macstudio"))
+
+  def test_latency_guideline_preflight_rehomes_self_pinned_llama_cpp_glimmer(self):
+    # The stuck-job shape: a /v1/chat/completions Glimmer call landed on
+    # macstudio's llama.cpp runtime and self-pinned to macstudio.
+    previous_host_id = server.state.HOST_ID
+    server.state.HOST_ID = "macstudio"
+    try:
+      job = {
+        "remoteJobId": "stale-llama-glimmer", "status": "queued", "runtimeName": "llama.cpp",
+        "profileName": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+        "targetHostId": "macstudio", "handleId": "openai-abc123",
+        "submittedEpoch": time.time() - 120,
+        "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+          "model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+          "messages": [{"role": "user", "content": "hello"}]}},
+      }
+      server._JOBS["stale-llama-glimmer"] = job
+      target = {"hostId": "mriczo", "url": "http://mriczo:18886", "runtimeName": "glimmer",
+                "resolvedModel": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"}
+
+      def fake_forward(_payload, forwarded_job, _route):
+        forwarded_job["forwarded"] = True
+        server._JOBS[forwarded_job["remoteJobId"]] = forwarded_job
+        return {"accepted": True, "remoteJobId": "peer-glimmer-job"}
+
+      with patch.object(server, "latency_guideline_peer_target", return_value=target), \
+           patch.object(server, "forward_job_to_peer", side_effect=fake_forward), \
+           patch.object(server, "persist_durable_job"):
+        result = server.latency_guideline_preflight_rehome("stale-llama-glimmer", job)
+
+      self.assertTrue(result)
+      self.assertTrue(server._JOBS["stale-llama-glimmer"]["forwarded"])
+    finally:
+      server.state.HOST_ID = previous_host_id
+
   def test_forward_job_to_peer_rewrites_llama_cpp_glimmer_for_glimmer_runtime(self):
     captured = {}
 
@@ -9117,10 +9159,16 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
   def test_rehome_skips_ancestors_and_pinned_hosts(self):
     server.configured_peers = lambda: {"swac": "http://swac"}
     with patch.object(server, "peer_route_candidate_quick", return_value={"available": True, "immediate": True, "hostId": "swac"}) as probe:
-      for job in ({"routing": {"visitedHosts": ["SWAC"]}}, {"targetHostId": "mriczo"},
+      # A pin to another host (swac) stays hard; ancestors and depth do too.
+      for job in ({"routing": {"visitedHosts": ["SWAC"]}}, {"targetHostId": "swac"},
                   {"routing": {"forwardDepth": server.MAX_ROUTE_FORWARD_DEPTH}}):
         self.assertEqual(server.latency_guideline_peer_target(job), {})
       probe.assert_not_called()
+      # A self-pin (targetHostId == HOST_ID, the chat handler's default
+      # placement) does not block rehome to a peer.
+      self.assertEqual(
+        server.latency_guideline_peer_target({"targetHostId": "mriczo"})["hostId"], "swac"
+      )
 
   def test_peer_status_and_wait_stop_at_forward_limit(self):
     key = "job-loop"
