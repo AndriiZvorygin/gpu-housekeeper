@@ -417,6 +417,71 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
     ids = {item["id"] for item in catalog["data"]}
     self.assertTrue({"llm", "glimmer", "qwen4"} <= ids)
 
+  def test_openai_llm_pool_translates_ollama_member_result(self):
+    server.state.RUNTIME_REGISTRY = {
+      "llama.cpp": {
+        "runtimeName": "llama.cpp",
+        "runtimeUrl": "http://llamampere-qwen4:8082",
+        "containerName": "llamampere-qwen4",
+        "openaiModelId": "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF",
+        "minimumVramRequiredMb": 22500,
+        "deviceId": "gpu0"
+      },
+      "ollama": {"runtimeName": "ollama"}
+    }
+    cases = [
+      ("stop", "hello", "We need to answer hello.", "stop"),
+      ("length", "hello wor", None, "length"),
+    ]
+    for done_reason, content, thinking, expected_finish in cases:
+      ollama_result = {
+        "model": "qwen3.5:9b",
+        "created_at": "2026-12-24T11:57:00Z",
+        "message": {
+          "role": "assistant",
+          "content": content,
+          **({"thinking": thinking} if thinking is not None else {})
+        },
+        "done": True,
+        "done_reason": done_reason,
+        "prompt_eval_count": 12,
+        "eval_count": 5,
+      }
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_OPENAI_API_KEY": ""}), \
+           patch.object(server, "startup_status", return_value={"ready": True}), \
+           patch.object(server, "submit_job", return_value={
+             "accepted": True, "remoteJobId": "job-pool", "forwarded": False
+           }), \
+           patch.object(server, "start_registered_job"), \
+           patch.object(server, "wait_job_status", return_value={
+             "status": "success", "result": ollama_result
+           }):
+        request = Request(
+          f"{self.root}/v1/chat/completions",
+          data=json.dumps({
+            "model": "llm",
+            "messages": [{"role": "user", "content": "hello"}]
+          }).encode(),
+          headers={"Content-Type": "application/json"},
+          method="POST"
+        )
+        with urlopen(request, timeout=2) as response:
+          result = json.loads(response.read())
+      self.assertEqual(result["object"], "chat.completion")
+      self.assertEqual(result["model"], "llm")
+      choice = result["choices"][0]
+      self.assertEqual(choice["index"], 0)
+      self.assertEqual(choice["message"]["role"], "assistant")
+      self.assertEqual(choice["message"]["content"], content)
+      if thinking is not None:
+        self.assertEqual(choice["message"]["reasoning_content"], thinking)
+      else:
+        self.assertNotIn("reasoning_content", choice["message"])
+      self.assertEqual(choice["finish_reason"], expected_finish)
+      self.assertEqual(result["usage"], {
+        "prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17
+      })
+
   def test_disabled_llama_cpp_model_is_not_advertised_or_accepted(self):
     model = "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF"
     with patch.dict(os.environ, {

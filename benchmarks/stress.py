@@ -77,7 +77,8 @@ def report(name, records):
 
 
 def run_embeddings(args):
-    assert_entry_idle()
+    # /v1/embeddings is a direct API proxy, not a queued job, so the
+    # idle-queue guard does not apply here.
     print(f"embeddings: {args.count} concurrent /v1/embeddings on {base_url()} model={args.model}")
 
     def one(index):

@@ -12776,6 +12776,89 @@ def prepare_pyac_upload_job(
   return submit_job(payload, runtime_registry, host_id, source_address)
 
 
+
+def _ollama_done_reason_to_finish_reason(done_reason: Any) -> str:
+  return "length" if normalize_text(done_reason).lower() == "length" else "stop"
+
+
+def is_ollama_chat_payload(payload: Any) -> bool:
+  """True for raw Ollama /api/chat results and chunks (no OpenAI `choices`)."""
+  return (
+    isinstance(payload, dict)
+    and "choices" not in payload
+    and (isinstance(payload.get("message"), dict) or isinstance(payload.get("response"), str))
+  )
+
+
+def _ollama_created_epoch(result: Dict[str, Any]) -> int:
+  raw = normalize_text(result.get("created_at"))
+  if raw:
+    try:
+      return int(datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+      pass
+  return int(time.time())
+
+
+def ollama_chat_result_to_openai(result: Dict[str, Any], response_model: str = "") -> Dict[str, Any]:
+  """Translate a completed Ollama /api/chat result to OpenAI chat.completion shape."""
+  message = result.get("message") if isinstance(result.get("message"), dict) else {}
+  content = normalize_text(message.get("content"))
+  if not content and isinstance(result.get("response"), str):
+    content = normalize_text(result.get("response"))
+  out_message: Dict[str, Any] = {
+    "role": normalize_text(message.get("role")) or "assistant",
+    "content": content,
+  }
+  thinking = normalize_text(message.get("thinking"))
+  if thinking:
+    out_message["reasoning_content"] = thinking
+  tool_calls = message.get("tool_calls")
+  if isinstance(tool_calls, list) and tool_calls:
+    out_message["tool_calls"] = tool_calls
+  prompt_tokens = result.get("prompt_eval_count")
+  completion_tokens = result.get("eval_count")
+  translated: Dict[str, Any] = {
+    "id": f"chatcmpl-{uuid.uuid4().hex}",
+    "object": "chat.completion",
+    "created": _ollama_created_epoch(result),
+    "model": normalize_text(response_model) or normalize_text(result.get("model")),
+    "choices": [{
+      "index": 0,
+      "message": out_message,
+      "finish_reason": _ollama_done_reason_to_finish_reason(result.get("done_reason")),
+    }],
+  }
+  if isinstance(prompt_tokens, (int, float)) and isinstance(completion_tokens, (int, float)):
+    translated["usage"] = {
+      "prompt_tokens": int(prompt_tokens),
+      "completion_tokens": int(completion_tokens),
+      "total_tokens": int(prompt_tokens + completion_tokens),
+    }
+  return translated
+
+
+def ollama_chat_chunk_to_openai(event: Dict[str, Any]) -> Dict[str, Any]:
+  """Translate one Ollama /api/chat NDJSON chunk to an OpenAI delta chunk."""
+  message = event.get("message") if isinstance(event.get("message"), dict) else {}
+  delta: Dict[str, Any] = {}
+  if message.get("role"):
+    delta["role"] = normalize_text(message.get("role")) or "assistant"
+  if isinstance(message.get("content"), str) and message.get("content"):
+    delta["content"] = message["content"]
+  thinking = message.get("thinking")
+  if isinstance(thinking, str) and thinking:
+    delta["reasoning_content"] = thinking
+  tool_calls = message.get("tool_calls")
+  if isinstance(tool_calls, list) and tool_calls:
+    delta["tool_calls"] = tool_calls
+  return {"choices": [{
+    "index": 0,
+    "delta": delta,
+    "finish_reason": _ollama_done_reason_to_finish_reason(event.get("done_reason")) if event.get("done") is True else None,
+  }]}
+
+
 class Handler(BaseHTTPRequestHandler):
   host_id = "gpu-housekeeper"
   runtime_registry = DEFAULT_RUNTIME_REGISTRY
@@ -12852,7 +12935,9 @@ class Handler(BaseHTTPRequestHandler):
       chunks = status.get("chunks") if isinstance(status.get("chunks"), list) else []
       for chunk in chunks:
         cursor += 1
-        if isinstance(chunk, dict) and not write_chunk(chunk):
+        if isinstance(chunk, dict) and not write_chunk(
+          ollama_chat_chunk_to_openai(chunk) if is_ollama_chat_payload(chunk) else chunk
+        ):
           return
 
       runtime_state = normalize_text(status.get("status")).lower()
@@ -12860,6 +12945,8 @@ class Handler(BaseHTTPRequestHandler):
         if runtime_state == "success":
           if cursor == 0:
             result = status.get("result") if isinstance(status.get("result"), dict) else {}
+            if is_ollama_chat_payload(result):
+              result = ollama_chat_result_to_openai(result, model)
             choices = result.get("choices") if isinstance(result.get("choices"), list) else []
             choice = choices[0] if choices and isinstance(choices[0], dict) else {}
             message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
@@ -12997,6 +13084,8 @@ class Handler(BaseHTTPRequestHandler):
       if runtime_state in {"success", "fail", "cancelled"}:
         if runtime_state == "success" and isinstance(status.get("result"), dict):
           result = dict(status["result"])
+          if is_ollama_chat_payload(result):
+            result = ollama_chat_result_to_openai(result, response_model)
           result["model"] = response_model
           json_response(self, 200, result)
         else:
