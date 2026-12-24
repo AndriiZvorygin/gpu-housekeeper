@@ -1603,6 +1603,7 @@ def queue_view() -> Dict[str, Any]:
   local_queued = local_counts["queuedCount"]
   with _LOCK:
     dispatch_paused = state._DISPATCH_PAUSED
+    recent_offloads = list(reversed(_RECENT_OFFLOADS[-5:]))
   return {
     "queueDepth": queue_depth(),
     "queuedCount": sum(1 for job in jobs if job.get("status") == "queued"),
@@ -1614,8 +1615,27 @@ def queue_view() -> Dict[str, Any]:
     "softQueueCap": cap,
     "queueOverSoftCap": local_queued > cap,
     "queueMetrics": queue_metrics(),
-    "jobs": jobs
+    "jobs": jobs,
+    "recentOffloads": recent_offloads
   }
+
+
+# Completed CommandCode overflow jobs, newest last, capped. Active ones are
+# already visible via minimal_jobs(); this keeps finished offloads visible
+# to `housekeeper status` for a while after they complete.
+_RECENT_OFFLOADS: List[Dict[str, Any]] = []
+
+
+def record_commandcode_offload(job: Dict[str, Any], model: Optional[str], status: str) -> None:
+  with _LOCK:
+    _RECENT_OFFLOADS.append({
+      "jobId": normalize_text(job.get("remoteJobId")),
+      "model": model or "",
+      "status": status,
+      "seconds": job.get("executionSeconds"),
+      "finishedAt": job.get("finishedAt") or utc_now_iso(),
+    })
+    del _RECENT_OFFLOADS[:-10]
 
 
 def set_dispatch_paused(paused: bool) -> Dict[str, Any]:
@@ -5499,11 +5519,12 @@ def submit_job(
     while not route.get("selected") and route.get("retryable") and time.monotonic() < retry_deadline:
         time.sleep(_ROUTE_RETRY_INTERVAL_SEC)
         route = select_route(payload, job, runtime_registry, selected_host)
-    if commandcode_overflow_eligible(job):
+    if commandcode_overflow_eligible(job, route):
       # Low-tier text work overflows to free external capacity instead of
       # queueing behind GPU jobs. The local registration path below runs it
       # through execute_commandcode_job on a dedicated non-GPU gate.
-      job["runtimeName"] = "commandcode"
+      job["runtimeName"] = runtime_name = "commandcode"
+      job["profileName"] = profile_name = "commandcode"
       job["deviceId"] = "commandcode"
       job["jobSpec"] = {**job["jobSpec"], "kind": "commandcode-chat"}
       route = {
@@ -5565,7 +5586,10 @@ def submit_job(
         "error": route.get("reason") or "no executable local or peer GPU target",
         "route": {"candidates": route.get("candidates", [])}
       }
-    if llm_pool_job:
+    if llm_pool_job and runtime_name == "commandcode":
+      job["llmPoolAlias"] = "llm"
+      job["llmPoolRequestDigest"] = llm_pool_digest
+    elif llm_pool_job:
       job = llm_pool_job_for_runtime(
         job,
         normalize_text(selected.get("runtimeName")),
@@ -10963,6 +10987,15 @@ COMMANDCODE_DEFAULT_MODELS = (
   "stealth/crux-alpha:free",
 )
 
+# Highest reasoningEfforts in CommandCode's model catalog. Flint has no
+# selectable effort; omit the field for it and for unrecognized models.
+COMMANDCODE_MAX_EFFORT = {
+  "reflection/beam-contributor:free": "max",
+  "recursive/flint-v1.1:free": None,
+  "stealth/crux-alpha:free": "high",
+  "stealth/glyph-cluster:free": "xhigh",
+}
+
 
 def commandcode_config() -> Dict[str, Any]:
   """External free-model overflow capacity (CommandCode Provider API)."""
@@ -10996,7 +11029,10 @@ def fleet_concurrent_jobs() -> int:
                 if normalize_text(job.get("status")).lower() in {"queued", "running"})
 
 
-def commandcode_overflow_eligible(job: Dict[str, Any]) -> bool:
+def commandcode_overflow_eligible(job: Dict[str, Any], route: Optional[Dict[str, Any]] = None) -> bool:
+  if route and ((route.get("selected") or {}).get("immediate") or any(
+      item.get("available") and item.get("immediate") for item in route.get("candidates", []))):
+    return False
   if not commandcode_enabled() or dispatch_paused():
     return False
   if normalize_text(job.get("targetHostId")).lower():
@@ -11030,10 +11066,15 @@ def execute_commandcode_job(
   }
   session_id = normalize_text(job.get("sessionAffinityId")) or str(uuid.uuid4())
   errors = []
+  started = time.monotonic()
   for model in config["models"]:
     if cancel_event is not None and cancel_event.is_set():
       raise CancelledJobError("job cancelled before commandcode execution")
-    body = json.dumps({**request, "model": model}, ensure_ascii=False).encode("utf-8")
+    attempt = {**request, "model": model}
+    effort = COMMANDCODE_MAX_EFFORT.get(model)
+    if effort:
+      attempt["reasoning_effort"] = effort
+    body = json.dumps(attempt, ensure_ascii=False).encode("utf-8")
     req = Request(
       config["baseUrl"].rstrip("/") + "/chat/completions",
       data=body,
@@ -11051,10 +11092,12 @@ def execute_commandcode_job(
         data = json.loads(resp.read().decode("utf-8"))
       if not data.get("choices"):
         raise RuntimeError("empty choices from commandcode")
+      record_commandcode_offload({**job, "executionSeconds": round(time.monotonic() - started, 3)}, model, "success")
       return {**data, "commandcodeModel": model}
     except (HTTPError, URLError, json.JSONDecodeError, KeyError, RuntimeError) as err:
       detail = normalize_text(getattr(err, "reason", err)) or "commandcode request failed"
       errors.append(f"{model}: {detail}")
+  record_commandcode_offload({**job, "executionSeconds": round(time.monotonic() - started, 3)}, "", "fail")
   raise RuntimeError("all commandcode models failed: " + "; ".join(errors))
 
 

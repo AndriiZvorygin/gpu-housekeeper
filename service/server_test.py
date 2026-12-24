@@ -10872,6 +10872,7 @@ class DischargeSafetyTests(unittest.TestCase):
 
 class CommandCodeOverflowTests(unittest.TestCase):
   def setUp(self):
+    self.addCleanup(server._RECENT_OFFLOADS.clear)
     self.env = patch.dict(os.environ, {
       "GPU_HOUSEKEEPER_COMMANDCODE_API_KEY": "test-key",
       "GPU_HOUSEKEEPER_COMMANDCODE_OVERFLOW_CONCURRENT": "3",
@@ -10897,6 +10898,7 @@ class CommandCodeOverflowTests(unittest.TestCase):
     self.assertFalse(server.commandcode_overflow_eligible(self.job))
     self._seed_running(3)
     self.assertTrue(server.commandcode_overflow_eligible(self.job))
+    self.assertFalse(server.commandcode_overflow_eligible(self.job, {"selected": {"hostId": "swac", "immediate": True}}))
     high = {**self.job, "jobSpec": {"kind": "llama.cpp-chat", "payload": {
       "messages": [{"role": "user", "content": "Write a Python function that sorts"}]}}}
     self.assertFalse(server.commandcode_overflow_eligible(high))
@@ -10914,8 +10916,8 @@ class CommandCodeOverflowTests(unittest.TestCase):
       def read(self): return json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
 
     def fake_urlopen(req, timeout=None):
-      calls.append(json.loads(req.data)["model"])
-      if len(calls) == 1:
+      calls.append(json.loads(req.data))
+      if len(calls) <= 2:
         raise HTTPError(req.full_url, 429, "rate limited", {}, None)
       return Resp()
 
@@ -10923,8 +10925,13 @@ class CommandCodeOverflowTests(unittest.TestCase):
            "jobSpec": {**self.job["jobSpec"], "kind": "commandcode-chat"}}
     with patch.object(server, "urlopen", side_effect=fake_urlopen):
       result = server.execute_commandcode_job(job, {})
-    self.assertEqual(result["commandcodeModel"], server.COMMANDCODE_DEFAULT_MODELS[1])
-    self.assertEqual(len(calls), 2)
+    self.assertEqual(result["commandcodeModel"], server.COMMANDCODE_DEFAULT_MODELS[2])
+    self.assertEqual(calls[0]["reasoning_effort"], "max")
+    self.assertNotIn("reasoning_effort", calls[1])
+    self.assertEqual(calls[2]["reasoning_effort"], "high")
+    recent = server.queue_view()["recentOffloads"][0]
+    self.assertEqual(recent["model"], result["commandcodeModel"])
+    self.assertEqual(recent["status"], "success")
 
   def test_executor_requires_key(self):
     with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMMANDCODE_API_KEY": ""}, clear=False):
