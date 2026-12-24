@@ -6759,6 +6759,66 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertEqual(len(records), 1)
     self.assertEqual(records[0]["observed timestamp"], recent.isoformat().replace("+00:00", "Z"))
 
+  def _persist_backfill_job(self, remote_job_id, finished, *, status="success",
+                            usage=None, execution_seconds=2.0):
+    record = {
+      "remoteJobId": remote_job_id, "status": status,
+      "runtimeName": "glimmer", "profileName": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {"model": "glimmer"}},
+      "executionSeconds": execution_seconds,
+      "finishedAt": finished.isoformat().replace("+00:00", "Z"),
+    }
+    if usage is not None:
+      record["result"] = {"usage": usage}
+    return server.persist_durable_job(record)
+
+  def test_backfill_writes_observations_for_old_success_jobs_with_usage(self):
+    now = datetime.now(timezone.utc)
+    with tempfile.TemporaryDirectory() as observation_dir, patch.dict(os.environ, {
+      "GPU_HOUSEKEEPER_PYA_DIR": observation_dir
+    }):
+      # A surviving observation from one hour ago sets the boundary.
+      self._write_call_observation_file(
+        observation_dir, (now - timedelta(hours=1)).strftime("%Y%m%dT%H%M%S%fZ"),
+        observed_at=(now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        runtime="glimmer", prompt=100, cached=90, output=10,
+      )
+      self._persist_backfill_job(
+        "job-old", now - timedelta(hours=20),
+        usage={"prompt_tokens": 1000, "completion_tokens": 50,
+               "prompt_tokens_details": {"cached_tokens": 900}},
+      )
+      written = server.backfill_call_observations_from_durable_jobs()
+      window = server.token_usage_window()
+    self.assertEqual(written, 1)
+    self.assertEqual(window["jobCount"], 2)
+    self.assertEqual(window["promptTokens"], 1100)
+    self.assertEqual(window["cachedPromptTokens"], 990)
+    self.assertEqual(window["outputTokens"], 60)
+    # Idempotent: the oldest call file is now the backfilled job.
+    self.assertEqual(server.backfill_call_observations_from_durable_jobs(), 0)
+
+  def test_backfill_skips_new_failures_and_usage_less_jobs(self):
+    now = datetime.now(timezone.utc)
+    with tempfile.TemporaryDirectory() as observation_dir, patch.dict(os.environ, {
+      "GPU_HOUSEKEEPER_PYA_DIR": observation_dir
+    }):
+      self._write_call_observation_file(
+        observation_dir, (now - timedelta(hours=1)).strftime("%Y%m%dT%H%M%S%fZ"),
+        observed_at=(now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+      )
+      self._persist_backfill_job(
+        "job-new", now - timedelta(minutes=10),
+        usage={"prompt_tokens": 10, "completion_tokens": 1},
+      )
+      self._persist_backfill_job(
+        "job-failed", now - timedelta(hours=20), status="fail",
+        usage={"prompt_tokens": 10, "completion_tokens": 1},
+      )
+      self._persist_backfill_job("job-no-usage", now - timedelta(hours=20))
+      written = server.backfill_call_observations_from_durable_jobs()
+    self.assertEqual(written, 0)
+
   def test_ollama_generation_metrics_use_output_eval_count_and_duration(self):
     self.assertEqual(
       server.ollama_generation_metrics({"eval_count": 50, "eval_duration": 2_500_000_000}),

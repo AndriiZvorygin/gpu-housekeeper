@@ -321,7 +321,10 @@ def queue_observations(limit: int = METRIC_OBSERVATION_RETENTION) -> List[Dict[s
   return [record for path in paths if (record := read_queue_observation(path))]
 
 
-def write_pya_observation(prefix: str, map_root: str, record: Dict[str, Any], retention: int = 0) -> Path:
+def write_pya_observation(
+  prefix: str, map_root: str, record: Dict[str, Any], retention: int = 0,
+  stamp: Optional[str] = None,
+) -> Path:
   lines = [f"su name {map_root} be json map def"]
   for key, value in record.items():
     if isinstance(value, bool):
@@ -337,7 +340,7 @@ def write_pya_observation(prefix: str, map_root: str, record: Dict[str, Any], re
   lines.extend(["prah", ""])
   root = pya_loading_dir()
   root.mkdir(parents=True, exist_ok=True)
-  stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+  stamp = stamp or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
   path = root / f"{prefix}-{stamp}-{record['observation id']}.pya"
   with path.open("x", encoding="utf-8") as stream:
     stream.write("\n".join(lines))
@@ -1167,6 +1170,106 @@ def record_runtime_call(
       record["prompt tokens per second"] = prompt_count / prompt_time
   write_pya_observation("call", MODEL_CALL_OBSERVATION_ROOT, record, METRIC_OBSERVATION_RETENTION)
   return record
+
+
+def _oldest_call_observation_stamp() -> Optional[datetime]:
+  """Filename stamp of the oldest surviving call observation, or None."""
+  root = pya_loading_dir()
+  try:
+    names = sorted(item.name for item in root.glob("call-*.pya"))
+  except OSError:
+    return None
+  if not names:
+    return None
+  stamp_text = names[0][len("call-"):].split("-", 1)[0]
+  try:
+    return datetime.strptime(stamp_text, "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc)
+  except (ValueError, IndexError):
+    return None
+
+
+def backfill_call_observations_from_durable_jobs() -> int:
+  """Rebuild call observations for durable jobs pruned by the old retention.
+
+  Durable job records keep ``result.usage`` indefinitely; call observations
+  were pruned by count, so usage windows lost history. Write a call
+  observation for every successful durable job whose ``finishedAt`` predates
+  the oldest surviving call observation. Idempotent: once backfilled, the
+  oldest call file is the oldest job, so re-running finds nothing older.
+  """
+  boundary = _oldest_call_observation_stamp()
+  if boundary is None:
+    boundary = datetime.now(timezone.utc)
+  jobs_dir = pya_loading_dir() / "jobs"
+  paths: List[Path] = []
+  for directory in (jobs_dir, jobs_dir / "active"):
+    try:
+      paths.extend(sorted(directory.glob("job-*.pya")))
+    except OSError:
+      continue
+  written = 0
+  for path in paths:
+    try:
+      job = read_durable_job(path)
+    except Exception:
+      continue
+    if not job or normalize_text(job.get("status")).lower() != "success":
+      continue
+    finished_at = _parse_observed_timestamp(job.get("finishedAt"))
+    if finished_at is None or finished_at >= boundary:
+      continue
+    result = job.get("result")
+    usage = result.get("usage") if isinstance(result, dict) else None
+    if not isinstance(usage, dict):
+      continue
+    try:
+      prompt_tokens = max(0, int(usage.get("prompt_tokens") or 0))
+      output_tokens = max(0, int(usage.get("completion_tokens") or 0))
+    except (TypeError, ValueError, OverflowError):
+      continue
+    if prompt_tokens <= 0 and output_tokens <= 0:
+      continue
+    details = usage.get("prompt_tokens_details")
+    cached = 0
+    if isinstance(details, dict):
+      try:
+        cached = max(0, min(prompt_tokens, int(details.get("cached_tokens") or 0)))
+      except (TypeError, ValueError, OverflowError):
+        cached = 0
+    try:
+      seconds = float(job.get("executionSeconds") or 0)
+    except (TypeError, ValueError):
+      seconds = 0.0
+    if not math.isfinite(seconds) or seconds <= 0:
+      continue
+    job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+    record = {
+      "schema version": 1,
+      "observation id": str(uuid.uuid4()),
+      "host id": normalize_text(state.HOST_ID),
+      "runtime name": normalize_text(job.get("runtimeName")).lower(),
+      "model name": normalize_text(job.get("profileName")),
+      "job kind": normalize_text(job_spec.get("kind")).lower(),
+      "execution seconds": seconds,
+      "outcome": "success",
+      "observed timestamp": finished_at.isoformat().replace("+00:00", "Z"),
+      "output tokens": output_tokens,
+      "prompt tokens": prompt_tokens,
+      "cached prompt tokens": cached,
+    }
+    if not record["runtime name"] or not record["model name"] or not record["job kind"]:
+      continue
+    try:
+      write_pya_observation(
+        "call", MODEL_CALL_OBSERVATION_ROOT, record, 0,
+        stamp=finished_at.strftime("%Y%m%dT%H%M%S%fZ"),
+      )
+      written += 1
+    except OSError:
+      continue
+  if written:
+    print(f"[gpu-housekeeper] backfilled {written} call observations from durable job records", flush=True)
+  return written
 
 
 def soft_queue_cap() -> int:
@@ -14735,6 +14838,10 @@ def main() -> None:
             daemon=True
           ).start()
         restored_job_ids = restore_persisted_jobs()
+        try:
+          backfill_call_observations_from_durable_jobs()
+        except Exception as err:
+          print(f"[gpu-housekeeper] call-observation backfill failed: {normalize_text(err)}", flush=True)
         threading.Thread(
           target=ollama_gpu_watchdog_loop,
           args=(state.RUNTIME_REGISTRY,),
