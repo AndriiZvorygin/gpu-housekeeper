@@ -61,3 +61,64 @@ python3 benchmarks/bench.py --scenario glimmer --jobs 3 --out results/glimmer-YY
 
 These are one fleet's numbers on one day. Your models, GPUs and queue state
 will differ; rerun the harness and record your own.
+
+## Stress probes — 2026-12-24 (`benchmarks/stress.py`)
+
+Bounded, public-API-only probes against the live fleet, all with the
+entry queue verified idle first. Run:
+
+```bash
+python3 benchmarks/stress.py embeddings --count 6
+python3 benchmarks/stress.py comfyui --count 3
+python3 benchmarks/stress.py loadbalance --count 6
+```
+
+### `loadbalance` — 6 concurrent `llm-chat` jobs via the `llm` pool
+
+All 6 succeeded, spread across all three hosts:
+
+| Probe | Host | Latency (s) | Route (ms) | Queue (ms) | Runtime (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0 | mriczo | 12.3 | 3,362 | 3,380 | 8,899 |
+| 1 | swac | 15.1 | 4,218 | — | 7,409 |
+| 2 | macstudio | 69.5 | 6,064 | — | 43,354 |
+| 3 | mriczo | 23.5 | 3,342 | 17,004 | 6,526 |
+| 4 | swac | 22.1 | 3,340 | — | 1,659 |
+| 5 | mriczo | 35.2 | 4,081 | 24,436 | 10,716 |
+
+Idle-first routing is visible: once mriczo's single slot was busy, the
+pool forwarded to idle peers (swac, macstudio) instead of queueing
+everything locally. No oversubscription, no failures. macstudio's
+43 s runtime is the slow tail (warm glimmer, large context).
+
+### `embeddings` — 6 concurrent `/v1/embeddings` requests
+
+0 succeeded; all 6 failed cleanly in ~0.02 s with HTTP 502
+(`Ollama ... does not support embeddings. Start it with --embeddings`).
+The handler routes and validates correctly, but no fleet host can
+serve embeddings: mriczo's Ollama was started without `--embeddings`
+and its only model (`bespoke-minicheck:latest`) is completion-only; no
+host has an embedding model installed. Fix is deployment-side: start
+Ollama with `--embeddings` and `ollama pull` an embedding model (for
+example `nomic-embed-text`).
+
+### `comfyui` — 3 concurrent `comfyui-draw` jobs
+
+All 3 rejected at submit (HTTP 503, `no local or peer route is
+executable`): mriczo's ComfyUI lacks `qwen3vl_4b_fp8_scaled.safetensors`
+required by the shipped t2i template (it has
+`qwen3vl_4b_int8_convrot.safetensors` instead); swac has no ComfyUI
+runtime; macstudio's apple0 is reserved by the running llama.cpp.
+Admission correctly refused instead of starting doomed jobs.
+
+Follow-up probes with a full graph using the installed text encoder:
+
+- Without a declared VRAM requirement: admitted, then ComfyUI crashed
+  with `VRAM grow failed` because keep-warm glimmer held the device
+  (336 MB free). Jobs must declare `resourceRequest.vramRequiredMb`.
+- With `vramRequiredMb: 16000`: admission queued the job
+  (`waiting for GPU capacity`) instead of oversubscribing. It stayed
+  queued 7–10 minutes while glimmer stayed warm; probes were
+  cancelled to restore the fleet. End-to-end ComfyUI success on
+  mriczo is unconfirmed until glimmer is discharged or the template
+  is aligned with the installed models.
