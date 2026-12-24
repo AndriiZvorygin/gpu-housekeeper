@@ -2924,6 +2924,43 @@ class KubernetesOllamaRuntimeTests(unittest.TestCase):
     self.assertIn("GPU reserved by ollama", candidate["reason"])
 
 
+  def test_peer_route_glimmer_uses_llama_cpp_reservation_after_fallback(self):
+    snapshot = {
+      "queueDepth": 2,
+      "gpuReservations": [{
+        "runtimeName": "llama.cpp",
+        "status": "running",
+        "deviceId": "apple0",
+        "exclusiveHostGpu": True
+      }],
+      "runtimes": [{
+        "runtimeName": "llama.cpp",
+        "status": "running",
+        "loaded": True,
+        "model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+        "contextLength": 262144,
+        "visionAvailable": True
+      }]
+    }
+    job = {"runtimeName": "glimmer",
+           "profileName": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+           "jobSpec": {"kind": "glimmer-chat",
+                       "payload": {"messages": [{"role": "user", "content": "ok"}],
+                                   "max_tokens": 1}}}
+
+    def fake_peer_request(url, path, payload=None, timeout_ms=None, **kwargs):
+      if path == "/capacity/preview":
+        return {"feasible": True, "decision": "fits"}
+      return snapshot
+
+    with patch.object(server, "peer_request_json", side_effect=fake_peer_request):
+      candidate = server.peer_route_candidate("macstudio", "http://macstudio:18886", job)
+    self.assertTrue(candidate["available"])
+    self.assertEqual(candidate["runtimeName"], "llama.cpp")
+    self.assertEqual(candidate["queueDepth"], 2)
+    self.assertFalse(candidate["immediate"])
+
+
 class HousekeeperAppleSiliconTests(unittest.TestCase):
   def setUp(self):
     self.original_backend = os.environ.get("GPU_HOUSEKEEPER_DEVICE_BACKEND")

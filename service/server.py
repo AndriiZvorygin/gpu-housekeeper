@@ -3495,27 +3495,6 @@ def peer_route_candidate(
   peer_queue_depth = peer_snapshot_queue_depth(snapshot)
   runtime_name = normalize_text(job.get("runtimeName")).lower()
   candidate_job = job
-  reservations = snapshot.get("gpuReservations") if isinstance(snapshot.get("gpuReservations"), list) else []
-  for reservation in reservations:
-    if not isinstance(reservation, dict):
-      continue
-    reserved_runtime = normalize_text(reservation.get("runtimeName")).lower()
-    reservation_status = normalize_text(reservation.get("status")).lower()
-    if (
-      reservation.get("exclusiveHostGpu") is True
-      and reserved_runtime
-      and reserved_runtime != runtime_name
-      and reservation_status != "stopped"
-    ):
-      return {
-        "hostId": peer_host_id,
-        "url": peer_url,
-        "available": False,
-        "reason": (
-          f"peer GPU reserved by {reserved_runtime} runtime ({reservation_status or 'unknown'}); "
-          "other peer runtimes are not eligible"
-        )
-      }
   runtimes = snapshot.get("runtimes") if isinstance(snapshot.get("runtimes"), list) else []
   observed = next((item for item in runtimes if normalize_text(item.get("runtimeName")).lower() == "strata"), None)
   if isinstance(observed, dict):
@@ -3549,6 +3528,30 @@ def peer_route_candidate(
       runtime = next((item for item in runtimes if normalize_text(item.get("runtimeName")).lower() == runtime_name), None)
   if not isinstance(runtime, dict):
     return {"hostId": peer_host_id, "url": peer_url, "available": False, "reason": f"runtime not advertised: {runtime_name}"}
+  # Exclusive-GPU reservations are judged against the resolved runtime, not
+  # the requested one: a Glimmer job served through the peer's llama.cpp
+  # runtime is eligible for that runtime's exclusive reservation.
+  reservations = snapshot.get("gpuReservations") if isinstance(snapshot.get("gpuReservations"), list) else []
+  for reservation in reservations:
+    if not isinstance(reservation, dict):
+      continue
+    reserved_runtime = normalize_text(reservation.get("runtimeName")).lower()
+    reservation_status = normalize_text(reservation.get("status")).lower()
+    if (
+      reservation.get("exclusiveHostGpu") is True
+      and reserved_runtime
+      and reserved_runtime != runtime_name
+      and reservation_status != "stopped"
+    ):
+      return {
+        "hostId": peer_host_id,
+        "url": peer_url,
+        "available": False,
+        "reason": (
+          f"peer GPU reserved by {reserved_runtime} runtime ({reservation_status or 'unknown'}); "
+          "other peer runtimes are not eligible"
+        )
+      }
   if runtime_name in {"glimmer", "llama.cpp", "strata", "qwen4_fast"}:
     try:
       peer_capacity = max(0, int(runtime.get("contextLength") or 0))
