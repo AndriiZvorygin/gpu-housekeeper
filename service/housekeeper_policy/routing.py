@@ -1,5 +1,5 @@
 """Rank viable routes by throughput, priors, capacity and latency."""
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 MIN_ROUTE_THROUGHPUT_SAMPLES = 3
@@ -77,7 +77,8 @@ def _llm_pool_tier(item: Dict[str, Any]) -> int:
 
 def select_llm_pool_candidate(
   candidates: List[Dict[str, Any]],
-  host_id: str
+  host_id: str,
+  max_queue_depth: Optional[int] = None
 ) -> tuple[Any, str]:
   """Choose an eligible generic LLM route by expected completion time.
 
@@ -85,16 +86,27 @@ def select_llm_pool_candidate(
   caller specifically requests an Ollama job, so a warm Ollama model
   cannot win merely because a Glimmer/Qwen4 host is busy or cold. When
   no Glimmer/Qwen4-family host is available the pool defers instead of
-  falling back to Ollama. Within the pool, idle (immediate) hosts beat
-  busy or capacity-waiting ones. When route priorities are configured,
-  the highest-priority idle host wins. Otherwise a warm, idle entry
-  host beats every peer. Glimmer ranks first and Qwen4 destinations as
-  fallback; within a tier, the latency rules decide.
+  falling back to Ollama. A queue-depth cap keeps load spread across
+  the fleet: candidates at or above it are skipped while any candidate
+  is below it, so work forwards to a peer host instead of piling onto
+  one host's queue. When every host is at or above the cap the job
+  still goes to the least-loaded one. Within the pool, idle
+  (immediate) hosts beat busy or capacity-waiting ones. When route
+  priorities are configured, the highest-priority idle host wins.
+  Otherwise a warm, idle entry host beats every peer. Glimmer ranks
+  first and Qwen4 destinations as fallback; within a tier, the latency
+  rules decide.
   """
   available = [item for item in candidates if item.get("available") and _llm_pool_tier(item) < 2]
   if not available:
     return None, "llm-no-compatible-route"
   pool_base = available
+  if max_queue_depth is not None and max_queue_depth > 0:
+    under_cap = [
+      item for item in available if int(item.get("queueDepth") or 0) < max_queue_depth
+    ]
+    if under_cap:
+      pool_base = under_cap
   immediate = [item for item in pool_base if item.get("immediate")]
   if immediate:
     prioritized = [item for item in immediate if int(item.get("routePriority") or 0) > 0]

@@ -838,9 +838,14 @@ def routing_config() -> Dict[str, Any]:
     tokens_per_second = 0
   if not math.isfinite(tokens_per_second) or tokens_per_second <= 0:
     tokens_per_second = 0
+  try:
+    queue_depth_cap = max(0, min(1000, int(fields.get("queue depth cap", 3))))
+  except (TypeError, ValueError):
+    queue_depth_cap = 3
   return {
     "routePriority": priority,
-    "throughputPrior": {"modelName": model, "tokensPerSecond": tokens_per_second}
+    "throughputPrior": {"modelName": model, "tokensPerSecond": tokens_per_second},
+    "maxQueueDepth": queue_depth_cap
   }
 
 
@@ -4406,7 +4411,10 @@ def select_llm_pool_route(
 ) -> Dict[str, Any]:
   candidates = llm_pool_route_candidates(payload, job, runtime_registry, host_id)
   target_host_id = normalize_text(payload.get("targetHostId")).lower()
-  selected, policy = select_llm_pool_candidate(candidates, normalize_text(host_id).lower())
+  selected, policy = select_llm_pool_candidate(
+    candidates, normalize_text(host_id).lower(),
+    max_queue_depth=routing_config()["maxQueueDepth"]
+  )
   if selected is None:
     reasons = [normalize_text(item.get("reason")) for item in candidates if normalize_text(item.get("reason"))]
     return {

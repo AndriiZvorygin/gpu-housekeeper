@@ -10332,6 +10332,34 @@ class HousekeeperGlimmerRuntimeTests(unittest.TestCase):
     # The embedding model must never be probed as a chat route.
     self.assertEqual(probed, ["qwen3.5:27b"])
 
+  def test_routing_config_reads_the_queue_depth_cap(self):
+    fields = {"schema version": 1, "route priority": 300, "queue depth cap": 2}
+    with patch.object(server, "read_pya_observation", return_value=fields):
+      self.assertEqual(server.routing_config()["maxQueueDepth"], 2)
+    with patch.object(server, "read_pya_observation", return_value={"schema version": 1}):
+      self.assertEqual(server.routing_config()["maxQueueDepth"], 3)
+    with patch.object(server, "read_pya_observation", return_value=None):
+      self.assertEqual(server.routing_config()["maxQueueDepth"], 3)
+
+  def test_llm_pool_route_passes_the_queue_depth_cap(self):
+    full_local = {
+      "hostId": "mriczo", "runtimeName": "glimmer", "available": True,
+      "immediate": True, "warm": True, "queueDepth": 3,
+      "estimatedCallSeconds": 3, "estimatedLoadSeconds": 0, "routePriority": 100
+    }
+    fresh_peer = {
+      "hostId": "swac", "runtimeName": "llama.cpp", "available": True,
+      "immediate": True, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 9, "estimatedLoadSeconds": 0, "routePriority": 100
+    }
+    # The local host is faster, so without the cap it would win; with the
+    # cap the route must forward past it to the peer below the cap.
+    with patch.object(server, "llm_pool_route_candidates", return_value=[full_local, fresh_peer]), \
+         patch.object(server, "routing_config", return_value={"maxQueueDepth": 3}):
+      route = server.select_llm_pool_route({}, {"runtimeName": "llm"}, {}, "mriczo")
+    self.assertEqual(route["selected"]["hostId"], "swac")
+    self.assertTrue(route["forwarded"])
+
   def test_llm_pool_does_not_probe_a_stopped_local_runtime_without_start_action(self):
     status = {
       "runtimeName": "glimmer", "runtimeMode": "llama.cpp-openai",

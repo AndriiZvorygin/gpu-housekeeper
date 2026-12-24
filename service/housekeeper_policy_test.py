@@ -424,3 +424,30 @@ class HousekeeperPolicyTests(unittest.TestCase):
     }
     selected, _policy = routing.select_llm_pool_candidate([slow, fast], "mriczo")
     self.assertIs(selected, fast)
+
+  def test_llm_pool_queue_depth_cap_forwards_past_a_full_local_host(self):
+    local = {
+      "hostId": "mriczo", "runtimeName": "glimmer", "available": True, "immediate": True,
+      "warm": True, "queueDepth": 3, "estimatedCallSeconds": 3, "estimatedLoadSeconds": 0
+    }
+    peer = {
+      "hostId": "swac", "runtimeName": "llama.cpp", "available": True, "immediate": True,
+      "warm": True, "queueDepth": 0, "estimatedCallSeconds": 9, "estimatedLoadSeconds": 0
+    }
+    selected, _policy = routing.select_llm_pool_candidate([local, peer], "mriczo", max_queue_depth=3)
+    self.assertIs(selected, peer)
+    # Without a cap the faster local host still wins.
+    selected, _policy = routing.select_llm_pool_candidate([local, peer], "mriczo")
+    self.assertIs(selected, local)
+
+  def test_llm_pool_queue_depth_cap_still_serves_when_all_hosts_are_full(self):
+    local = {
+      "hostId": "mriczo", "runtimeName": "glimmer", "available": True, "immediate": False,
+      "warm": True, "queueDepth": 4, "estimatedCallSeconds": 3, "estimatedLoadSeconds": 0
+    }
+    peer = {
+      "hostId": "swac", "runtimeName": "llama.cpp", "available": True, "immediate": False,
+      "warm": True, "queueDepth": 5, "estimatedCallSeconds": 9, "estimatedLoadSeconds": 0
+    }
+    selected, _policy = routing.select_llm_pool_candidate([local, peer], "mriczo", max_queue_depth=3)
+    self.assertIs(selected, local)
