@@ -10940,7 +10940,11 @@ class ContextCapacityRoutingTests(unittest.TestCase):
                     "contextLength": 262144, "model": "glimmer"}],
       "gpuReservations": [], "queueDepth": 0,
     }
-    candidate = server.peer_route_candidate("swac", "http://swac:18886", job, snapshot_data=snapshot)
+    # The capacity preview is a real peer HTTP call; fleet hostnames do not
+    # resolve in CI, so stub the probe and keep the decision logic under test.
+    with patch.object(server, "peer_request_json",
+                      return_value={"feasible": True, "decision": "fits"}):
+      candidate = server.peer_route_candidate("swac", "http://swac:18886", job, snapshot_data=snapshot)
     self.assertTrue(candidate["available"])
 
 
@@ -10977,6 +10981,8 @@ class ContextCapacitySelectRouteTests(unittest.TestCase):
 
     with patch.object(server, "configured_peers", return_value={"mriczo": "http://mriczo:18886"}), \
          patch.object(server, "peer_route_candidate_quick", side_effect=quick), \
+         patch.object(server, "peer_request_json",
+                      return_value={"feasible": True, "decision": "fits"}), \
          patch.object(server, "parse_nvidia_smi", return_value={"available": True, "devices": []}), \
          patch.object(server, "routing_estimate_snapshot", return_value={
            "loadingEstimates": {}, "loadingObservations": {}, "callEstimates": {}}):
