@@ -45,9 +45,11 @@ no Kubernetes, no changes to your models. Standard-library Python, Apache
   VRAM (model size, context, runtime overhead) fits what the device actually
   reports free — oversubscription is rejected at submit time instead of
   crashing a resident model mid-run.
-- **One queue, best host.** The `llm` pool picks by expected completion time
-  (load time plus call time scaled by queue depth), using measured
-  throughput once a route has three successful samples.
+- **One queue, best host.** The `llm` pool is idle-first across hosts: a
+  configured route priority wins among idle hosts, then a warm idle entry
+  host beats peers, then destinations are tiered Glimmer > Qwen4 family >
+  Ollama with expected-finish time (or measured throughput after three
+  samples) deciding within a tier.
 - **Runtimes managed for you.** The Housekeeper starts, stops and restarts
   registered containers and keeps warm models loaded, so a client never has
   to babysit container state.
@@ -60,15 +62,15 @@ First-class job kinds, all through the same queue and admission path:
 
 | Runtime | Job kinds | Notes |
 | --- | --- | --- |
-| llama.cpp | `llama.cpp-chat` | OpenAI-compatible chat; the `qwen4` family is the author's primary chat pool across hosts |
-| Glimmer | `glimmer-chat` | Muse Glimmer 30B (llama.cpp-openai); used as the `llm` pool's fallback behind qwen4 destinations |
+| llama.cpp | `llama.cpp-chat` | OpenAI-compatible chat; hosts the Qwen4-family and Glimmer chat destinations in the author's fleet |
+| Glimmer | `glimmer-chat` | Muse Glimmer 30B (llama.cpp-openai); first tier of the `llm` pool when no route priority is configured |
 | Strata | `strata-chat` | Qwen4-family serving with context-length management |
 | Ollama | `ollama-generate`, `ollama-chat`, `ollama-ensure-model` | Built-in default; admission calibrated against live VRAM readings |
 | ComfyUI | `comfyui-draw`, `comfyui-say`, `comfyui-hear`, `comfyui-prompt` | Image/audio generation and prompt jobs |
 | Hugging Face | `huggingface-generate` | Built-in default |
 | Katago | `katago-analyze`, `katago-begin`, `katago-discharge`, `katago-restart`, `katago-status` | Go engine management |
 | PyAC VLIW | `vliw-*` | Compiled `.pya` packs, submitted as authenticated uploads |
-| Generic pool | `llm-chat` | Capability-aware pool across eligible chat models; qwen4 destinations first, glimmer as fallback |
+| Generic pool | `llm-chat` | Capability-aware, idle-first pool across eligible chat models (route priority, then warm entry host, then Glimmer > Qwen4 > Ollama tiers) |
 
 The `qwen4` and `llm` model aliases in the DSH plugin
 ([dsh-gpu-housekeeper](https://github.com/AndriiZvorygin/dsh-gpu-housekeeper))
@@ -117,17 +119,53 @@ model ID, and capability set differ:
 
 ## Quick start (single host)
 
-Requirements: Docker with NVIDIA GPU support, and Docker runtime containers
-for the models you want managed.
+Requirements: Docker with NVIDIA GPU support (NVIDIA Container Toolkit),
+plus one chat runtime — Ollama or llama.cpp. The Housekeeper manages the
+runtime containers; you do not need a GPU-aware model server of your own.
+
+### 1. Configure
 
 ```bash
 cp .env.example .env
-# edit .env: set GPU_HOUSEKEEPER_HOST_ID and your llama.cpp / Ollama URLs
-docker compose up -d --build
-docker compose ps        # gpu-housekeeper should become healthy
+# edit .env: set GPU_HOUSEKEEPER_HOST_ID (command/begin.sh derives it
+# from the hostname if left unset) and the runtime URL for your variant.
 ```
 
-Then submit a job with the reference client:
+### 2. Deploy
+
+Use `command/begin.sh` — it is the canonical deploy path. Besides
+`docker compose up --build`, it derives the host IPv6 `/80` from the
+Docker bridge, migrates the Compose network when it drifts, and refuses
+a migration unless the running queue is verifiable and idle.
+
+```bash
+command/begin.sh
+docker compose ps        # gpu-housekeeper should become healthy
+curl -sS http://127.0.0.1:18886/health
+```
+
+`docker compose up -d --build` also works for a first boot, but skips
+the network and queue guards; use `begin.sh` for redeploys.
+
+### 3. Install a model first
+
+The Housekeeper does not download models by default. Install one in
+your runtime before submitting jobs:
+
+- **Ollama only:** `ollama pull qwen3.5:9b` (any chat model works).
+  Set `GPU_HOUSEKEEPER_OLLAMA_DOCKER_NETWORK` to the Docker network
+  your Ollama container is on and `OLLAMA_RUNTIME_URL=http://ollama:11434`.
+- **llama.cpp only:** run a llama.cpp OpenAI-compatible server
+  container (image `ghcr.io/ggml-org/llama.cpp:server-cuda`) with a
+  GGUF mounted, and set the `GPU_HOUSEKEEPER_LLAMACPP_*` values in
+  `.env` (runtime URL, model id, container name, VRAM floor).
+
+To let the Housekeeper fetch models instead, opt in explicitly: set
+`GPU_HOUSEKEEPER_ALLOW_MODEL_PULL=true` and an exact-tag
+`GPU_HOUSEKEEPER_MODEL_ALLOWLIST` (for example `qwen3.5:9b`), then
+submit an `ollama-ensure-model` job. It pulls only allowlisted tags.
+
+### 4. Submit a job
 
 ```bash
 python3 examples/submit_job.py --model my-model.gguf "Say hello in one sentence."
@@ -135,8 +173,8 @@ python3 examples/submit_job.py --model my-model.gguf "Say hello in one sentence.
 
 Or use the OpenAI-compatible endpoints:
 
-- `POST /v1/chat/completions` — models `llm` (generic pool, qwen4 first,
-  glimmer fallback), `qwen4` / `qwen4-<host>` (Strata), `glimmer`, and the
+- `POST /v1/chat/completions` — models `llm` (generic idle-first pool),
+  `qwen4` / `qwen4-<host>` (Qwen4 family), `glimmer`, and the
   local llama.cpp model id when enabled
 - `POST /v1/embeddings`
 - `GET /v1/models` — everything this Housekeeper advertises
@@ -176,7 +214,7 @@ start; everything else has a built-in default. The most useful knobs:
 | Variable | Meaning |
 | --- | --- |
 | `GPU_HOUSEKEEPER_HOST_ID` | This host's id in peer routing and status reports |
-| `GPU_HOUSEKEEPER_PEERS` | Comma-separated peer Housekeeper base URLs |
+| `GPU_HOUSEKEEPER_PEERS` | Semicolon-separated `host=http://...` peer pairs, e.g. `swac=http://swac:18886` |
 | `GPU_HOUSEKEEPER_OPENAI_API_KEY` | Bearer token for `/v1` (empty = `/v1` unauthenticated) |
 | `GPU_HOUSEKEEPER_LLAMACPP_*` | URL, model id, container, VRAM floor for the llama.cpp runtime |
 | `GPU_HOUSEKEEPER_RUNTIME_REGISTRY` | JSON array overriding the default runtime registry |

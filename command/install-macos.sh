@@ -39,6 +39,7 @@ if [[ -f "$SYSTEM_SERVICE_PLIST" ]]; then
 fi
 HOUSEKEEPER_PID_FILE="$INSTALL_DIR/housekeeper.pid"
 HOUSEKEEPER_PORT="${GPU_HOUSEKEEPER_PORT:-18886}"
+HOUSEKEEPER_HOST_ID="${GPU_HOUSEKEEPER_HOST_ID:-macstudio}"
 IDLE_GRACE_SEC="${GPU_HOUSEKEEPER_IDLE_GRACE_SEC:-60}"
 BIND_HOST="${GPU_HOUSEKEEPER_BIND_HOST:-127.0.0.1}"
 STRATA_RUNTIME_URL="${GPU_HOUSEKEEPER_STRATA_RUNTIME_URL:-}"
@@ -105,6 +106,7 @@ SERVICE_UID="$SERVICE_UID" \
 SYSTEM_INSTALL="$SYSTEM_INSTALL" \
 SYSTEM_PLIST_BACKUP="$SYSTEM_PLIST_BACKUP" \
 HOUSEKEEPER_LABEL="$HOUSEKEEPER_LABEL" \
+HOUSEKEEPER_HOST_ID="$HOUSEKEEPER_HOST_ID" \
 BIND_HOST="$BIND_HOST" \
 BIND_PORT="$HOUSEKEEPER_PORT" \
 STRATA_RUNTIME_URL="$STRATA_RUNTIME_URL" \
@@ -142,6 +144,7 @@ home = os.environ["HOME_DIR"]
 housekeeper_label = os.environ["HOUSEKEEPER_LABEL"]
 bind_host = os.environ["BIND_HOST"]
 bind_port = os.environ["BIND_PORT"]
+host_id = os.environ.get("HOUSEKEEPER_HOST_ID", "macstudio").strip() or "macstudio"
 state_dir = os.environ["STATE_DIR"]
 log_dir = os.environ["LOG_DIR"]
 server_path = os.environ["SERVER_PATH"]
@@ -273,12 +276,12 @@ housekeeper = {
     "ProgramArguments": [
         "/usr/bin/python3", server_path,
         "--host", bind_host, "--also-host", "127.0.0.1",
-        "--port", bind_port, "--host-id", "macstudio"
+        "--port", bind_port, "--host-id", host_id
     ],
     "RunAtLoad": True,
     "KeepAlive": True,
     "EnvironmentVariables": {
-        "GPU_HOUSEKEEPER_HOST_ID": "macstudio",
+        "GPU_HOUSEKEEPER_HOST_ID": host_id,
         "GPU_HOUSEKEEPER_DEVICE_BACKEND": "apple-unified",
         "GPU_HOUSEKEEPER_RUNTIME_REGISTRY": json.dumps(registry, separators=(",", ":")),
         "GPU_HOUSEKEEPER_STRATA_MODEL_ALIASES": os.environ.get("GPU_HOUSEKEEPER_STRATA_MODEL_ALIASES", ""),
@@ -430,7 +433,7 @@ fi
 echo "Native Ollama and Pyash GPU Housekeeper are running."
 echo "Ollama is started and supervised by the Housekeeper process."
 echo "Ollama API: loopback only at http://127.0.0.1:11434"
-echo "Housekeeper peer: $HOUSEKEEPER_URL; host id macstudio"
+echo "Housekeeper peer: $HOUSEKEEPER_URL; host id $HOUSEKEEPER_HOST_ID"
 echo "Model pulls require explicit queued provisioning and host capacity checks."
 if [[ -n "$STRATA_RUNTIME_URL" ]]; then
   echo "Strata API: $STRATA_RUNTIME_URL; Housekeeper runtime registered on apple0"

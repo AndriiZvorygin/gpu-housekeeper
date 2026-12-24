@@ -21,9 +21,11 @@ curl http://<housekeeper>:18886/v1/chat/completions \
   }'
 ```
 
-- **Model `llm` is the default choice.** It picks the best available
-  chat model (qwen4 destinations first, glimmer as fallback) by expected
-  completion time. Do not pick a specific model unless you have a reason.
+- **Model `llm` is the default choice.** It picks an eligible chat
+  model idle-first: a configured route priority wins among idle hosts,
+  then a warm idle entry host beats peers, then destinations are tiered
+  Glimmer > Qwen4 family > Ollama with expected-finish time deciding
+  within a tier. Do not pick a specific model unless you have a reason.
 - **Model `qwen4`** routes to the Qwen4 family (Strata). `qwen4-<host>`
   pins one host (for example `qwen4-swac`).
 - **Model `glimmer`** routes to the Glimmer 30B runtime.

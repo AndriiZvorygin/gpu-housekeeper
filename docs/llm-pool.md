@@ -8,8 +8,9 @@ an Ollama host running that 9B model.
 
 The `llm` pool is a different route, not a different Ollama model:
 each request is picked up by the best eligible managed chat model
-across the fleet — Qwen4 destinations first, Glimmer as fallback —
-with capability and context filtering. Switching means changing the
+across the fleet — idle-first, with capability and context filtering
+(route-priority idle hosts first, then warm idle entry host, then
+Glimmer > Qwen4 > Ollama tiers). Switching means changing the
 call shape, not just the model string.
 
 ## Why changing the model name alone does not work
@@ -24,7 +25,7 @@ endpoint or the raw job API below.
 ## Option A: OpenAI-compatible chat endpoint (recommended)
 
 ```bash
-curl http://mriczo:18886/v1/chat/completions \
+curl http://<housekeeper-host>:18886/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "llm",
@@ -38,7 +39,7 @@ curl http://mriczo:18886/v1/chat/completions \
 import httpx
 
 resp = httpx.post(
-    "http://mriczo:18886/v1/chat/completions",
+    "http://<housekeeper-host>:18886/v1/chat/completions",
     json={
         "model": "llm",
         "messages": [{"role": "user", "content": "Reply with one short sentence."}],
@@ -53,7 +54,7 @@ print(resp.json()["choices"][0]["message"]["content"])
 This is the OpenAI shape: a `messages` array, not Ollama's
 `prompt`/`options`. Use `http://<housekeeper-host>:18886` for
 whichever Housekeeper the caller can reach on a trusted network
-(mriczo is the usual entry point). Verify reachability with
+(your entry Housekeeper). Verify reachability with
 `GET /v1/models`, which lists `llm` and `glimmer`.
 
 ## Option B: raw job API
@@ -78,7 +79,8 @@ published to the internet.
 - **Model varies per request.** `llm` is capability- and
   context-filtered: image input, tool calls, and large contexts only
   route to destinations that support them, and the choice follows
-  expected completion time. Pin `"model": "glimmer"` only if you
+  idle-first routing (route priority, then warm idle entry host, then
+  Glimmer > Qwen4 > Ollama tiers). Pin `"model": "glimmer"` only if you
   specifically need Glimmer.
 - **Requests queue.** Admission, VRAM checks, and runtime switching
   (Qwen4 ↔ Glimmer on a shared GPU) happen inside the Housekeeper, so

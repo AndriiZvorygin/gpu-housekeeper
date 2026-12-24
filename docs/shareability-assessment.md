@@ -234,3 +234,62 @@ than Ollama-plus-scripts: admission, queueing, and residency are
 solved. The work to make it shareable is mostly editorial (P0) plus
 one small operator client and optional auth (P1) — no engine changes
 are required to reach "hand the repo link to someone".
+
+## Fresh verification (2026-12-24, independent re-check)
+
+Re-verified against the current tree and live fleet; prior claims
+hold, with these corrections and additions:
+
+- **Tests:** 536 pass (`python3 -m unittest discover -s service -p
+  '*_test.py'`, 20s), up from the 534 recorded above. `server.py`
+  is 13,631 lines; policy package is factored out as described.
+- **Live fleet:** `./housekeeper status` shows mriczo, SWAC and
+  Mac Studio all `ready`/`accepting jobs`, queues idle — the
+  deployment the docs describe is the one running.
+- **Routing description needs three regimes, not a relabel.**
+  `service/housekeeper_policy/routing.py` (`select_llm_pool_candidate`)
+  is: (1) idle-immediate hosts with `routePriority > 0` win by
+  priority; (2) otherwise a warm idle entry host wins; (3) otherwise
+  tier order is Glimmer (0) > Qwen4 family (1) > Ollama (2), then
+  expected-finish latency within a tier. The docs' "qwen4 first,
+  glimmer fallback" is inverted against the tier code (though
+  priority configuration can make Qwen4 win in practice), and
+  "expected completion time" describes only regime (3).
+- **Peer separator confirmed:** `command/begin.sh` exits on `,`
+  and requires `host=http://...` pairs separated by `;`; README and
+  `.env.example` still say comma-separated.
+- **Auth confirmed:** bearer checks exist only in `/v1` handlers;
+  `POST /submit` and the control routes have none.
+- **Open-weights onboarding gap (new):** model pulling is off by
+  default and requires both `GPU_HOUSEKEEPER_ALLOW_MODEL_PULL=true`
+  and an exact-tag allowlist (`service/server.py`, pull gate), and
+  `.env.example` points Ollama at the fleet-only Docker network
+  `hmas_default`. A new user must pre-install models in Ollama /
+  llama.cpp themselves; the housekeeper will not fetch an open
+  weight for them out of the box. This is the single biggest
+  friction for "easier access to open weights" and should get a
+  documented, opt-in first-run path (e.g. `ollama-ensure-model`
+  with a worked example) rather than relying on the default-off
+  gate.
+- **README quick start understates the real deploy path.**
+  `docker compose up -d --build` is shown, but `command/begin.sh`
+  also derives the host IPv6 `/80` from the Docker bridge, migrates
+  the Compose network when it drifts, and refuses migration unless
+  the running queue is verifiable/idle. The quick start should say
+  which path is canonical and why.
+- **DSH plugin location:** the `dsh-plugin-gpu-housekeeper/`
+  directory in the parent Pyash checkout is empty except
+  `node_modules/`; the plugin source lives in its own repo
+  (`dsh-gpu-housekeeper`). The README link is the only pointer —
+  fine, but the parent checkout should not imply a vendored copy.
+- Still true: no git tags, no CI, `.env`/`service/state/`
+  gitignored, `docker.sock` mounted (root-equivalent), `command/subagent.py`
+  present and stdlib-only, fleet hostnames absent from core code
+  (only installers/comments/benchmarks).
+
+**Updated P0 for open-weights sharing:** (1) describe the three
+routing regimes accurately; (2) fix the `PEERS` separator; (3)
+add single-host Ollama-only and llama.cpp-only quick starts that
+state which models must be pre-installed and how to opt into
+housekeeper-mediated pulls; (4) canonicalize the deploy path
+(`begin.sh` vs `docker compose up`).
