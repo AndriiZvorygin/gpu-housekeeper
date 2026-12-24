@@ -29,11 +29,11 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 import kubernetes_runtime
 import pyac_wire
@@ -692,6 +692,114 @@ def model_call_estimates(observations: Optional[List[Dict[str, Any]]] = None) ->
   return sorted(estimates, key=lambda item: (item["runtimeName"], item["modelName"], item["jobKind"]))
 
 
+def _parse_observed_timestamp(value: Any) -> Optional[datetime]:
+  text = normalize_text(value)
+  if not text:
+    return None
+  try:
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+  except ValueError:
+    return None
+  if parsed.tzinfo is None:
+    parsed = parsed.replace(tzinfo=timezone.utc)
+  return parsed
+
+
+def _nonnegative_token_count(value: Any) -> int:
+  try:
+    return max(0, int(value))
+  except (TypeError, ValueError, OverflowError):
+    return 0
+
+
+def token_usage_window(
+  observations: Optional[List[Dict[str, Any]]] = None, window_hours: float = 24
+) -> Dict[str, Any]:
+  """Rolling token totals for successful calls, from persisted call observations.
+
+  Output tokens prefer the raw ``output tokens`` field written by
+  ``record_runtime_call``; observations persisted before that field existed
+  only carry the timing-gated ``generation output tokens`` and are summed
+  from that instead. Records without a parseable timestamp, outside the
+  window, or with a non-success outcome are excluded.
+  """
+  records = observations if isinstance(observations, list) else runtime_call_observations()
+  try:
+    hours = float(window_hours)
+  except (TypeError, ValueError):
+    hours = 24.0
+  if not math.isfinite(hours):
+    hours = 24.0
+  hours = min(24 * 365, max(0.0, hours))
+  end = datetime.now(timezone.utc)
+  start = end - timedelta(hours=hours)
+  job_count = 0
+  prompt_tokens = 0
+  cached_prompt_tokens = 0
+  output_tokens = 0
+  by_runtime: Dict[str, Dict[str, int]] = {}
+  by_model: Dict[tuple, Dict[str, int]] = {}
+  for record in records:
+    if normalize_text(record.get("outcome")).lower() != "success":
+      continue
+    observed_at = _parse_observed_timestamp(record.get("observed timestamp"))
+    if observed_at is None or observed_at < start or observed_at > end:
+      continue
+    prompt = _nonnegative_token_count(record.get("prompt tokens"))
+    cached = min(prompt, _nonnegative_token_count(record.get("cached prompt tokens")))
+    output = _nonnegative_token_count(record.get("output tokens")) or _nonnegative_token_count(
+      record.get("generation output tokens")
+    )
+    job_count += 1
+    prompt_tokens += prompt
+    cached_prompt_tokens += cached
+    output_tokens += output
+    runtime_name = normalize_text(record.get("runtime name")).lower()
+    if runtime_name:
+      bucket = by_runtime.setdefault(runtime_name, {
+        "runtimeName": runtime_name, "jobCount": 0,
+        "promptTokens": 0, "cachedPromptTokens": 0, "outputTokens": 0
+      })
+      bucket["jobCount"] += 1
+      bucket["promptTokens"] += prompt
+      bucket["cachedPromptTokens"] += cached
+      bucket["outputTokens"] += output
+    model_name = normalize_text(record.get("model name"))
+    if model_name:
+      key = (runtime_name, model_name)
+      bucket = by_model.setdefault(key, {
+        "runtimeName": runtime_name, "modelName": model_name, "jobCount": 0,
+        "promptTokens": 0, "cachedPromptTokens": 0, "outputTokens": 0
+      })
+      bucket["jobCount"] += 1
+      bucket["promptTokens"] += prompt
+      bucket["cachedPromptTokens"] += cached
+      bucket["outputTokens"] += output
+  def with_total(bucket: Dict[str, Any]) -> Dict[str, Any]:
+    bucket["totalTokens"] = bucket["promptTokens"] + bucket["outputTokens"]
+    return bucket
+  return {
+    "windowHours": hours,
+    "windowStart": start.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+    "windowEnd": end.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+    "basis": "successful calls only",
+    "jobCount": job_count,
+    "promptTokens": prompt_tokens,
+    "cachedPromptTokens": cached_prompt_tokens,
+    "cachedPromptShare": cached_prompt_tokens / prompt_tokens if prompt_tokens else None,
+    "outputTokens": output_tokens,
+    "totalTokens": prompt_tokens + output_tokens,
+    "byRuntime": sorted(
+      (with_total(bucket) for bucket in by_runtime.values()),
+      key=lambda item: (-item["totalTokens"], item["runtimeName"])
+    ),
+    "byModel": sorted(
+      (with_total(bucket) for bucket in by_model.values()),
+      key=lambda item: (-item["totalTokens"], item["runtimeName"], item["modelName"])
+    )
+  }
+
+
 def model_call_estimate(
   runtime_name: str,
   model_name: str,
@@ -960,9 +1068,16 @@ def record_runtime_call(
   }
   try:
     token_count = int(output_tokens)
+  except (TypeError, ValueError, OverflowError):
+    token_count = 0
+  try:
     generation_time = float(generation_seconds)
   except (TypeError, ValueError, OverflowError):
-    token_count, generation_time = 0, 0
+    generation_time = 0.0
+  # Accounting is independent of the decode-rate sanity gate below: a call
+  # whose backend reported no usable generation timing still generated tokens.
+  if token_count > 0:
+    record["output tokens"] = token_count
   if valid_decode_sample(token_count, generation_time):
     record["generation output tokens"] = token_count
     record["generation seconds"] = generation_time
@@ -1713,6 +1828,19 @@ _RECENT_OFFLOADS: List[Dict[str, Any]] = []
 def record_commandcode_offload(job: Dict[str, Any], model: Optional[str], status: str) -> None:
   with _LOCK:
     _RECENT_OFFLOADS.append({
+      "jobId": normalize_text(job.get("remoteJobId")),
+      "model": model or "",
+      "status": status,
+      "seconds": job.get("executionSeconds"),
+      "finishedAt": job.get("finishedAt") or utc_now_iso(),
+    })
+    del _RECENT_OFFLOADS[:-10]
+
+
+def record_codex_offload(job: Dict[str, Any], model: Optional[str], status: str) -> None:
+  with _LOCK:
+    _RECENT_OFFLOADS.append({
+      "provider": "codex",
       "jobId": normalize_text(job.get("remoteJobId")),
       "model": model or "",
       "status": status,
@@ -4257,6 +4385,131 @@ def latency_guideline_preflight_rehome(remote_job_id: str, job: Dict[str, Any]) 
   return pending and try_rehome_job(remote_job_id, job)
 
 
+# External overflow sweeper: llm-pool chat jobs at high/xhigh reasoning effort
+# that stay queued past the guideline (default 120s) go to the Codex backend
+# instead of waiting for a GPU. The sweep flags the job and sets its rehome
+# event; the worker's RehomeRequestedError handler rewrites it to the
+# codex-overflow runtime and re-dispatches through the non-GPU gate path.
+# Low/medium-effort jobs stay local (or CommandCode at submission); a
+# targetHostId pin always wins.
+CODEX_OVERFLOW_RUNTIMES = {"strata", "glimmer", "llama.cpp", "qwen4_fast", "llm"}
+CODEX_OVERFLOW_EFFORTS = {"high", "xhigh"}
+
+
+def job_reasoning_effort(job: Dict[str, Any]) -> str:
+  spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  payload = spec.get("payload") if isinstance(spec.get("payload"), dict) else {}
+  return normalize_text(payload.get("reasoning_effort") or payload.get("reasoningEffort")).lower()
+
+
+def external_overflow_eligible_jobs(now: Optional[float] = None) -> List[Dict[str, Any]]:
+  """Queued high/xhigh chat jobs past the external-overflow queue-wait guideline."""
+  threshold = external_overflow_queue_wait_seconds()
+  if threshold <= 0 or not codex_auth_available():
+    return []
+  current = time.time() if now is None else now
+  eligible: List[Dict[str, Any]] = []
+  with _LOCK:
+    for job in _JOBS.values():
+      remote_job_id = normalize_text(job.get("remoteJobId"))
+      if not remote_job_id:
+        continue
+      if normalize_text(job.get("status")).lower() != "queued":
+        continue
+      if bool(job.get("forwarded", False)) or bool(job.get("externalOverflowed", False)):
+        continue
+      if normalize_text(job.get("targetHostId")):
+        continue
+      if normalize_text(job.get("runtimeName")).lower() not in CODEX_OVERFLOW_RUNTIMES \
+          and not is_logical_llm_pool_job(job):
+        continue
+      spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+      if not isinstance(spec.get("payload"), dict) or not isinstance(spec["payload"].get("messages"), list):
+        continue
+      if job_reasoning_effort(job) not in CODEX_OVERFLOW_EFFORTS:
+        continue
+      event = _JOB_REHOME_EVENTS.get(remote_job_id)
+      if event is not None and event.is_set():
+        continue
+      if job_queue_wait_seconds(job, current) <= threshold:
+        continue
+      eligible.append(dict(job))
+  return eligible
+
+
+def request_external_overflow(job: Dict[str, Any]) -> bool:
+  """Flag a queued job for Codex overflow and wake its worker via the rehome event."""
+  remote_job_id = normalize_text(job.get("remoteJobId"))
+  if not remote_job_id:
+    return False
+  with _LOCK:
+    current = _JOBS.get(remote_job_id)
+    if not current:
+      return False
+    if normalize_text(current.get("status")).lower() != "queued" \
+        or bool(current.get("forwarded", False)) or bool(current.get("externalOverflowed", False)):
+      return False
+    event = _JOB_REHOME_EVENTS.get(remote_job_id)
+    if event is not None and event.is_set():
+      return False
+    if event is None:
+      event = threading.Event()
+      _JOB_REHOME_EVENTS[remote_job_id] = event
+    current["externalOverflow"] = True
+  event.set()
+  return True
+
+
+def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Dict[str, Any]]) -> bool:
+  """Rewrite a flagged queued job to the codex-overflow runtime and run it there.
+
+  Returns True when the job was taken over; the caller (the worker's gate
+  handler) then returns instead of waiting for GPU capacity. The job record
+  stays under the same remote id so in-flight clients keep waiting on it.
+  """
+  with _LOCK:
+    current = _JOBS.get(remote_job_id)
+    if not current or not bool(current.get("externalOverflow")):
+      return False
+    if normalize_text(current.get("status")).lower() != "queued" or bool(current.get("forwarded", False)):
+      current.pop("externalOverflow", None)
+      event = _JOB_REHOME_EVENTS.get(remote_job_id)
+      if event is not None:
+        event.clear()
+      return False
+    current.pop("externalOverflow", None)
+    current["externalOverflowed"] = True
+    current["runtimeName"] = "codex-overflow"
+    current["deviceId"] = "codex-overflow"
+    spec = current.get("jobSpec") if isinstance(current.get("jobSpec"), dict) else {}
+    current["jobSpec"] = {**spec, "kind": "codex-overflow-chat"}
+    current["message"] = (
+      f"overflowed to Codex (gpt-6-luna xhigh) after exceeding the "
+      f"{external_overflow_queue_wait_seconds():.0f}s queue-wait guideline"
+    )
+    event = _JOB_REHOME_EVENTS.get(remote_job_id)
+    if event is not None:
+      event.clear()
+    try:
+      persist_durable_job(current)
+    except Exception as persist_error:
+      print(f"[gpu-housekeeper] could not persist overflowed job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
+  print(
+    f"[gpu-housekeeper] overflowed queued job {remote_job_id} to Codex gpt-6-luna xhigh "
+    f"(external overflow)", flush=True
+  )
+  execute_registered_job(remote_job_id, runtime_registry)
+  return True
+
+
+def external_overflow_sweep_once() -> List[str]:
+  flagged: List[str] = []
+  for job in external_overflow_eligible_jobs():
+    if request_external_overflow(job):
+      flagged.append(normalize_text(job.get("remoteJobId")))
+  return flagged
+
+
 def prune_latency_guideline_state() -> None:
   """Drop rehome state for jobs that are gone, finished, or already forwarded."""
   with _LOCK:
@@ -4284,6 +4537,10 @@ def latency_guideline_loop() -> None:
       latency_guideline_sweep_once()
     except Exception as err:
       print(f"[gpu-housekeeper] latency guideline sweep failed: {normalize_text(err)}", flush=True)
+    try:
+      external_overflow_sweep_once()
+    except Exception as err:
+      print(f"[gpu-housekeeper] external overflow sweep failed: {normalize_text(err)}", flush=True)
 
 
 def llm_pool_job_requirements(job: Dict[str, Any]) -> tuple[List[str], int, str]:
@@ -5005,7 +5262,8 @@ def make_snapshot(host_id: str) -> Dict[str, Any]:
       ],
       "qwen4HostAliases": qwen4_host_alias_report()
     },
-    "routingMetrics": routing_metrics()
+    "routingMetrics": routing_metrics(),
+    "tokenUsage24h": token_usage_window()
   }
 
 
@@ -11353,6 +11611,278 @@ def execute_commandcode_job(
   raise RuntimeError("all commandcode models failed: " + "; ".join(errors))
 
 
+# Codex external overflow: llm-pool jobs at high/xhigh reasoning effort that
+# stay queued past the guideline go to gpt-6-luna on the ChatGPT Codex backend
+# (chatgpt.com/backend-api/codex/responses), not CommandCode. This mirrors the
+# wire shape DSH's pi-ai openai-codex provider uses, but talks to it directly:
+# a Bearer access token from ~/.codex/auth.json (the Codex CLI login), read
+# fresh on every call because the CLI/DSH refresh it, with a refresh_token
+# grant against auth.openai.com on 401. The OpenAI provider has tiers and
+# reasoning effort; overflow always uses the low tier (service_tier "flex" —
+# "priority" is the fast tier and uses twice the tokens) and effort xhigh.
+DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api"
+DEFAULT_CODEX_AUTH_FILE = "~/.codex/auth.json"
+DEFAULT_CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
+DEFAULT_CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+DEFAULT_CODEX_MODEL = "gpt-6-luna"
+DEFAULT_CODEX_EFFORT = "xhigh"
+DEFAULT_CODEX_SERVICE_TIER = "flex"
+DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS = 120.0
+
+
+def external_overflow_queue_wait_seconds() -> float:
+  raw = os.environ.get(
+    "GPU_HOUSEKEEPER_QUEUE_WAIT_EXTERNAL_OVERFLOW_SEC",
+    str(DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS),
+  )
+  try:
+    return max(0.0, float(raw))
+  except (TypeError, ValueError):
+    return DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS
+
+
+def codex_overflow_config() -> Dict[str, Any]:
+  try:
+    timeout = max(5, int(os.environ.get("GPU_HOUSEKEEPER_CODEX_TIMEOUT_SEC", "600")))
+  except (TypeError, ValueError):
+    timeout = 600
+  return {
+    "baseUrl": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_BASE_URL")) or DEFAULT_CODEX_BASE_URL,
+    "authFile": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_AUTH_FILE")) or DEFAULT_CODEX_AUTH_FILE,
+    "tokenUrl": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_TOKEN_URL")) or DEFAULT_CODEX_TOKEN_URL,
+    "clientId": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_CLIENT_ID")) or DEFAULT_CODEX_CLIENT_ID,
+    "model": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_MODEL")) or DEFAULT_CODEX_MODEL,
+    "effort": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_EFFORT")).lower() or DEFAULT_CODEX_EFFORT,
+    "serviceTier": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_SERVICE_TIER", DEFAULT_CODEX_SERVICE_TIER)),
+    "timeoutSec": timeout,
+  }
+
+
+def read_codex_auth_file(path: Optional[str] = None) -> Dict[str, Any]:
+  """Fresh read of the Codex CLI auth file; {} on any read/parse problem."""
+  try:
+    with open(os.path.expanduser(path or codex_overflow_config()["authFile"]), encoding="utf-8") as handle:
+      data = json.load(handle)
+  except (OSError, ValueError):
+    return {}
+  return data if isinstance(data, dict) else {}
+
+
+def _jwt_claim_account_id(token: str) -> str:
+  try:
+    import base64
+    payload = token.split(".")[1]
+    payload += "=" * (-len(payload) % 4)
+    claims = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8"))
+    return normalize_text((claims.get("https://api.openai.com/auth") or {}).get("chatgpt_account_id"))
+  except Exception:
+    return ""
+
+
+def codex_credentials() -> Dict[str, str]:
+  """Current Codex bearer credentials, read fresh from the auth file."""
+  tokens = read_codex_auth_file().get("tokens")
+  if not isinstance(tokens, dict):
+    return {}
+  access_token = normalize_text(tokens.get("access_token"))
+  return {
+    "accessToken": access_token,
+    "refreshToken": normalize_text(tokens.get("refresh_token")),
+    "accountId": normalize_text(tokens.get("account_id")) or _jwt_claim_account_id(access_token),
+  }
+
+
+def codex_auth_available() -> bool:
+  return bool(codex_credentials().get("accessToken"))
+
+
+def _persist_refreshed_codex_tokens(new_tokens: Dict[str, str]) -> None:
+  """Best-effort write-back of refreshed tokens to the auth file."""
+  config = codex_overflow_config()
+  path = os.path.expanduser(config["authFile"])
+  try:
+    current = read_codex_auth_file(path)
+    tokens = current.get("tokens") if isinstance(current.get("tokens"), dict) else {}
+    tokens.update({key: value for key, value in new_tokens.items() if value})
+    current["tokens"] = tokens
+    current["last_refresh"] = utc_now_iso()
+    directory = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".auth-", suffix=".tmp")
+    try:
+      with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(current, handle, indent=2)
+        handle.write("\n")
+      os.replace(tmp_path, path)
+    except Exception:
+      try:
+        os.unlink(tmp_path)
+      except OSError:
+        pass
+      raise
+  except Exception as err:
+    print(f"[gpu-housekeeper] could not persist refreshed Codex tokens: {normalize_text(err)}", flush=True)
+
+
+def refresh_codex_credentials() -> Dict[str, str]:
+  """Exchange the stored refresh_token for a fresh access_token."""
+  config = codex_overflow_config()
+  credentials = codex_credentials()
+  if not credentials.get("refreshToken"):
+    raise RuntimeError("no Codex refresh token available")
+  body = urlencode({
+    "grant_type": "refresh_token",
+    "refresh_token": credentials["refreshToken"],
+    "client_id": config["clientId"],
+  }).encode("utf-8")
+  req = Request(
+    config["tokenUrl"], data=body,
+    headers={"Content-Type": "application/x-www-form-urlencoded"},
+    method="POST",
+  )
+  with urlopen(req, timeout=30) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+  access_token = normalize_text(data.get("access_token"))
+  if not access_token:
+    raise RuntimeError("Codex token refresh returned no access token")
+  new_tokens = {"access_token": access_token}
+  if normalize_text(data.get("refresh_token")):
+    new_tokens["refresh_token"] = normalize_text(data["refresh_token"])
+  _persist_refreshed_codex_tokens(new_tokens)
+  return {**credentials, "accessToken": access_token,
+          "refreshToken": new_tokens.get("refresh_token") or credentials["refreshToken"]}
+
+
+def codex_responses_input(messages: List[Any]) -> List[Dict[str, Any]]:
+  """Convert chat messages to Responses API input items."""
+  input_items: List[Dict[str, Any]] = []
+  for message in messages:
+    if not isinstance(message, dict):
+      continue
+    role = normalize_text(message.get("role")).lower()
+    if role not in {"system", "developer", "user", "assistant"}:
+      continue
+    content = message.get("content")
+    if isinstance(content, str):
+      input_items.append({"role": role, "content": content})
+    elif isinstance(content, list):
+      parts: List[Dict[str, Any]] = []
+      for part in content:
+        if isinstance(part, str):
+          parts.append({"type": "input_text" if role != "assistant" else "output_text", "text": part})
+        elif isinstance(part, dict):
+          part_type = normalize_text(part.get("type")).lower()
+          text = normalize_text(part.get("text") or part.get("content"))
+          if part_type in {"text", "input_text", "output_text"} and text:
+            parts.append({"type": "output_text" if role == "assistant" else "input_text", "text": text})
+          elif part_type in {"image_url", "input_image"} and normalize_text(part.get("image_url") or part.get("imageUrl")):
+            parts.append({"type": "input_image", "image_url": normalize_text(part.get("image_url") or part.get("imageUrl"))})
+      if parts:
+        input_items.append({"role": role, "content": parts})
+  return input_items
+
+
+def parse_codex_responses_text(data: Dict[str, Any]) -> str:
+  texts: List[str] = []
+  for item in data.get("output") or []:
+    if not isinstance(item, dict) or normalize_text(item.get("type")).lower() != "message":
+      continue
+    for part in item.get("content") or []:
+      if isinstance(part, dict) and normalize_text(part.get("type")).lower() == "output_text":
+        text = normalize_text(part.get("text"))
+        if text:
+          texts.append(text)
+  return "".join(texts)
+
+
+def execute_codex_overflow_job(
+  job: Dict[str, Any],
+  runtime_registry: Dict[str, Dict[str, Any]],
+  cancel_event=None
+) -> Dict[str, Any]:
+  """Chat completion via the ChatGPT Codex backend (gpt-6-luna, xhigh, low tier)."""
+  config = codex_overflow_config()
+  credentials = codex_credentials()
+  if not credentials.get("accessToken"):
+    raise RuntimeError("codex overflow is not configured (no Codex access token)")
+  payload = job.get("jobSpec", {}).get("payload", {}) if isinstance(job.get("jobSpec"), dict) else {}
+  messages = payload.get("messages") if isinstance(payload, dict) else None
+  if not isinstance(messages, list) or not messages:
+    raise RuntimeError("codex overflow requires a messages payload")
+  try:
+    requested = int(payload.get("max_tokens") or payload.get("max_completion_tokens") or 1024)
+  except (TypeError, ValueError):
+    requested = 1024
+  request: Dict[str, Any] = {
+    "model": config["model"],
+    "store": False,
+    "stream": False,
+    "input": codex_responses_input(messages),
+    "reasoning": {"effort": config["effort"], "summary": "auto"},
+    "max_output_tokens": max(requested, 256),
+  }
+  if config["serviceTier"]:
+    request["service_tier"] = config["serviceTier"]
+  if isinstance(payload.get("temperature"), (int, float)):
+    request["temperature"] = payload["temperature"]
+  started = time.monotonic()
+  last_error = "codex request failed"
+  for attempt in range(2):
+    if cancel_event is not None and cancel_event.is_set():
+      raise CancelledJobError("job cancelled before codex overflow execution")
+    headers = {
+      "Authorization": f"Bearer {credentials['accessToken']}",
+      "Content-Type": "application/json",
+    }
+    if credentials.get("accountId"):
+      headers["chatgpt-account-id"] = credentials["accountId"]
+    body = json.dumps(request, ensure_ascii=False).encode("utf-8")
+    req = Request(
+      config["baseUrl"].rstrip("/") + "/codex/responses",
+      data=body, headers=headers, method="POST",
+    )
+    try:
+      with urlopen(req, timeout=config["timeoutSec"]) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+      text = parse_codex_responses_text(data)
+      if not text:
+        raise RuntimeError("empty output from Codex backend")
+      usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+      result = {
+        "id": data.get("id"),
+        "object": "chat.completion",
+        "model": data.get("model") or config["model"],
+        "choices": [{
+          "index": 0,
+          "message": {"role": "assistant", "content": text},
+          "finish_reason": "stop",
+        }],
+        "usage": {
+          "prompt_tokens": usage.get("input_tokens"),
+          "completion_tokens": usage.get("output_tokens"),
+          "total_tokens": usage.get("total_tokens"),
+        },
+        "codexModel": config["model"],
+        "codexOverflow": True,
+      }
+      record_codex_offload({**job, "executionSeconds": round(time.monotonic() - started, 3)}, config["model"], "success")
+      return result
+    except HTTPError as err:
+      if err.code == 401 and attempt == 0:
+        try:
+          credentials = refresh_codex_credentials()
+          continue
+        except Exception as refresh_err:
+          last_error = f"Codex token refresh failed: {normalize_text(refresh_err)}"
+          break
+      last_error = normalize_text(getattr(err, "reason", err)) or "codex request failed"
+      break
+    except (URLError, json.JSONDecodeError, RuntimeError) as err:
+      last_error = normalize_text(getattr(err, "reason", err)) or "codex request failed"
+      break
+  record_codex_offload({**job, "executionSeconds": round(time.monotonic() - started, 3)}, "", "fail")
+  raise RuntimeError(last_error)
+
+
 def execute_llama_cpp_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
   job_spec = job.get("jobSpec")
   if not isinstance(job_spec, dict) or normalize_text(job_spec.get("kind")).lower() != "llama.cpp-chat":
@@ -12032,6 +12562,8 @@ def execute_job(
   job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
   if runtime_name == "commandcode":
     return execute_commandcode_job(job, runtime_registry, cancel_event=cancel_event)
+  if runtime_name == "codex-overflow":
+    return execute_codex_overflow_job(job, runtime_registry, cancel_event=cancel_event)
   if runtime_name == "ollama" and normalize_text(job_spec.get("kind")).lower() == "ollama-ensure-model":
     if callable(on_capacity_ready):
       on_capacity_ready()
@@ -12505,10 +13037,15 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
       device_id = "commandcode"
       vram_required_mb = 0
       shared = True
+    elif runtime_name == "codex-overflow":
+      # Codex external overflow: no GPU gate, unlimited concurrency.
+      device_id = "codex-overflow"
+      vram_required_mb = 0
+      shared = True
     else:
       device_id = execution_device_id(initial)
     pause_event = _RUNTIME_PAUSE_EVENTS.setdefault(runtime_name, threading.Event())
-    if runtime_name != "commandcode":
+    if runtime_name not in {"commandcode", "codex-overflow"}:
       vram_required_mb = declared_vram_mb(initial)
       shared = bool(
         (runtime_registry.get(runtime_name) or {}).get("concurrencySafe", False)
@@ -12518,6 +13055,10 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
   try:
     wait_for_dispatch_resume(cancel_event)
     if latency_guideline_preflight_rehome(remote_job_id, initial):
+      return
+    if try_external_overflow_job(remote_job_id, runtime_registry):
+      # The external-overflow sweep flagged this job; it now runs as a
+      # codex-overflow job re-dispatched through the non-GPU gate path.
       return
     while True:
       try:
@@ -12535,8 +13076,18 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
         )
         break
       except RehomeRequestedError:
-        # The latency guideline picked a peer for this job. Hand it over; if the
-        # handoff is not possible, clear the request and keep waiting locally.
+        # The latency guideline picked a peer for this job. Hand it over; if
+        # the handoff is not possible, clear the request and keep waiting
+        # locally. An external-overflow flag (set by the sweep) takes
+        # priority over the peer rehome.
+        with _LOCK:
+          tracked = _JOBS.get(remote_job_id)
+          overflow_pending = bool(tracked and tracked.get("externalOverflow"))
+        if overflow_pending:
+          if try_external_overflow_job(remote_job_id, runtime_registry):
+            return
+          rehome_event.clear()
+          continue
         if try_rehome_job(remote_job_id, initial):
           return
         rehome_event.clear()

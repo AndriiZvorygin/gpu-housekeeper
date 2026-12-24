@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import patch
@@ -6478,6 +6479,88 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertEqual(estimate["throughputSampleCount"], 1)
     self.assertEqual(estimate["averageTokensPerSecond"], 50)
 
+  def test_rolling_24h_token_usage_window_counts_successful_calls_only(self):
+    now = datetime.now(timezone.utc)
+    with tempfile.TemporaryDirectory() as observation_dir, patch.dict(os.environ, {
+      "GPU_HOUSEKEEPER_PYA_DIR": observation_dir
+    }):
+      server.record_runtime_call(
+        host_id="mriczo", runtime_name="strata", model_name="qwen4-35b-a3b-ud-iq4_xs",
+        job_kind="strata-chat", execution_seconds=2, outcome="success",
+        output_tokens=40, generation_seconds=2.0,
+        prompt_tokens=100, cached_prompt_tokens=25, prompt_seconds=0.5,
+        observed_at=(now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+      )
+      server.record_runtime_call(
+        host_id="mriczo", runtime_name="glimmer", model_name="glimmer",
+        job_kind="glimmer-chat", execution_seconds=3, outcome="success",
+        output_tokens=90,
+        prompt_tokens=200,
+        observed_at=(now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+      )
+      server.record_runtime_call(
+        host_id="mriczo", runtime_name="llama.cpp", model_name="qwen4-swac",
+        job_kind="llama-chat", execution_seconds=5, outcome="success",
+        output_tokens=999, generation_seconds=5.0, prompt_tokens=999,
+        observed_at=(now - timedelta(hours=25)).isoformat().replace("+00:00", "Z")
+      )
+      server.record_runtime_call(
+        host_id="mriczo", runtime_name="strata", model_name="qwen4-35b-a3b-ud-iq4_xs",
+        job_kind="strata-chat", execution_seconds=2, outcome="fail",
+        output_tokens=30, prompt_tokens=50,
+        observed_at=(now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+      )
+      window = server.token_usage_window()
+
+    self.assertEqual(window["windowHours"], 24)
+    self.assertEqual(window["basis"], "successful calls only")
+    self.assertEqual(window["jobCount"], 2)
+    self.assertEqual(window["promptTokens"], 300)
+    self.assertEqual(window["cachedPromptTokens"], 25)
+    self.assertEqual(window["outputTokens"], 130)
+    self.assertEqual(window["totalTokens"], 430)
+    self.assertEqual(window["cachedPromptShare"], 25 / 300)
+    self.assertEqual([item["runtimeName"] for item in window["byRuntime"]], ["glimmer", "strata"])
+    glimmer = window["byRuntime"][0]
+    self.assertEqual(glimmer["jobCount"], 1)
+    self.assertEqual(glimmer["totalTokens"], 290)
+    strata = window["byRuntime"][1]
+    self.assertEqual(strata["totalTokens"], 140)
+    self.assertEqual(
+      [(item["runtimeName"], item["modelName"], item["totalTokens"]) for item in window["byModel"]],
+      [("glimmer", "glimmer", 290), ("strata", "qwen4-35b-a3b-ud-iq4_xs", 140)]
+    )
+
+  def test_rolling_24h_token_usage_window_falls_back_to_legacy_generation_tokens(self):
+    recent = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    window = server.token_usage_window(observations=[
+      {
+        "outcome": "success",
+        "observed timestamp": recent,
+        "runtime name": "llama.cpp",
+        "model name": "qwen4-swac",
+        "job kind": "llama-chat",
+        "prompt tokens": 80,
+        "cached prompt tokens": 10,
+        "generation output tokens": 7,
+      },
+      {
+        "outcome": "success",
+        "observed timestamp": recent,
+        "runtime name": "strata",
+        "model name": "qwen4",
+        "job kind": "strata-chat",
+        "prompt tokens": 40,
+        "output tokens": 0,
+        "generation output tokens": 21,
+      },
+    ])
+    self.assertEqual(window["jobCount"], 2)
+    self.assertEqual(window["promptTokens"], 120)
+    self.assertEqual(window["cachedPromptTokens"], 10)
+    self.assertEqual(window["outputTokens"], 28)
+    self.assertEqual(window["totalTokens"], 148)
+
   def test_ollama_generation_metrics_use_output_eval_count_and_duration(self):
     self.assertEqual(
       server.ollama_generation_metrics({"eval_count": 50, "eval_duration": 2_500_000_000}),
@@ -11338,3 +11421,151 @@ class CommandCodeOverflowTests(unittest.TestCase):
     with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMMANDCODE_API_KEY": ""}, clear=False):
       with self.assertRaises(RuntimeError):
         server.execute_commandcode_job(self.job, {})
+
+
+class CodexOverflowTests(unittest.TestCase):
+  def setUp(self):
+    self.addCleanup(server._RECENT_OFFLOADS.clear)
+    self.env = patch.dict(os.environ, {
+      "GPU_HOUSEKEEPER_QUEUE_WAIT_EXTERNAL_OVERFLOW_SEC": "120",
+    })
+    self.env.start()
+    server._JOBS.clear()
+    self.credentials = patch.object(server, "codex_credentials", return_value={
+      "accessToken": "access-token", "refreshToken": "refresh-token", "accountId": "acct-123",
+    })
+    self.credentials.start()
+    self.job = {
+      "remoteJobId": "codex-overflow-1", "status": "queued", "runtimeName": "llm",
+      "modelRoutingName": "llm", "submittedEpoch": time.time() - 130,
+      "jobSpec": {"kind": "llm-chat", "payload": {
+        "model": "llm", "messages": [{"role": "user", "content": "Explain this"}],
+        "reasoning_effort": "xhigh", "max_tokens": 64}},
+    }
+
+  def tearDown(self):
+    self.env.stop()
+    self.credentials.stop()
+    server._JOBS.clear()
+
+  def test_eligibility_requires_high_effort_and_queue_wait(self):
+    server._JOBS[self.job["remoteJobId"]] = self.job
+    ids = {job["remoteJobId"] for job in server.external_overflow_eligible_jobs()}
+    self.assertEqual(ids, {self.job["remoteJobId"]})
+    variants = {
+      "low": {**self.job, "remoteJobId": "low", "jobSpec": {"kind": "llm-chat", "payload": {
+        "model": "llm", "messages": [{"role": "user", "content": "Explain this"}],
+        "reasoning_effort": "low"}}},
+      "young": {**self.job, "remoteJobId": "young", "submittedEpoch": time.time() - 10},
+      "fwd": {**self.job, "remoteJobId": "fwd", "forwarded": True},
+      "pin": {**self.job, "remoteJobId": "pin", "targetHostId": "swac"},
+      "no-effort": {**self.job, "remoteJobId": "no-effort", "jobSpec": {"kind": "llm-chat", "payload": {
+        "model": "llm", "messages": [{"role": "user", "content": "Explain this"}]}}},
+      "comfy": {**self.job, "remoteJobId": "comfy", "runtimeName": "comfyui",
+                "jobSpec": {"kind": "comfyui", "payload": {"messages": []}}},
+    }
+    server._JOBS.update(variants)
+    ids = {job["remoteJobId"] for job in server.external_overflow_eligible_jobs()}
+    self.assertEqual(ids, {self.job["remoteJobId"]})
+    server._JOBS.pop(self.job["remoteJobId"], None)
+    ids = {job["remoteJobId"] for job in server.external_overflow_eligible_jobs()}
+    self.assertEqual(ids, set())
+
+  def test_sweep_flags_job_and_worker_rewrites_to_codex(self):
+    server._JOBS[self.job["remoteJobId"]] = self.job
+    re_dispatched = []
+    with patch.object(server, "execute_registered_job",
+                      side_effect=lambda job_id, _registry: re_dispatched.append(job_id)):
+      flagged = server.external_overflow_sweep_once()
+    self.assertEqual(flagged, [self.job["remoteJobId"]])
+    with patch.object(server, "execute_registered_job",
+                      side_effect=lambda job_id, _registry: re_dispatched.append(job_id)):
+      taken = server.try_external_overflow_job(self.job["remoteJobId"], {})
+    self.assertTrue(taken)
+    self.assertEqual(re_dispatched, [self.job["remoteJobId"]])
+    job = server._JOBS[self.job["remoteJobId"]]
+    self.assertEqual(job["runtimeName"], "codex-overflow")
+    self.assertEqual(job["jobSpec"]["kind"], "codex-overflow-chat")
+    self.assertTrue(job["externalOverflowed"])
+    self.assertNotIn("externalOverflow", job)
+    event = server._JOB_REHOME_EVENTS.get(self.job["remoteJobId"])
+    self.assertTrue(event is None or not event.is_set())
+
+  def test_try_overflow_rejects_unflagged_or_running_job(self):
+    server._JOBS["plain"] = {**self.job, "remoteJobId": "plain"}
+    self.assertFalse(server.try_external_overflow_job("plain", {}))
+    flagged = {**self.job, "remoteJobId": "flagged", "externalOverflow": True, "status": "running"}
+    server._JOBS["flagged"] = flagged
+    self.assertFalse(server.try_external_overflow_job("flagged", {}))
+    self.assertNotIn("externalOverflow", server._JOBS["flagged"])
+
+  def test_executor_posts_codex_request_with_xhigh_and_low_tier(self):
+    captured = {}
+
+    class Resp:
+      def __enter__(self): return self
+      def __exit__(self, *a): return False
+      def read(self):
+        return json.dumps({
+          "id": "resp-1", "model": "gpt-6-luna",
+          "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+          "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        }).encode()
+
+    def fake_urlopen(req, timeout=None):
+      captured["url"] = req.full_url
+      captured["headers"] = {key.lower(): value for key, value in req.headers.items()}
+      captured["body"] = json.loads(req.data)
+      return Resp()
+
+    job = {**self.job, "runtimeName": "codex-overflow",
+           "jobSpec": {**self.job["jobSpec"], "kind": "codex-overflow-chat"}}
+    with patch.object(server, "urlopen", side_effect=fake_urlopen):
+      result = server.execute_codex_overflow_job(job, {})
+    self.assertEqual(captured["url"], "https://chatgpt.com/backend-api/codex/responses")
+    self.assertEqual(captured["headers"]["authorization"], "Bearer access-token")
+    self.assertEqual(captured["headers"]["chatgpt-account-id"], "acct-123")
+    self.assertEqual(captured["body"]["model"], "gpt-6-luna")
+    self.assertEqual(captured["body"]["reasoning"], {"effort": "xhigh", "summary": "auto"})
+    self.assertEqual(captured["body"]["service_tier"], "flex")
+    self.assertEqual(captured["body"]["store"], False)
+    self.assertEqual(captured["body"]["input"], [{"role": "user", "content": "Explain this"}])
+    self.assertEqual(result["choices"][0]["message"]["content"], "ok")
+    self.assertTrue(result["codexOverflow"])
+    recent = server.queue_view()["recentOffloads"][0]
+    self.assertEqual(recent["provider"], "codex")
+    self.assertEqual(recent["status"], "success")
+
+  def test_executor_refreshes_token_on_401(self):
+    class Resp:
+      def __enter__(self): return self
+      def __exit__(self, *a): return False
+      def read(self):
+        return json.dumps({
+          "id": "resp-1", "model": "gpt-6-luna",
+          "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+        }).encode()
+
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+      calls.append(req.full_url)
+      if len(calls) == 1:
+        raise HTTPError(req.full_url, 401, "unauthorized", {}, None)
+      return Resp()
+
+    job = {**self.job, "runtimeName": "codex-overflow",
+           "jobSpec": {**self.job["jobSpec"], "kind": "codex-overflow-chat"}}
+    with patch.object(server, "urlopen", side_effect=fake_urlopen), \
+         patch.object(server, "refresh_codex_credentials",
+                      return_value={"accessToken": "new-token", "refreshToken": "rt", "accountId": "acct-123"}):
+      result = server.execute_codex_overflow_job(job, {})
+    self.assertEqual(len(calls), 2)
+    self.assertEqual(result["choices"][0]["message"]["content"], "ok")
+    recent = server.queue_view()["recentOffloads"][0]
+    self.assertEqual(recent["status"], "success")
+
+  def test_executor_requires_codex_auth(self):
+    with patch.object(server, "codex_credentials", return_value={}):
+      with self.assertRaises(RuntimeError):
+        server.execute_codex_overflow_job(self.job, {})
