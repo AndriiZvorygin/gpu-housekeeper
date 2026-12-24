@@ -825,6 +825,51 @@ def qwen4_pool_job_for_llama_cpp(job: Dict[str, Any], model_name: str) -> Dict[s
   return rewritten
 
 
+GLIMMER_MODEL_ALIAS = "glimmer"
+
+
+def runtime_glimmer_model(runtime_entry: Any) -> str:
+  """The exact Glimmer model a llama.cpp runtime entry advertises, or "" when none.
+
+  A Glimmer job is runtime-independent like the Qwen4 pool: any host whose
+  llama.cpp model ID contains `glimmer` can serve it, so a host without a
+  dedicated Glimmer runtime still becomes a valid destination through its
+  llama.cpp Glimmer model.
+  """
+  if not isinstance(runtime_entry, dict):
+    return ""
+  if normalize_text(runtime_entry.get("runtimeName")).lower() != QWEN4_POOL_RUNTIME:
+    return ""
+  model = (
+    normalize_text(runtime_entry.get("openaiModelId"))
+    or normalize_text(runtime_entry.get("model"))
+  )
+  return model if GLIMMER_MODEL_ALIAS in model.lower() else ""
+
+
+def glimmer_llama_cpp_model(runtimes: Any, disabled_models: Any = None) -> str:
+  """This host's or a peer's exact Glimmer llama.cpp model, or "" when it has none."""
+  entries = runtimes.values() if isinstance(runtimes, dict) else (runtimes or [])
+  for entry in entries:
+    model = runtime_glimmer_model(entry)
+    if model and not llama_cpp_model_is_disabled(model, disabled_models):
+      return model
+  return ""
+
+
+def glimmer_pool_job_for_llama_cpp(job: Dict[str, Any], model_name: str) -> Dict[str, Any]:
+  """Dispatch a Glimmer job onto a llama.cpp runtime with that host's exact model."""
+  resolved = normalize_text(model_name)
+  if not resolved:
+    return dict(job)
+  rewritten = job_with_resolved_model(job, resolved)
+  rewritten["runtimeName"] = QWEN4_POOL_RUNTIME
+  job_spec = rewritten.get("jobSpec")
+  if isinstance(job_spec, dict):
+    rewritten["jobSpec"] = {**job_spec, "kind": "llama.cpp-chat"}
+  return rewritten
+
+
 def routing_config() -> Dict[str, Any]:
   fields = read_pya_observation(pya_loading_dir() / "routing.pya", ROUTING_CONFIG_ROOT) or {}
   try:
@@ -2846,6 +2891,13 @@ def local_route_state(job: Dict[str, Any], runtime_registry: Dict[str, Dict[str,
       job = qwen4_pool_job_for_llama_cpp(job, advertised)
       runtime_name = normalize_text(job.get("runtimeName")).lower()
       qwen4_local_model = advertised
+  if runtime_name == "glimmer" and runtime_name not in runtime_registry:
+    # Glimmer is runtime-independent: a host without a dedicated Glimmer
+    # runtime can still serve the job through its llama.cpp Glimmer model.
+    advertised = glimmer_llama_cpp_model(runtime_registry)
+    if advertised:
+      job = glimmer_pool_job_for_llama_cpp(job, advertised)
+      runtime_name = normalize_text(job.get("runtimeName")).lower()
   if runtime_name not in runtime_registry:
     return {
       "hostId": host_id,
@@ -3353,6 +3405,17 @@ def peer_route_candidate(
     )
     if advertised:
       candidate_job = qwen4_pool_job_for_llama_cpp(job, advertised)
+      candidate_job["resolvedModel"] = advertised
+      runtime_name = normalize_text(candidate_job.get("runtimeName")).lower()
+      runtime = next((item for item in runtimes if normalize_text(item.get("runtimeName")).lower() == runtime_name), None)
+  if not isinstance(runtime, dict) and runtime_name == "glimmer":
+    # Glimmer is runtime-independent: a peer without a dedicated Glimmer
+    # runtime can still serve the job through its llama.cpp Glimmer model.
+    advertised = glimmer_llama_cpp_model(
+      runtimes, snapshot.get("llamaCppDisabledModels", [])
+    )
+    if advertised:
+      candidate_job = glimmer_pool_job_for_llama_cpp(job, advertised)
       candidate_job["resolvedModel"] = advertised
       runtime_name = normalize_text(candidate_job.get("runtimeName")).lower()
       runtime = next((item for item in runtimes if normalize_text(item.get("runtimeName")).lower() == runtime_name), None)
@@ -4975,6 +5038,15 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
       job,
       normalize_text(selected.get("resolvedModel"))
       or qwen4_pool_llama_cpp_model(state.RUNTIME_REGISTRY)
+    )
+  elif normalize_text(job.get("runtimeName")).lower() == "glimmer" and normalize_text(selected.get("runtimeName")).lower() == QWEN4_POOL_RUNTIME:
+    # Glimmer is runtime-independent: when the peer executes it on its own
+    # llama.cpp Glimmer model, forward the llama.cpp envelope carrying that
+    # exact model instead of the dedicated Glimmer runtime envelope.
+    forwarded_job = glimmer_pool_job_for_llama_cpp(
+      job,
+      normalize_text(selected.get("resolvedModel"))
+      or glimmer_llama_cpp_model(state.RUNTIME_REGISTRY)
     )
   if is_logical_qwen4_pool_job(forwarded_job):
     forwarded_job = qwen4_pool_job_for_peer_device(forwarded_job, selected_device)

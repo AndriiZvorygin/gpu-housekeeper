@@ -6100,6 +6100,106 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertEqual(route["selected"]["hostId"], "mriczo")
     self.assertEqual(route["selectionPolicy"], "local-queued")
 
+  def test_glimmer_llama_cpp_model_detects_llama_cpp_glimmer(self):
+    self.assertEqual(
+      server.runtime_glimmer_model({
+        "runtimeName": "llama.cpp", "openaiModelId": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"
+      }),
+      "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"
+    )
+    self.assertEqual(server.runtime_glimmer_model({
+      "runtimeName": "llama.cpp", "model": "jakeatx/Swift-Qwen4-35B-A3B-ATX-12GB-3.5bpw-GGUF"
+    }), "")
+    self.assertEqual(server.runtime_glimmer_model({
+      "runtimeName": "glimmer", "openaiModelId": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"
+    }), "")
+    self.assertEqual(server.runtime_glimmer_model(None), "")
+
+  def test_glimmer_llama_cpp_model_skips_disabled(self):
+    runtimes = [{
+      "runtimeName": "llama.cpp", "openaiModelId": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"
+    }]
+    self.assertEqual(server.glimmer_llama_cpp_model(runtimes), "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K")
+    self.assertEqual(
+      server.glimmer_llama_cpp_model(runtimes, ["meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"]), ""
+    )
+    self.assertEqual(server.glimmer_llama_cpp_model([]), "")
+
+  def test_glimmer_pool_job_for_llama_cpp_remaps_job(self):
+    job = {
+      "runtimeName": "glimmer", "profileName": "glimmer",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {"messages": [{"role": "user", "content": "hi"}]}}
+    }
+    remapped = server.glimmer_pool_job_for_llama_cpp(
+      job, "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"
+    )
+    self.assertEqual(remapped["runtimeName"], "llama.cpp")
+    self.assertEqual(remapped["jobSpec"]["kind"], "llama.cpp-chat")
+    self.assertEqual(remapped["profileName"], "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K")
+    self.assertEqual(remapped["jobSpec"]["payload"]["model"], "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K")
+    self.assertEqual(remapped["jobSpec"]["payload"]["messages"], job["jobSpec"]["payload"]["messages"])
+    self.assertEqual(job["runtimeName"], "glimmer")
+    self.assertEqual(job["jobSpec"]["kind"], "glimmer-chat")
+
+  def test_local_route_state_serves_glimmer_via_llama_cpp(self):
+    job = {"runtimeName": "glimmer", "profileName": "glimmer", "jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "hello"}], "max_tokens": 16}}}
+    registry = {"llama.cpp": {
+      "runtimeName": "llama.cpp", "runtimeMode": "llama.cpp-openai",
+      "defaultContextLength": 262144,
+      "openaiModelId": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"
+    }}
+    with patch.object(server, "parse_nvidia_smi", return_value={"available": True, "devices": []}), \
+         patch.object(server, "routing_estimate_snapshot", return_value={
+           "loadingEstimates": {}, "loadingObservations": {}, "callEstimates": {}}):
+      state = server.local_route_state(job, registry, "macstudio")
+    self.assertTrue(state["available"], state.get("reason"))
+
+  def _glimmer_llama_cpp_peer_snapshot(self, **extra):
+    snapshot = {
+      "capabilities": {"strataModelAliases": 1},
+      "gpuReservations": [],
+      "runtimes": [{
+        "runtimeName": "llama.cpp", "runtimeMode": "llama.cpp-openai",
+        "status": "running",
+        "openaiModelId": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"
+      }],
+      "profiles": [],
+      "modelLoadEstimates": [],
+      "modelCallEstimates": [],
+      "routePriority": 300,
+      "routeThroughputPrior": {},
+      "executionSlots": [],
+      "devices": [{"deviceId": "gpu0"}],
+      "queueDepth": 0,
+      **extra
+    }
+    return snapshot
+
+  def _glimmer_job(self):
+    return {"runtimeName": "glimmer", "profileName": "glimmer", "jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "hello"}], "max_tokens": 16}}}
+
+  def test_peer_route_candidate_serves_glimmer_via_llama_cpp(self):
+    snapshot = self._glimmer_llama_cpp_peer_snapshot()
+    responses = iter([snapshot, {"feasible": True, "decision": "fits"}])
+    with patch.object(server, "peer_request_json", lambda *_args, **_kwargs: next(responses)), \
+         patch.object(server, "device_candidates_for_job", return_value=["gpu0"]), \
+         patch.object(server, "capacity_plan_for_job", return_value={"decision": "fits"}):
+      candidate = server.peer_route_candidate("macstudio", "http://macstudio:18886", self._glimmer_job())
+    self.assertTrue(candidate["available"], candidate.get("reason"))
+    self.assertEqual(candidate["runtimeName"], "llama.cpp")
+    self.assertEqual(candidate["resolvedModel"], "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K")
+
+  def test_peer_route_candidate_rejects_glimmer_when_llama_cpp_glimmer_disabled(self):
+    snapshot = self._glimmer_llama_cpp_peer_snapshot(
+      llamaCppDisabledModels=["meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"]
+    )
+    with patch.object(server, "peer_request_json", return_value=snapshot):
+      candidate = server.peer_route_candidate("macstudio", "http://macstudio:18886", self._glimmer_job())
+    self.assertFalse(candidate["available"])
+    self.assertIn("runtime not advertised: glimmer", candidate["reason"])
+
   def test_remote_pinned_job_does_not_reserve_this_local_host(self):
     server._JOBS["remote-strata"] = {
       "remoteJobId": "remote-strata",
