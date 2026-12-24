@@ -11929,6 +11929,17 @@ def codex_completed_response(events: List[Dict[str, Any]]) -> Optional[Dict[str,
   return None
 
 
+def codex_incomplete_response(events: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+  """The response payload of a response.incomplete SSE event, if any."""
+  for event in events:
+    if normalize_text(event.get("type")).lower() != "response.incomplete":
+      continue
+    response = event.get("response")
+    if isinstance(response, dict):
+      return response
+  return None
+
+
 def execute_codex_overflow_job(
   job: Dict[str, Any],
   runtime_registry: Dict[str, Dict[str, Any]],
@@ -11979,22 +11990,29 @@ def execute_codex_overflow_job(
       with urlopen(req, timeout=config["timeoutSec"]) as resp:
         events = parse_codex_sse_events(resp.read())
       completed = codex_completed_response(events)
-      if completed is None:
+      incomplete = codex_incomplete_response(events)
+      if completed is None and incomplete is None:
         last = normalize_text(events[-1].get("type")) if events else "none"
         raise RuntimeError(
-          f"codex overflow stream ended without response.completed (last event: {last})")
-      text = parse_codex_responses_text(completed)
+          f"codex overflow stream ended without a terminal response event (last event: {last})")
+      response = completed if completed is not None else incomplete
+      finish_reason = "stop" if completed is not None else "length"
+      text = parse_codex_responses_text(response)
       if not text:
-        raise RuntimeError("empty output from Codex backend")
-      usage = completed.get("usage") if isinstance(completed.get("usage"), dict) else {}
+        reason = ""
+        if isinstance(response.get("incomplete_details"), dict):
+          reason = normalize_text(response.get("incomplete_details").get("reason"))
+        raise RuntimeError(
+          "empty output from Codex backend" + (f" (incomplete reason: {reason})" if reason else ""))
+      usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
       result = {
-        "id": completed.get("id"),
+        "id": response.get("id"),
         "object": "chat.completion",
-        "model": completed.get("model") or config["model"],
+        "model": response.get("model") or config["model"],
         "choices": [{
           "index": 0,
           "message": {"role": "assistant", "content": text},
-          "finish_reason": "stop",
+          "finish_reason": finish_reason,
         }],
         "usage": {
           "prompt_tokens": usage.get("input_tokens"),

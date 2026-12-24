@@ -11555,6 +11555,34 @@ class CodexOverflowTests(unittest.TestCase):
     self.assertEqual(recent["provider"], "codex")
     self.assertEqual(recent["status"], "success")
 
+  def test_executor_returns_partial_text_for_incomplete_stream(self):
+    class Resp:
+      def __enter__(self): return self
+      def __exit__(self, *a): return False
+      def read(self):
+        return (
+          "event: response.incomplete\n"
+          "data: " + json.dumps({"type": "response.incomplete", "response": {
+            "id": "resp-2", "model": "gpt-6-luna",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "partial"}]}],
+            "usage": {"input_tokens": 17, "output_tokens": 2048, "total_tokens": 2065},
+          }}) + "\n\n"
+        ).encode()
+
+    def fake_urlopen(req, timeout=None):
+      return Resp()
+
+    job = {**self.job, "runtimeName": "codex-overflow",
+           "jobSpec": {**self.job["jobSpec"], "kind": "codex-overflow-chat"}}
+    with patch.object(server, "urlopen", side_effect=fake_urlopen):
+      result = server.execute_codex_overflow_job(job, {})
+    self.assertEqual(result["choices"][0]["message"]["content"], "partial")
+    self.assertEqual(result["choices"][0]["finish_reason"], "length")
+    self.assertTrue(result["codexOverflow"])
+    recent = server.queue_view()["recentOffloads"][0]
+    self.assertEqual(recent["status"], "success")
+
   def test_executor_refreshes_token_on_401(self):
     class Resp:
       def __enter__(self): return self
