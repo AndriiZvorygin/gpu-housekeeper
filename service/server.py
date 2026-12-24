@@ -1263,6 +1263,7 @@ def parse_apple_unified_memory() -> Dict[str, Any]:
     budget_total_mb = max(0, total_mb - reserve_mb)
     used_mb = min(budget_total_mb, max(0, total_mb - system_free_mb))
     free_mb = max(0, min(system_free_mb, budget_total_mb - used_mb))
+    cpu_utilization = parse_apple_cpu_utilization()
     return {
       "available": total_mb > 0,
       "backend": "apple-unified",
@@ -1273,6 +1274,12 @@ def parse_apple_unified_memory() -> Dict[str, Any]:
         "vramFreeMb": free_mb,
         "memoryModel": "unified",
         "accelerator": "Apple Metal",
+        # Apple Silicon has no user-space GPU utilization probe without
+        # sudo (powermetrics). Report host CPU busy percent as an
+        # explicitly labeled proxy so status does not show GPU n/a.
+        "gpuUtilization": cpu_utilization,
+        "utilizationProxy": "cpu",
+        "cpuUtilization": cpu_utilization,
         "systemFreePercent": free_percent,
         "systemAvailableMb": system_free_mb,
         "physicalTotalMb": total_mb,
@@ -1287,6 +1294,24 @@ def parse_apple_unified_memory() -> Dict[str, Any]:
       "devices": [],
       "error": normalize_text(err) or "macOS unified-memory telemetry unavailable"
     }
+
+
+def parse_apple_cpu_utilization() -> Optional[int]:
+  """Busy CPU percent (user + system) from `top`, or None when unavailable."""
+  try:
+    output = subprocess.run(
+      ["top", "-l", "1", "-s", "0", "-n", "0"], check=True, capture_output=True,
+      text=True, timeout=3
+    ).stdout
+    match = re.search(
+      r"CPU usage:\s*([\d.]+)%\s*user,\s*([\d.]+)%\s*sys", output
+    )
+    if not match:
+      return None
+    busy = int(round(float(match.group(1)) + float(match.group(2))))
+    return max(0, min(100, busy))
+  except Exception:
+    return None
 
 
 def parse_nvidia_smi_processes() -> Dict[str, Any]:

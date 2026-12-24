@@ -10752,6 +10752,40 @@ class SessionDisplayTagTests(unittest.TestCase):
     telemetry, _ = self._parse_nvidia_smi_with_fake_proc("24576, 8192, 16384\n")
     self.assertIsNone(telemetry["devices"][0]["gpuUtilization"])
 
+  def test_parse_apple_unified_memory_reports_cpu_proxy_utilization(self):
+    fresh_spec = importlib.util.spec_from_file_location("gpu_housekeeper_server_fresh_apple", SERVER_PATH)
+    fresh = importlib.util.module_from_spec(fresh_spec)
+    fresh_spec.loader.exec_module(fresh)
+
+    class FakeProc:
+      def __init__(self, stdout):
+        self.stdout = stdout
+
+    def fake_run(cmd, **_kwargs):
+      if cmd[0] == "sysctl":
+        return FakeProc("68719476736\n")
+      if cmd[0] == "memory_pressure":
+        return FakeProc("System-wide memory free percentage: 42%\n")
+      if cmd[0] == "top":
+        return FakeProc("CPU usage: 12.34% user, 5.66% sys, 82.00% idle \n")
+      raise AssertionError(f"unexpected command: {cmd}")
+
+    with patch.object(fresh.subprocess, "run", side_effect=fake_run):
+      telemetry = fresh.parse_apple_unified_memory()
+    self.assertTrue(telemetry["available"])
+    device = telemetry["devices"][0]
+    self.assertEqual(device["deviceId"], "apple0")
+    self.assertEqual(device["gpuUtilization"], 18)
+    self.assertEqual(device["cpuUtilization"], 18)
+    self.assertEqual(device["utilizationProxy"], "cpu")
+
+  def test_parse_apple_cpu_utilization_returns_none_when_top_unusable(self):
+    fresh_spec = importlib.util.spec_from_file_location("gpu_housekeeper_server_fresh_apple_cpu", SERVER_PATH)
+    fresh = importlib.util.module_from_spec(fresh_spec)
+    fresh_spec.loader.exec_module(fresh)
+    with patch.object(fresh.subprocess, "run", side_effect=RuntimeError("no top")):
+      self.assertIsNone(fresh.parse_apple_cpu_utilization())
+
 
 class LlamaCppLaunchConfigTests(unittest.TestCase):
   def test_disk_limit_requires_disk_cache(self):
