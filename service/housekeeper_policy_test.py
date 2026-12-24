@@ -200,6 +200,23 @@ class HousekeeperPolicyTests(unittest.TestCase):
     peer["throughputSampleCount"] = 3
     self.assertEqual(choose([local, peer], "a"), (peer, "measured-throughput"))
 
+  def test_llm_pool_prefers_idle_entry_host_over_peer_glimmer(self):
+    # Mac's Glimmer runs under the llama.cpp runtime (tier 1); mriczo's
+    # glimmer runtime (tier 0) must not steal idle Mac submissions.
+    local = {
+      "hostId": "macstudio", "runtimeName": "llama.cpp",
+      "resolvedModel": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "available": True, "immediate": True, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 12, "estimatedLoadSeconds": 0
+    }
+    peer = {
+      "hostId": "mriczo", "runtimeName": "glimmer", "resolvedModel": "Glimmer",
+      "available": True, "immediate": True, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 5, "estimatedLoadSeconds": 0
+    }
+    selected, _policy = routing.select_llm_pool_candidate([peer, local], "macstudio")
+    self.assertIs(selected, local)
+
   def test_llm_pool_prioritizes_glimmer_over_qwen4_when_both_idle(self):
     qwen = {
       "hostId": "swac", "runtimeName": "llama.cpp", "resolvedModel": "qwen4-swac",

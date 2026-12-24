@@ -83,14 +83,21 @@ def select_llm_pool_candidate(
 
   Idle (immediate) hosts always beat busy or capacity-waiting ones, so a
   job never queues behind a prefill when another host can take it now.
-  Within each pool, Glimmer ranks first, Qwen4 destinations as fallback,
-  and Ollama as a last resort. Within a tier, the latency rules decide.
+  A warm, idle entry host beats every peer, whatever its tier: forwarding
+  away from a free local runtime loses session locality and the resident
+  KV cache. A cold local load does not: its unknown load time must not
+  beat a warm peer. When the entry host is not warm-immediate, Glimmer
+  ranks first,
+  Qwen4 destinations as fallback, and Ollama as a last resort. Within a
+  tier, the latency rules decide.
   """
   available = [item for item in candidates if item.get("available")]
   if not available:
     return None, "llm-no-compatible-route"
   immediate = [item for item in available if item.get("immediate")]
-  pool = immediate or available
+  local_immediate = [item for item in immediate
+                     if item.get("hostId") == host_id and item.get("warm") is True]
+  pool = local_immediate or immediate or available
   best_tier = min(_llm_pool_tier(item) for item in pool)
   pool = [item for item in pool if _llm_pool_tier(item) == best_tier]
 

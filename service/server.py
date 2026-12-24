@@ -4266,6 +4266,10 @@ def llm_pool_route_candidates(
       route = local_route_state(provider_job, runtime_registry, member_host_id)
     else:
       route = peer_route_candidate(member_host_id, peer_url, provider_job, snapshot_data=snapshot)
+    # A runtime that is loaded right now is warm even before any job has
+    # populated the profile registry; local-first selection depends on it.
+    if runtime_status.get("loaded") is True:
+      route = {**route, "warm": True}
     candidates.append({**route, **candidate_base})
 
   include_local = not target_host_id or target_host_id == local_host_id

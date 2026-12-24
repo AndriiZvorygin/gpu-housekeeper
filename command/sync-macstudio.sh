@@ -34,6 +34,7 @@ for f in "$ROOT_DIR/service/server.py" \
          "$ROOT_DIR/service/housekeeper_policy/models.py" \
          "$ROOT_DIR/service/housekeeper_policy/routing.py" \
          "$ROOT_DIR/service/housekeeper_policy/metrics.py" \
+         "$ROOT_DIR/service/housekeeper_policy/tiering.py" \
          "$ROOT_DIR/service/comfyui_templates/t2i.json"; do
   if [[ ! -f "$f" ]]; then
     echo "missing source file: $f" >&2
