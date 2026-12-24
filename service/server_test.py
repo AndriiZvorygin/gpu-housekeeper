@@ -6292,7 +6292,6 @@ class HousekeeperFederationTests(unittest.TestCase):
 
   def test_peer_route_candidate_drops_foreign_device_and_vram_for_llama_cpp_glimmer(self):
     snapshot = self._llama_cpp_glimmer_peer_snapshot()
-    snapshot["runtimes"][1]["minimumVramRequiredMb"] = 22500
     snapshot["devices"] = [{"deviceId": "gpu0"}]
     job = self._llama_cpp_glimmer_job()
     job["deviceId"] = "apple0"
@@ -6311,10 +6310,8 @@ class HousekeeperFederationTests(unittest.TestCase):
       candidate = server.peer_route_candidate("mriczo", "http://mriczo:18886", job)
     self.assertTrue(candidate["available"], candidate.get("reason"))
     self.assertEqual(candidate["runtimeName"], "glimmer")
-    self.assertEqual(candidate.get("minimumVramRequiredMb"), 22500)
     self.assertEqual(preview_requests[0]["deviceId"], "gpu0")
-    self.assertNotIn("deviceId", preview_requests[0]["jobSpec"]["resourceRequest"])
-    self.assertEqual(preview_requests[0]["jobSpec"]["resourceRequest"]["vramRequiredMb"], 22500)
+    self.assertEqual(preview_requests[0]["jobSpec"]["resourceRequest"], {})
 
   def test_peer_route_candidate_prefers_llama_cpp_glimmer_over_glimmer_runtime(self):
     snapshot = self._llama_cpp_glimmer_peer_snapshot()
@@ -8873,12 +8870,13 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
   def test_latency_guideline_eligibility_requires_strata_queued_over_budget(self):
     now = time.time()
     chat = {"kind": "strata-chat", "payload": {"messages": []}}
+    qwen4 = {"remoteJobId": "", "profileName": "qwen4", "jobSpec": chat}
     server._JOBS.update({
-      "old-queued": {"remoteJobId": "old-queued", "status": "queued", "runtimeName": "strata", "jobSpec": chat, "submittedEpoch": now - 61, "forwarded": False},
-      "at-budget": {"remoteJobId": "at-budget", "status": "queued", "runtimeName": "strata", "jobSpec": chat, "submittedEpoch": now - 60, "forwarded": False},
-      "young-queued": {"remoteJobId": "young-queued", "status": "queued", "runtimeName": "strata", "jobSpec": chat, "submittedEpoch": now - 10, "forwarded": False},
-      "running-strata": {"remoteJobId": "running-strata", "status": "running", "runtimeName": "strata", "jobSpec": chat, "submittedEpoch": now - 120, "forwarded": False},
-      "forwarded-job": {"remoteJobId": "forwarded-job", "status": "queued", "runtimeName": "strata", "jobSpec": chat, "submittedEpoch": now - 120, "forwarded": True},
+      "old-queued": {**qwen4, "remoteJobId": "old-queued", "status": "queued", "runtimeName": "strata", "submittedEpoch": now - 61, "forwarded": False},
+      "at-budget": {**qwen4, "remoteJobId": "at-budget", "status": "queued", "runtimeName": "strata", "submittedEpoch": now - 60, "forwarded": False},
+      "young-queued": {**qwen4, "remoteJobId": "young-queued", "status": "queued", "runtimeName": "strata", "submittedEpoch": now - 10, "forwarded": False},
+      "running-strata": {**qwen4, "remoteJobId": "running-strata", "status": "running", "runtimeName": "strata", "submittedEpoch": now - 120, "forwarded": False},
+      "forwarded-job": {**qwen4, "remoteJobId": "forwarded-job", "status": "queued", "runtimeName": "strata", "submittedEpoch": now - 120, "forwarded": True},
       "old-ollama": {"remoteJobId": "old-ollama", "status": "queued", "runtimeName": "ollama",
                      "jobSpec": {"kind": "ollama-chat", "payload": {"messages": []}},
                      "submittedEpoch": now - 120, "forwarded": False},
@@ -9042,7 +9040,7 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     route = {"selected": {
       "hostId": "mriczo", "url": "http://mriczo:18886", "runtimeName": "glimmer",
       "resolvedModel": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
-      "deviceId": "gpu0", "minimumVramRequiredMb": 22500,
+      "deviceId": "gpu0",
     }, "candidates": []}
     with patch.object(server, "peer_submit_request_json", side_effect=fake_submit), \
          patch.object(server, "peer_forward_submit_timeout_ms", return_value=10), \
@@ -9053,7 +9051,7 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.assertEqual(captured["profileName"], "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K")
     self.assertEqual(captured["jobSpec"]["kind"], "glimmer-chat")
     self.assertEqual(captured["jobSpec"]["resourceRequest"]["deviceId"], "gpu0")
-    self.assertEqual(captured["jobSpec"]["resourceRequest"]["vramRequiredMb"], 22500)
+    self.assertNotIn("vramRequiredMb", captured["jobSpec"]["resourceRequest"])
 
   def test_latency_guideline_peer_target_prefers_immediate_peer(self):
     server.configured_peers = lambda: {"swac": "http://swac:18886", "macstudio": "http://macstudio:18886"}
@@ -10296,11 +10294,12 @@ class HousekeeperQwen4PoolRuntimeTests(unittest.TestCase):
     self.assertEqual(candidate["deviceId"], "apple0")
     self.assertEqual(preview_requests[0]["deviceId"], "apple0")
 
-  def test_chat_job_drops_foreign_peer_device_pin_and_rederives_vram(self):
+  def test_chat_job_drops_foreign_peer_device_pin(self):
     # A chat call's device/VRAM pin is derived from the origin host's
     # runtime (e.g. apple0 / 38912 MiB on Mac Studio), not a client
-    # request; probing a peer must drop it and re-derive VRAM from the
-    # peer runtime's floor instead of carrying the origin's requirement.
+    # request; probing a peer must drop it so the peer derives capacity
+    # from its own runtime registry instead of carrying the origin's
+    # requirement.
     job = {
       "runtimeName": "llama.cpp",
       "profileName": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
@@ -10309,12 +10308,10 @@ class HousekeeperQwen4PoolRuntimeTests(unittest.TestCase):
                   "payload": {"model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"},
                   "resourceRequest": {"vramRequiredMb": 38912, "deviceId": "apple0"}}
     }
-    peer_runtime = {"runtimeName": "glimmer", "minimumVramRequiredMb": 22500}
-    candidate_job = server.job_for_peer_devices(job, [{"deviceId": "gpu0"}], peer_runtime)
+    candidate_job = server.job_for_peer_devices(job, [{"deviceId": "gpu0"}])
 
     self.assertNotIn("deviceId", candidate_job)
-    self.assertNotIn("deviceId", candidate_job["jobSpec"]["resourceRequest"])
-    self.assertEqual(candidate_job["jobSpec"]["resourceRequest"]["vramRequiredMb"], 22500)
+    self.assertEqual(candidate_job["jobSpec"]["resourceRequest"], {})
 
   def test_non_chat_job_preserves_explicit_peer_device_pin(self):
     job = {
