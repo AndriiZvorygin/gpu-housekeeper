@@ -1781,8 +1781,20 @@ def job_for_peer_devices(job: Dict[str, Any], devices: List[Dict[str, Any]]) -> 
   result = dict(job)
   result.pop("deviceId", None)
   job_spec = result.get("jobSpec")
-  if isinstance(job_spec, dict) and "resourceRequest" in job_spec:
-    result["jobSpec"] = {**job_spec, "resourceRequest": {}}
+  if not isinstance(job_spec, dict):
+    return result
+  if is_logical_qwen4_pool_job(job):
+    # Pool jobs keep their VRAM requirement; only the device pin moves.
+    resource_request = job_spec.get("resourceRequest")
+    if isinstance(resource_request, dict):
+      resource_request = dict(resource_request)
+      resource_request.pop("deviceId", None)
+      resource_request.pop("device_id", None)
+      result["jobSpec"] = {**job_spec, "resourceRequest": resource_request}
+    return result
+  # Drop the whole request: a present-but-empty one is invalid
+  # (vramRequiredMb is required when the key exists).
+  result["jobSpec"] = {k: v for k, v in job_spec.items() if k not in {"resourceRequest", "resource_request"}}
   return result
 
 
@@ -1800,7 +1812,8 @@ def job_for_peer_device(job: Dict[str, Any], device_id: str) -> Dict[str, Any]:
     return job
   result = {**job, "deviceId": peer_device}
   job_spec = result.get("jobSpec")
-  if isinstance(job_spec, dict):
+  if isinstance(job_spec, dict) and is_logical_qwen4_pool_job(job):
+    # Pool jobs keep their VRAM requirement; only the device pin moves.
     resource_request = job_spec.get("resourceRequest")
     if isinstance(resource_request, dict) and (
       "deviceId" in resource_request or "device_id" in resource_request
@@ -1808,9 +1821,11 @@ def job_for_peer_device(job: Dict[str, Any], device_id: str) -> Dict[str, Any]:
       resource_request = dict(resource_request)
       resource_request.pop("device_id", None)
       resource_request["deviceId"] = peer_device
-      if not is_logical_qwen4_pool_job(job):
-        resource_request.pop("vramRequiredMb", None)
       result["jobSpec"] = {**job_spec, "resourceRequest": resource_request}
+  elif isinstance(job_spec, dict) and ("resourceRequest" in job_spec or "resource_request" in job_spec):
+    # Non-pool chat calls carry a host-specific VRAM requirement; the
+    # peer derives capacity from its own runtime registry instead.
+    result["jobSpec"] = {k: v for k, v in job_spec.items() if k not in {"resourceRequest", "resource_request"}}
   return result
 
 

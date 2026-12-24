@@ -6311,7 +6311,7 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertTrue(candidate["available"], candidate.get("reason"))
     self.assertEqual(candidate["runtimeName"], "glimmer")
     self.assertEqual(preview_requests[0]["deviceId"], "gpu0")
-    self.assertEqual(preview_requests[0]["jobSpec"]["resourceRequest"], {})
+    self.assertNotIn("resourceRequest", preview_requests[0]["jobSpec"])
 
   def test_peer_route_candidate_prefers_llama_cpp_glimmer_over_glimmer_runtime(self):
     snapshot = self._llama_cpp_glimmer_peer_snapshot()
@@ -9050,8 +9050,8 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.assertEqual(captured["runtimeName"], "glimmer")
     self.assertEqual(captured["profileName"], "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K")
     self.assertEqual(captured["jobSpec"]["kind"], "glimmer-chat")
-    self.assertEqual(captured["jobSpec"]["resourceRequest"]["deviceId"], "gpu0")
-    self.assertNotIn("vramRequiredMb", captured["jobSpec"]["resourceRequest"])
+    self.assertEqual(captured["deviceId"], "gpu0")
+    self.assertNotIn("resourceRequest", captured["jobSpec"])
 
   def test_latency_guideline_peer_target_prefers_immediate_peer(self):
     server.configured_peers = lambda: {"swac": "http://swac:18886", "macstudio": "http://macstudio:18886"}
@@ -10311,7 +10311,7 @@ class HousekeeperQwen4PoolRuntimeTests(unittest.TestCase):
     candidate_job = server.job_for_peer_devices(job, [{"deviceId": "gpu0"}])
 
     self.assertNotIn("deviceId", candidate_job)
-    self.assertEqual(candidate_job["jobSpec"]["resourceRequest"], {})
+    self.assertNotIn("resourceRequest", candidate_job["jobSpec"])
 
   def test_non_chat_job_preserves_explicit_peer_device_pin(self):
     job = {
