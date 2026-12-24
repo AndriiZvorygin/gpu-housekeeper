@@ -322,6 +322,10 @@ def llm_pool_job_for_runtime(job: Dict[str, Any], runtime_name: str, model_name:
   payload = provider_spec.get("payload") if isinstance(provider_spec.get("payload"), dict) else {}
   provider_payload = dict(payload)
   provider_payload["model"] = model
+  # `llm` pool callers request `high` for deep work; both managed runtimes
+  # deploy it at their top reasoning level, `xhigh`. `low` stays `low`.
+  if normalize_text(provider_payload.get("reasoning_effort")).lower() == "high":
+    provider_payload["reasoning_effort"] = "xhigh"
   if runtime == "glimmer" and provider_payload.get("reasoning_effort"):
     effort = provider_payload.pop("reasoning_effort")
     template_kwargs = provider_payload.get("chat_template_kwargs")

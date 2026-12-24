@@ -116,6 +116,31 @@ class HousekeeperPolicyTests(unittest.TestCase):
     self.assertNotIn("modelAlias", routed)
     self.assertNotIn("modelRoutingName", routed)
 
+  def test_llm_pool_promotes_high_effort_to_xhigh_for_qwen4_and_glimmer(self):
+    def pool_job(effort):
+      return {
+        "runtimeName": "llm",
+        "profileName": "llm",
+        "jobSpec": {
+          "kind": "llm-chat",
+          "payload": {"model": "llm", "reasoning_effort": effort,
+                      "messages": [{"role": "user", "content": "hello"}]}
+        }
+      }
+    qwen = models.llm_pool_job_for_runtime(
+      pool_job("high"), "llama.cpp", "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF"
+    )
+    self.assertEqual(qwen["jobSpec"]["payload"]["reasoning_effort"], "xhigh")
+    glimmer = models.llm_pool_job_for_runtime(
+      pool_job("high"), "glimmer", "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"
+    )
+    self.assertEqual(
+      glimmer["jobSpec"]["payload"]["chat_template_kwargs"], {"reasoning_effort": "xhigh"}
+    )
+    self.assertNotIn("reasoning_effort", glimmer["jobSpec"]["payload"])
+    low = models.llm_pool_job_for_runtime(pool_job("low"), "llama.cpp", "qwen4-model")
+    self.assertEqual(low["jobSpec"]["payload"]["reasoning_effort"], "low")
+
   def test_llm_capabilities_require_positive_evidence_for_tools_and_images(self):
     qwen = "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF"
     self.assertEqual(
