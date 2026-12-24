@@ -5529,7 +5529,7 @@ def submit_job(
       job["jobSpec"] = {**job["jobSpec"], "kind": "commandcode-chat"}
       route = {
         "selected": {"hostId": "commandcode", "deviceId": "commandcode",
-                     "available": True, "immediate": True},
+                     "available": True, "immediate": True, "routePriority": 0},
         "candidates": [],
         "forwarded": False,
         "selectionPolicy": "commandcode-overflow",

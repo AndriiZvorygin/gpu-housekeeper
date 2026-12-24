@@ -10090,7 +10090,7 @@ class HousekeeperGlimmerRuntimeTests(unittest.TestCase):
     # forwarding to the idle swac Glimmer.
     self.assertEqual(route["selected"], qwen)
     self.assertFalse(route["forwarded"])
-    self.assertEqual(route["selectionPolicy"], "llm-expected-latency")
+    self.assertEqual(route["selectionPolicy"], "llm-priority-immediate")
 
   def test_llm_pool_requirements_detect_tools_images_and_context(self):
     requirements, context, error = server.llm_pool_job_requirements({
