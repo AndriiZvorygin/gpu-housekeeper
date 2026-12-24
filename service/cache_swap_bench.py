@@ -156,12 +156,24 @@ def run_pinned(transport: BenchTransport, *, target_host: str,
             if normalize_status(status.get("status")) in {"success", "fail", "cancelled"}:
                 break
     total = time.monotonic() - started
+    # Client TTFT includes routing, transport and snapshot I/O even after
+    # subtracting the server-reported queue time. It is not prefill time.
+    ttft = first_token_at - started if first_token_at is not None else None
+    timings = status.get("timings") or {}
+    queue_ms = timings.get("queueWaitMs")
+    runtime_ms = timings.get("runtimeMs")
+    snapshot = status.get("snapshotRestore")
     output = "".join(parts)
     record: Dict[str, Any] = {
         "jobId": job_id,
         "executionHostId": status.get("executionHostId") or "",
         "status": normalize_status(status.get("status")),
-        "ttftSeconds": round(first_token_at - started, 3) if first_token_at is not None else None,
+        "ttftSeconds": round(ttft, 3) if ttft is not None else None,
+        "queueWaitSeconds": queue_ms / 1000 if queue_ms is not None else None,
+        "runtimeSeconds": runtime_ms / 1000 if runtime_ms is not None else None,
+        "queueAdjustedTtftSeconds": round(ttft - queue_ms / 1000, 3)
+        if ttft is not None and queue_ms is not None and ttft >= queue_ms / 1000 else None,
+        "snapshotRestore": snapshot,
         "totalSeconds": round(total, 3),
         "outputTokens": len(output.split()),
         "outputSha256": hashlib.sha256(output.encode("utf-8")).hexdigest()[:16],
@@ -205,11 +217,15 @@ def run_benchmark(transport: BenchTransport, *, target_host: str,
                   prefix_tokens: int = 20000, max_tokens: int = 64) -> Dict[str, Any]:
     """Run the cold/warm/restore sequence pinned to one host."""
     runs: List[Dict[str, Any]] = []
+    run_id = uuid.uuid4().hex
     for step in build_workload(prefix_tokens):
+        # Isolate both the Housekeeper snapshot key and the runtime prefix
+        # cache from earlier benchmarks while keeping A identical within a run.
+        step["messages"][0]["content"] = f"Run {run_id}. " + step["messages"][0]["content"]
         result = run_pinned(
             transport, target_host=target_host, model=model,
             messages=step["messages"], max_tokens=max_tokens,
-            slots_url=slots_url, session=step["session"])
+            slots_url=slots_url, session=f"{run_id}-{step['session']}")
         record = {"session": step["session"], "kind": step["kind"], **result}
         if slots_url:
             record["slotsAfter"] = sample_slots(transport, slots_url)
@@ -227,8 +243,10 @@ def run_benchmark(transport: BenchTransport, *, target_host: str,
             "coldTtftSeconds": first_cold.get("ttftSeconds") if first_cold else None,
             "warmTtftSeconds": warm.get("ttftSeconds") if warm else None,
             "restoreTtftSeconds": restore.get("ttftSeconds") if restore else None,
+            "snapshotRestoreOutcome": (restore.get("snapshotRestore") or {}).get("outcome") if restore else None,
             "restoreMatchesWarm": bool(
-                warm and restore and warm.get("outputSha256") == restore.get("outputSha256")),
+                warm and restore and warm["status"] == restore["status"] == "success"
+                and warm["ttftSeconds"] is not None and warm["outputSha256"] == restore["outputSha256"]),
             "allOnTargetHost": all(
                 run.get("executionHostId") == target_host for run in runs),
         },

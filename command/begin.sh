@@ -186,6 +186,8 @@ PY
 fi
 
 if [[ "$glimmer_registered" == "true" ]]; then
+  # Native disk spill may contain private prompt state. Never create it on Docker's root partition.
+  (umask 077; mkdir -p "${GPU_HOUSEKEEPER_GLIMMER_CACHE_DIR:-$HOME/.cache/pyash/glimmer}")
   echo "recreating configured Glimmer container without starting it"
   docker compose "${COMPOSE_ENV_ARGS[@]}" -p gpu-housekeeper -f "$COMPOSE_FILE" \
     --profile managed-runtimes create --force-recreate --pull never --no-build glimmer

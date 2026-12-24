@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import shutil
 try:
   import resource
 except ImportError:  # Windows has no rlimit
@@ -2204,17 +2205,51 @@ def glimmer_snapshot_enabled(runtime_entry: Dict[str, Any]) -> bool:
   return bool(launch.get("slotSavePath")) and launch.get("parallelSlots", 1) == 1
 
 
+_SNAPSHOT_DIR = Path("/data/snapshots")
+_SNAPSHOT_HEALTH = "configured"
+
+
+def trim_snapshot_files() -> None:
+  """Prune only Housekeeper cache files. Slot erase clears live KV, not files."""
+  if not _SNAPSHOT_DIR.is_dir():
+    return
+  with _LOCK:
+    indexed = {v["filename"]: key for key, v in _GLIMMER_SNAPSHOTS.items()}
+  sizes = {p.name: p.stat().st_size for p in _SNAPSHOT_DIR.iterdir()
+           if re.fullmatch(r"[0-9a-f]{32}\.bin", p.name) and not p.is_symlink() and p.is_file()}
+  total = sum(sizes.values())
+  for name in sorted(sizes.keys() - indexed.keys()) + list(indexed):
+    if name in indexed and total <= 8 * 1024**3:
+      break
+    if name in sizes:
+      (_SNAPSHOT_DIR / name).unlink(missing_ok=True)
+      total -= sizes[name]
+      if name in indexed:
+        with _LOCK:
+          _GLIMMER_SNAPSHOTS.pop(indexed[name], None)
+
+
 def slot_action(runtime_entry: Dict[str, Any], action: str, slot_id: int,
-                filename: str, timeout_sec: int = 10) -> bool:
-  """POST a slot action (save/restore/erase) to the llama.cpp server."""
+                filename: str, timeout_sec: int = 10) -> int:
+  """Return confirmed token count, never infer a hit from HTTP 200 alone."""
+  global _SNAPSHOT_HEALTH
   try:
+    if action not in ("save", "restore") or not re.fullmatch(r"[0-9a-f]{32}\.bin", filename):
+      raise ValueError("invalid snapshot operation")
+    if action == "save" and shutil.disk_usage(_SNAPSHOT_DIR).free < 16 * 1024**3:
+      raise OSError("snapshot disk reserve reached")
     response = request_llama_cpp_json(
-      "/slots", {"action": action, "slot_id": slot_id, "filename": filename},
+      f"/slots/{slot_id}?action={action}", {"filename": filename},
       timeout_sec=timeout_sec, runtime_entry=runtime_entry)
+    tokens = response.get("n_saved" if action == "save" else "n_restored")
+    if response.get("error") or response.get("id_slot") != slot_id or type(tokens) is not int or tokens <= 0:
+      raise ValueError("unconfirmed slot action")
+    _SNAPSHOT_HEALTH = "saved" if action == "save" else "restored"
+    return tokens
   except Exception as err:
+    _SNAPSHOT_HEALTH = action + " failed"
     print(f"[gpu-housekeeper] slot {action} failed: {normalize_text(err)}", flush=True)
-    return False
-  return isinstance(response, dict) and not response.get("error")
+    return 0
 
 
 def _persist_glimmer_snapshots_locked() -> None:
@@ -2325,7 +2360,7 @@ def note_glimmer_job_outcome(runtime_name: str, job: Dict[str, Any], outcome: st
   if outcome == "success" and affinity_id:
     with _LOCK:
       _GLIMMER_SNAPSHOT_LAST_SESSION[name] = affinity_id
-  elif outcome in {"fail", "cancelled"}:
+  else:
     # The slot may hold partial KV from the failed job; never save it.
     with _LOCK:
       _GLIMMER_SNAPSHOT_LAST_SESSION.pop(name, None)
@@ -2353,19 +2388,22 @@ def glimmer_snapshot_switch(job: Dict[str, Any], runtime_registry: Dict[str, Dic
   if previous_id and previous_id != incoming_id:
     fingerprint = glimmer_snapshot_fingerprint(entry)
     filename = glimmer_snapshot_filename(previous_id, fingerprint)
-    if slot_action(entry, "save", 0, filename):
+    saved = slot_action(entry, "save", 0, filename)
+    if saved:
       now_epoch = time.time()
       with _LOCK:
         _GLIMMER_SNAPSHOTS[previous_id] = {
           "filename": filename, "fingerprint": fingerprint,
-          "promptTokens": 0, "savedAtEpoch": now_epoch, "lastUsedEpoch": now_epoch,
+          "promptTokens": saved, "savedAtEpoch": now_epoch, "lastUsedEpoch": now_epoch,
         }
         _GLIMMER_SNAPSHOTS.move_to_end(previous_id)
-        evicted = _evict_glimmer_snapshots_locked()
-      for evicted_filename in evicted:
-        slot_action(entry, "erase", 0, evicted_filename)
+        _evict_glimmer_snapshots_locked()
+      trim_snapshot_files()
       persist_glimmer_snapshots()
     else:
+      with _LOCK:
+        _GLIMMER_SNAPSHOTS.pop(previous_id, None)
+      persist_glimmer_snapshots()
       print(f"[gpu-housekeeper] glimmer snapshot save failed for session {session_display_tag(previous_id)}", flush=True)
   if not incoming_id:
     return {"outcome": "none", "durationMs": 0.0}
@@ -2381,7 +2419,8 @@ def glimmer_snapshot_switch(job: Dict[str, Any], runtime_registry: Dict[str, Dic
       _GLIMMER_SNAPSHOTS.pop(incoming_id, None)
     persist_glimmer_snapshots()
     return {"outcome": "miss", "durationMs": 0.0}
-  if slot_action(entry, "restore", 0, entry_record.get("filename", "")):
+  restored = slot_action(entry, "restore", 0, entry_record.get("filename", ""))
+  if restored:
     now_epoch = time.time()
     with _LOCK:
       if incoming_id in _GLIMMER_SNAPSHOTS:
@@ -2391,8 +2430,11 @@ def glimmer_snapshot_switch(job: Dict[str, Any], runtime_registry: Dict[str, Dic
     return {
       "outcome": "hit",
       "durationMs": round((time.monotonic() - started) * 1000, 3),
-      "promptTokens": int(entry_record.get("promptTokens") or 0),
+      "promptTokens": restored,
     }
+  with _LOCK:
+    _GLIMMER_SNAPSHOTS.pop(incoming_id, None)
+  persist_glimmer_snapshots()
   return {"outcome": "failed", "durationMs": round((time.monotonic() - started) * 1000, 3)}
 
 
@@ -2655,7 +2697,7 @@ def strata_vision_available(status: Dict[str, Any]) -> Optional[bool]:
   return None
 
 
-def estimated_prompt_tokens(job: Dict[str, Any]) -> int:
+def estimated_prompt_tokens(job: Dict[str, Any], *, include_completion: bool = True) -> int:
   """Conservative prompt-size estimate for routing capacity checks.
 
   The Housekeeper has no tokenizer. Agentic requests carry most of their
@@ -2686,11 +2728,14 @@ def estimated_prompt_tokens(job: Dict[str, Any]) -> int:
       measured[index] = {**message, "content": text_parts}
     payload = {**payload, "messages": measured}
   chars = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+  prompt_tokens = math.ceil(chars / 3.0) + image_tokens
+  if not include_completion:
+    return prompt_tokens
   try:
     max_tokens = int(payload.get("max_tokens") or payload.get("max_completion_tokens") or 1024)
   except (TypeError, ValueError, OverflowError):
     max_tokens = 1024
-  return math.ceil(chars / 3.0) + image_tokens + max(0, max_tokens)
+  return prompt_tokens + max(0, max_tokens)
 
 
 def context_capacity_block(estimate: int, capacity: int) -> Optional[str]:
@@ -4463,9 +4508,17 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
     for peer_host_id, peer_url in configured_peers().items():
       if peer_host_id == host_id or peer_host_id in visited:
         continue
+      # A growing transcript changes the probe cache key every turn. Give
+      # its owner one bounded chance to reply before paying a 16k+ prefill
+      # elsewhere. Never queue behind an unrelated turn on affinity alone.
+      probe_long_owner = (
+        glimmer_job and local.get("immediate") and affinity_host
+        and normalize_text(peer_host_id).lower() == affinity_host
+        and estimated_prompt_tokens(job, include_completion=False) >= 16384
+      )
       peer_wait_seconds = (
         _QWEN4_BUSY_PEER_ROUTE_WAIT_SEC
-        if (qwen4_pool_job or glimmer_job) and not local.get("immediate")
+        if probe_long_owner or ((qwen4_pool_job or glimmer_job) and not local.get("immediate"))
         else None
       )
       candidate = (
@@ -6192,6 +6245,9 @@ def llama_cpp_launch_config(inspect_item: Any) -> Dict[str, Any]:
   cache_ram = _int_flag("--cache-ram")
   if cache_ram is not None:
     out["cacheRamMb"] = cache_ram
+  disk_limit = _int_flag("--cache-disk-max-size")
+  if flag_values.get("--cache-disk") and disk_limit is not None:
+    out["cacheDiskMb"] = disk_limit
   parallel = _int_flag("--parallel", "-np")
   if parallel is not None:
     out["parallelSlots"] = parallel
@@ -9020,7 +9076,9 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
       # Effective settings verified from the container launch args.
       if "cacheRamMb" in launch_config:
         status["cacheRamMb"] = launch_config["cacheRamMb"]
-      status["cacheRamKnown"] = True
+      status["cacheRamKnown"] = "cacheRamMb" in launch_config
+      if "cacheDiskMb" in launch_config:
+        status["cacheDiskMb"] = launch_config["cacheDiskMb"]
       status["snapshotCache"] = bool(launch_config.get("slotSavePath"))
       if "parallelSlots" in launch_config:
         status["parallelSlots"] = launch_config["parallelSlots"]
@@ -9029,6 +9087,7 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
           snapshot_count = len(_GLIMMER_SNAPSHOTS)
           most_recent_tag = session_display_tag(next(reversed(_GLIMMER_SNAPSHOTS))) if snapshot_count else ""
         status["snapshotSummary"] = {
+          "lastAction": _SNAPSHOT_HEALTH,
           "count": snapshot_count,
           "mostRecentTag": most_recent_tag,
         }

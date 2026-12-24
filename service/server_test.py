@@ -7590,6 +7590,26 @@ class HousekeeperLatencyAndAffinityTests(unittest.TestCase):
         self.assertEqual(route["selected"]["hostId"], expected)
         self.assertEqual(probe.call_args.kwargs["wait_seconds"], server._QWEN4_BUSY_PEER_ROUTE_WAIT_SEC)
 
+  def test_glimmer_long_turn_gives_only_remote_owner_a_bounded_probe_grace(self):
+    local = {"hostId": "mriczo", "available": True, "immediate": True, "score": 100}
+    peer = {"hostId": "swac", "available": True, "immediate": True, "score": 10}
+    for size, responsive, expected in [(60000, True, "swac"), (60000, False, "mriczo"), (30, True, "mriczo")]:
+      job = {"runtimeName": "glimmer", "sessionAffinityId": "a" * 64,
+             "jobSpec": {"payload": {"messages": [{"role": "user", "content": "x" * size}], "max_tokens": 65536}}}
+      def probe(host, url, job, *, wait_seconds=None):
+        if host != "swac" or size == 30:
+          self.assertIsNone(wait_seconds)
+          return None
+        self.assertEqual(wait_seconds, server._QWEN4_BUSY_PEER_ROUTE_WAIT_SEC)
+        return peer if responsive else None
+      with self.subTest(size=size, responsive=responsive), \
+           patch.object(server, "session_affinity_owner", return_value="swac"), \
+           patch.object(server, "configured_peers", return_value={"swac": "http://swac", "other": "http://other"}), \
+           patch.object(server, "local_route_state", return_value=local), \
+           patch.object(server, "peer_route_candidate_quick", side_effect=probe):
+        route = server.select_route({}, job, {}, "mriczo")
+        self.assertEqual(route["selected"]["hostId"], expected)
+
   def test_glimmer_reservation_demotes_immediate_host(self):
     server._GLIMMER_ROUTE_RESERVATIONS.clear()
     server.reserve_glimmer_route("mriczo")
@@ -10524,6 +10544,21 @@ class GlimmerSlotSnapshotTests(unittest.TestCase):
     self.aid_a = "a" * 64
     self.aid_b = "b" * 64
 
+  def test_slot_wire_contract(self):
+    with patch.object(server, 'request_llama_cpp_json') as api, patch.object(server.shutil, 'disk_usage') as usage:
+      usage.return_value.free = 32 * 1024**3
+      for action in ('save', 'restore'):
+        api.return_value = {'id_slot': 0, 'n_saved' if action == 'save' else 'n_restored': 123}
+        self.assertEqual(server.slot_action(self.entry, action, 0, self.aid_a[:32]+'.bin'), 123)
+        self.assertEqual(api.call_args.args, ('/slots/0?action='+action, {'filename': self.aid_a[:32]+'.bin'}))
+      api.return_value = {}
+      self.assertFalse(server.slot_action(self.entry, 'restore', 0, self.aid_a[:32]+'.bin'))
+
+  def test_anonymous_completion_invalidates_owner(self):
+    server._GLIMMER_SNAPSHOT_LAST_SESSION['glimmer'] = self.aid_a
+    server.note_glimmer_job_outcome('glimmer', {}, 'success')
+    self.assertNotIn('glimmer', server._GLIMMER_SNAPSHOT_LAST_SESSION)
+
   def test_same_session_is_noop(self):
     server._GLIMMER_SNAPSHOT_LAST_SESSION["glimmer"] = self.aid_a
     with patch.object(server, "glimmer_snapshot_enabled", return_value=True), \
@@ -10718,6 +10753,12 @@ class SessionDisplayTagTests(unittest.TestCase):
 
 
 class LlamaCppLaunchConfigTests(unittest.TestCase):
+  def test_disk_limit_requires_disk_cache(self):
+    args = ["--cache-disk-max-size", "32768"]
+    self.assertEqual(server.llama_cpp_launch_config({"Args": args}), {})
+    self.assertEqual(server.llama_cpp_launch_config({"Args": args + ["--cache-disk", "/cache"]}),
+                     {"cacheDiskMb": 32768})
+
   def test_parses_cache_ram_parallel_and_context(self):
     item = {"Args": [
       "--model", "m.gguf", "--ctx-size", "524288", "--parallel", "1",

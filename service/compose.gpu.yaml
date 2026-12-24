@@ -83,6 +83,14 @@ services:
       - "8083"
       - --ctx-size
       - "524288"
+      - --cache-ram
+      - "16384"
+      - --cache-disk
+      - /data/prompt-cache
+      - --cache-disk-max-size
+      - "32768"
+      - --cache-disk-min-tokens
+      - "8192"
       - --cache-type-k
       - q8_0
       - --cache-type-v
@@ -110,6 +118,11 @@ services:
     environment:
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
     volumes:
+      - type: bind
+        source: ${GPU_HOUSEKEEPER_GLIMMER_CACHE_DIR:-${HOME}/.cache/pyash/glimmer}
+        target: /data/prompt-cache
+        bind:
+          create_host_path: false
       - type: bind
         source: ${GPU_HOUSEKEEPER_GLIMMER_MODEL_DIR:-/tmp}
         target: /models/glimmer
@@ -278,6 +291,7 @@ services:
       - GPU_HOUSEKEEPER_PYA_DIR=/var/lib/pyash/gpu-housekeeper
       - GPU_HOUSEKEEPER_SECRET_PYA_PATH=/run/pyash/configure/secret.pya
     volumes:
+      - glimmer-snapshots:/data/snapshots
       - /var/run/docker.sock:/var/run/docker.sock
       - type: bind
         source: ${NVIDIA_VULKAN_ICD_PATH:-/usr/share/vulkan/icd.d/nvidia_icd.json}

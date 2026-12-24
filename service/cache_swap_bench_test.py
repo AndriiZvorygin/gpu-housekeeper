@@ -1,6 +1,7 @@
 import hashlib
 import time
 import unittest
+from unittest.mock import patch
 
 import cache_swap_bench as bench
 
@@ -105,10 +106,40 @@ class CacheSwapBenchTests(unittest.TestCase):
       slots_url="http://x/slots", prefix_tokens=50, max_tokens=8)
     self.assertEqual([r["kind"] for r in report["runs"]], ["cold", "warm", "cold", "restore"])
     self.assertTrue(report["summary"]["restoreMatchesWarm"])
+    self.assertIsNone(report["summary"]["snapshotRestoreOutcome"])
+    self.assertIsNone(report["runs"][0]["queueWaitSeconds"])
+    self.assertIsNone(report["runs"][0]["queueAdjustedTtftSeconds"])
     self.assertTrue(report["summary"]["allOnTargetHost"])
     self.assertTrue(all(r["slotsPeak"]["cachedTokens"] == 90 for r in report["runs"]))
     self.assertTrue(all(r["slotsAfter"]["cachedTokens"] == 90 for r in report["runs"]))
     self.assertEqual(transport.submits[0]["targetHostId"], "swac")
+
+  def test_measures_queue_and_snapshot_independently_of_identical_answers(self):
+    class TimedTransport(FakeTransport):
+      def wait(self, job_id, after, timeout_ms):
+        return {"status": "success", "executionHostId": "swac", "chunks": [chunk("same")],
+                "timings": {"queueWaitMs": 90000, "runtimeMs": 3000},
+                "snapshotRestore": {"outcome": self.outcome, "durationMs": 12}}
+
+    transport = TimedTransport([])
+    for outcome in ("miss", "failed", "hit"):
+      transport.outcome = outcome
+      with patch.object(bench.time, "monotonic", side_effect=[0, 92, 93] * 4):
+        report = bench.run_benchmark(transport, target_host="swac", model="glimmer", prefix_tokens=50)
+      run = report["runs"][-1]
+      self.assertEqual(run["ttftSeconds"], 92)
+      self.assertEqual(run["queueWaitSeconds"], 90)
+      self.assertEqual(run["runtimeSeconds"], 3)
+      self.assertEqual(run["queueAdjustedTtftSeconds"], 2)
+      self.assertEqual(run["snapshotRestore"]["durationMs"], 12)
+      self.assertEqual(report["summary"]["snapshotRestoreOutcome"], outcome)
+      self.assertTrue(report["summary"]["restoreMatchesWarm"])
+      a, warm, b, restored = transport.submits[-4:]
+      self.assertEqual(a["sessionAffinityKey"], warm["sessionAffinityKey"])
+      self.assertEqual(a["sessionAffinityKey"], restored["sessionAffinityKey"])
+      self.assertNotEqual(a["sessionAffinityKey"], b["sessionAffinityKey"])
+    self.assertEqual(len({p["sessionAffinityKey"] for p in transport.submits}), 6)
+    self.assertNotEqual(a["jobSpec"]["payload"]["messages"], transport.submits[0]["jobSpec"]["payload"]["messages"])
 
 
 if __name__ == "__main__":
