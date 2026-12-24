@@ -81,12 +81,10 @@ def select_llm_pool_candidate(
 ) -> tuple[Any, str]:
   """Choose an eligible generic LLM route by expected completion time.
 
-  Idle (immediate) hosts always beat busy or capacity-waiting ones, so a
-  job never queues behind a prefill when another host can take it now.
-  A warm, idle entry host beats every peer, whatever its tier: forwarding
-  away from a free local runtime loses session locality and the resident
-  KV cache. A cold local load does not: its unknown load time must not
-  beat a warm peer. When the entry host is not warm-immediate, Glimmer
+  Idle (immediate) hosts always beat busy or capacity-waiting ones. When
+  route priorities are configured, the highest-priority idle host wins.
+  Otherwise a warm, idle entry host beats every peer. When the entry host is
+  not warm-immediate, Glimmer
   ranks first,
   Qwen4 destinations as fallback, and Ollama as a last resort. Within a
   tier, the latency rules decide.
@@ -95,9 +93,20 @@ def select_llm_pool_candidate(
   if not available:
     return None, "llm-no-compatible-route"
   immediate = [item for item in available if item.get("immediate")]
-  local_immediate = [item for item in immediate
-                     if item.get("hostId") == host_id and item.get("warm") is True]
-  pool = local_immediate or immediate or available
+  if immediate:
+    prioritized = [item for item in immediate if int(item.get("routePriority") or 0) > 0]
+    if prioritized:
+      return max(prioritized, key=lambda item: (
+        int(item.get("routePriority") or 0),
+        item.get("hostId") == host_id,
+        item.get("warm") is True,
+      )), "llm-priority-immediate"
+    local_immediate = [item for item in immediate
+                       if item.get("hostId") == host_id and item.get("warm") is True]
+    pool = local_immediate or immediate
+  else:
+    pool = available
+  priority_ordered = bool(immediate and any(int(item.get("routePriority") or 0) > 0 for item in immediate))
   best_tier = min(_llm_pool_tier(item) for item in pool)
   pool = [item for item in pool if _llm_pool_tier(item) == best_tier]
 
@@ -154,4 +163,5 @@ def select_llm_pool_candidate(
         )
       selected = min(pool, key=fallback)
 
-  return selected, "llm-expected-latency" if immediate else "llm-least-loaded"
+  return selected, ("llm-priority-immediate" if priority_ordered else
+                    ("llm-expected-latency" if immediate else "llm-least-loaded"))

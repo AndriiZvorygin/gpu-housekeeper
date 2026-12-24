@@ -221,7 +221,7 @@ class HousekeeperPolicyTests(unittest.TestCase):
     qwen = {
       "hostId": "swac", "runtimeName": "llama.cpp", "resolvedModel": "qwen4-swac",
       "available": True, "immediate": True, "warm": True, "queueDepth": 0,
-      "estimatedCallSeconds": 9, "estimatedLoadSeconds": 0, "routePriority": 100
+      "estimatedCallSeconds": 9, "estimatedLoadSeconds": 0, "routePriority": 0
     }
     glimmer = {
       "hostId": "mriczo", "runtimeName": "glimmer", "resolvedModel": "Glimmer",
@@ -231,6 +231,35 @@ class HousekeeperPolicyTests(unittest.TestCase):
     selected, policy = routing.select_llm_pool_candidate([qwen, glimmer], "mriczo")
     self.assertIs(selected, glimmer)
     self.assertEqual(policy, "llm-expected-latency")
+
+  def test_llm_pool_selects_first_idle_host_by_priority_before_latency(self):
+    mriczo = {
+      "hostId": "mriczo", "runtimeName": "glimmer", "available": True,
+      "immediate": True, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 50, "routePriority": 300
+    }
+    swac = {
+      "hostId": "swac", "runtimeName": "llama.cpp", "available": True,
+      "immediate": True, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 5, "routePriority": 200
+    }
+    macstudio = {
+      "hostId": "macstudio", "runtimeName": "llama.cpp", "available": True,
+      "immediate": True, "warm": True, "queueDepth": 0,
+      "estimatedCallSeconds": 1, "routePriority": 100
+    }
+    selected, policy = routing.select_llm_pool_candidate([macstudio, swac, mriczo], "macstudio")
+    self.assertIs(selected, mriczo)
+    self.assertEqual(policy, "llm-priority-immediate")
+
+    swac["immediate"] = False
+    selected, _ = routing.select_llm_pool_candidate([macstudio, swac, mriczo], "macstudio")
+    self.assertIs(selected, mriczo)
+
+    mriczo["immediate"] = False
+    selected, policy = routing.select_llm_pool_candidate([macstudio, swac, mriczo], "macstudio")
+    self.assertIs(selected, macstudio)
+    self.assertEqual(policy, "llm-priority-immediate")
 
   def test_llm_pool_uses_ollama_only_as_last_resort(self):
     warm_ollama = {
