@@ -9736,6 +9736,11 @@ def ollama_model_catalog(force: bool = False) -> Dict[str, Any]:
             selected[key] = details[key]
         if selected:
           record["details"] = selected
+      advertised = item.get("capabilities")
+      if isinstance(advertised, list):
+        capabilities = [normalize_text(value) for value in advertised if normalize_text(value)]
+        if capabilities:
+          record["capabilities"] = capabilities
       models.append(record)
     result = {
       "observedAt": now,

@@ -198,6 +198,19 @@ def llm_pool_capabilities(
     return set()
   entry = runtime_entry if isinstance(runtime_entry, dict) else {}
   status = runtime_status if isinstance(runtime_status, dict) else {}
+  if runtime == "ollama" and isinstance(status.get("capabilities"), list):
+    # /api/tags advertises the model's real abilities. Embedding-only
+    # models (for example mxbai-embed-large) must never become chat
+    # candidates; map the advertised chat abilities explicitly.
+    advertised = {normalize_text(item).lower() for item in status["capabilities"]}
+    if "completion" not in advertised:
+      return set()
+    capabilities = {"text"}
+    if "tools" in advertised:
+      capabilities.add("tools")
+    if "vision" in advertised:
+      capabilities.add("image")
+    return capabilities
   configured = normalize_llm_capabilities(entry.get("llmCapabilities"))
   capabilities = {"text"}
   if configured is not None:

@@ -195,6 +195,26 @@ class HousekeeperPolicyTests(unittest.TestCase):
     self.assertFalse(models.llm_pool_member_matches(glimmer_member, ["text", "image"], 262145))
     self.assertFalse(models.llm_pool_member_matches(members[0], ["tools"], 65536))
 
+  def test_llm_pool_excludes_ollama_embedding_models_from_chat(self):
+    self.assertEqual(
+      models.llm_pool_capabilities("ollama", "mxbai-embed-large:latest", {}, {"capabilities": ["embedding"]}),
+      set()
+    )
+    self.assertEqual(
+      models.llm_pool_capabilities("ollama", "qwen3.8:27b", {}, {"capabilities": ["completion", "vision", "tools"]}),
+      {"text", "tools", "image"}
+    )
+    members = models.llm_pool_member_candidates(
+      [{"runtimeName": "ollama", "runtimeMode": "native-ollama", "defaultContextLength": 32768}],
+      [
+        {"name": "mxbai-embed-large:latest", "capabilities": ["embedding"]},
+        {"name": "qwen3.8:27b", "capabilities": ["completion", "vision", "tools"]},
+      ],
+    )
+    by_name = {item["modelName"]: item for item in members}
+    self.assertFalse(models.llm_pool_member_matches(by_name["mxbai-embed-large:latest"], ["text"]))
+    self.assertTrue(models.llm_pool_member_matches(by_name["qwen3.8:27b"], ["text", "tools", "image"]))
+
   def test_decode_metrics_exclude_prefill_rates(self):
     result = {"eval_count": 20, "eval_duration": 1_000_000_000}
     self.assertEqual(metrics.ollama_generation_metrics(result)["tokens_per_second"], 20)
