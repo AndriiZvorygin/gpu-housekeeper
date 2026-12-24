@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AndriiZvorygin/gpu-housekeeper/blob/main/docs/submit.schema.json",
+  "title": "GPU Housekeeper POST /submit envelope",
+  "description": "Job envelope accepted by POST /submit. The Housekeeper validates the runtimeName/jobSpec.kind pairing and replies {\"accepted\": true, \"remoteJobId\": \"...\"} or {\"accepted\": false, \"error\": \"...\"}. Poll with GET /job/<remoteJobId>/wait. The client-chosen handleId is only the deduplication key; remoteJobId is issued by the Housekeeper. This schema documents the contract for clients; the server enforces it at runtime.",
+  "type": "object",
+  "required": ["handleId", "runtimeName", "profileName", "jobSpec"],
+  "additionalProperties": true,
+  "properties": {
+    "handleId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Client-chosen unique job id. Reusing it with different content is rejected; resubmitting the identical envelope replays the original remoteJobId."
+    },
+    "runtimeName": {
+      "type": "string",
+      "enum": ["llm", "ollama", "strata", "llama.cpp", "glimmer", "qwen4_fast", "comfyui", "katago", "huggingface", "vliw"],
+      "description": "Managed runtime. Must pair with jobSpec.kind (see kind)."
+    },
+    "profileName": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Model, profile, or workflow name for the runtime (for example an Ollama tag, a llama.cpp model id, or a ComfyUI workflow name)."
+    },
+    "jobSpec": {
+      "description": "Runtime-specific job specification. Must be a map for all runtimes except where the server accepts text.",
+      "anyOf": [
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": true,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "llm-chat",
+                "ollama-generate",
+                "ollama-chat",
+                "ollama-ensure-model",
+                "strata-chat",
+                "llama.cpp-chat",
+                "glimmer-chat",
+                "qwen4-fast-chat",
+                "comfyui-draw",
+                "comfyui-say",
+                "comfyui-hear",
+                "comfyui-prompt",
+                "katago-analyze",
+                "katago-begin",
+                "katago-discharge",
+                "katago-restart",
+                "katago-status",
+                "huggingface-generate",
+                "pyac-pack-execute"
+              ],
+              "description": "Must pair with runtimeName: llm->llm-chat; ollama->ollama-generate|ollama-chat|ollama-ensure-model; strata->strata-chat; llama.cpp->llama.cpp-chat; glimmer->glimmer-chat; qwen4_fast->qwen4-fast-chat; comfyui->comfyui-draw|comfyui-say|comfyui-hear|comfyui-prompt; katago->katago-*; huggingface->huggingface-generate; vliw->pyac-pack-execute."
+            },
+            "payload": {
+              "type": "object",
+              "description": "Chat/generation payload (for example messages for *-chat kinds, prompt for ollama-generate)."
+            },
+            "prompt": {
+              "description": "ComfyUI prompt spec or API-format graph, and prompt for other kinds that use it."
+            },
+            "workflow": {
+              "description": "ComfyUI API-format workflow graph (alternative to prompt)."
+            },
+            "audioInput": {
+              "type": "object",
+              "description": "Required for comfyui-hear: filename, contentType, dataBase64."
+            },
+            "resourceRequest": {
+              "type": "object",
+              "description": "Optional admission request, for example {\"vramRequiredMb\": 22000, \"deviceId\": \"gpu0\"}.",
+              "properties": {
+                "vramRequiredMb": { "type": "number", "minimum": 0 },
+                "deviceId": { "type": "string" }
+              }
+            },
+            "poolRequirements": {
+              "type": "object",
+              "description": "Optional llm-chat capability/context requirements used for pool filtering."
+            }
+          }
+        },
+        { "type": "string" }
+      ]
+    },
+    "targetHostId": {
+      "type": "string",
+      "description": "Optional pin to one federated host. Omit to let the Housekeeper route."
+    },
+    "deviceId": {
+      "type": "string",
+      "description": "Optional physical device id on the executing host (for example \"gpu0\", \"apple0\")."
+    },
+    "priority": {
+      "type": "integer",
+      "description": "Job priority; higher runs sooner within a device gate."
+    },
+    "dischargeAllowed": {
+      "type": "boolean",
+      "default": true,
+      "description": "Set false to prevent demand-driven reclamation of idle runtimes for this job."
+    },
+    "sessionAffinityId": {
+      "type": "string",
+      "description": "Optional affinity key so related jobs prefer the same warm host."
+    },
+    "sessionDisplayTag": {
+      "type": "string",
+      "description": "Optional display-only tag shown in queue status."
+    }
+  }
+}

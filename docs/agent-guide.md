@@ -77,8 +77,10 @@ Rules that matter:
 - `timings` in the status response breaks the wait into `routeMs`,
   `queueWaitMs`, and `runtimeMs` — useful when you report why a job was
   slow.
-- Do not submit the same work twice. If a submission was accepted but
-  you lost the response, poll by `handleId` instead of resubmitting.
+- Do not submit the same work twice with a new `handleId`. If a
+  submission was accepted but you lost the response, resubmit the
+  identical envelope: the Housekeeper deduplicates by `handleId` and
+  returns the original `remoteJobId` (`replayed: true`).
 
 ## When things go wrong
 

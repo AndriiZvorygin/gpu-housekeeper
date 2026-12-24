@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests
+        run: python3 -m unittest discover -s service -p '*_test.py'
+      - name: Shell syntax
+        run: |
+          for f in command/*.sh; do bash -n "$f"; done
+      - name: Compile Python
+        run: python3 -m py_compile service/*.py command/*.py examples/*.py benchmarks/*.py
+      - name: Validate submit schema
+        run: python3 -m json.tool docs/submit.schema.json > /dev/null

@@ -227,8 +227,12 @@ start; everything else has a built-in default. The most useful knobs:
   `llama.cpp-chat`, `ollama-chat`, `strata-chat`, `glimmer-chat`,
   `llm-chat` (capability-aware pool), `comfyui-draw`, `katago-analyze`,
   `huggingface-generate`, and `vliw-*`.
-- `GET /job/<handleId>` and `GET /job/<handleId>/wait?timeoutMs=...` —
-  status and long-poll for completion.
+- `GET /job/<remoteJobId>` and `GET /job/<remoteJobId>/wait?timeoutMs=...` —
+  status and long-poll for completion. `remoteJobId` is issued by the
+  Housekeeper on acceptance; the client-chosen `handleId` is only the
+  deduplication key (resubmitting the same envelope replays the
+  original `remoteJobId`). The envelope contract is described by
+  [docs/submit.schema.json](docs/submit.schema.json).
 - `GET /snapshot`, `GET /queue`, `GET /health` — fleet and queue state.
 - `POST /cancel`, `POST /prioritize` — job control.
 - `POST /maintenance/drain` / `/maintenance/resume` — pause/resume dispatch
