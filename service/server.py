@@ -4382,13 +4382,36 @@ def parse_iso_epoch(value: Any) -> float:
   return parsed.timestamp()
 
 
-def job_queue_wait_seconds(job: Dict[str, Any], now: Optional[float] = None) -> float:
-  submitted_epoch = float(job.get("submittedEpoch") or 0)
-  if submitted_epoch <= 0:
-    submitted_epoch = parse_iso_epoch(job.get("submittedAt"))
-  if submitted_epoch <= 0:
+def _coerce_epoch(value: Any) -> float:
+  try:
+    epoch = float(value)
+  except (TypeError, ValueError):
     return 0.0
-  return max(0.0, (time.time() if now is None else now) - submitted_epoch)
+  return epoch if math.isfinite(epoch) and epoch > 0 else 0.0
+
+
+def job_first_arrival_epoch(job: Dict[str, Any]) -> float:
+  """When the job first reached any housekeeper, across forwarding hops."""
+  epoch = _coerce_epoch(job.get("firstSubmittedEpoch"))
+  if epoch > 0:
+    return epoch
+  epoch = parse_iso_epoch(job.get("firstSubmittedAt"))
+  if epoch > 0:
+    return epoch
+  epoch = _coerce_epoch(job.get("submittedEpoch"))
+  if epoch > 0:
+    return epoch
+  return parse_iso_epoch(job.get("submittedAt"))
+
+
+def job_queue_wait_seconds(job: Dict[str, Any], now: Optional[float] = None) -> float:
+  # Wait is measured from first arrival at any housekeeper, not from the
+  # current host's receipt: a job forwarded after 50s on one host and
+  # queued 50s on the next has waited 100s, not 50s.
+  first_arrival = job_first_arrival_epoch(job)
+  if first_arrival <= 0:
+    return 0.0
+  return max(0.0, (time.time() if now is None else now) - first_arrival)
 
 
 def latency_guideline_eligible_jobs(now: Optional[float] = None) -> List[Dict[str, Any]]:
@@ -5663,6 +5686,10 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
     **({"sessionDisplayTag": normalize_session_display_tag(job.get("sessionDisplayTag")) or session_display_tag(job.get("sessionAffinityId"))} if normalize_session_display_tag(job.get("sessionDisplayTag")) or session_display_tag(job.get("sessionAffinityId")) else {}),
     "deviceId": selected_device,
     "dischargeAllowed": job.get("dischargeAllowed", True),
+    # Carry the first-arrival stamp so the peer's wait-time standards
+    # measure total queue time across hops, not time on the peer alone.
+    "firstSubmittedAt": normalize_text(job.get("firstSubmittedAt")) or normalize_text(job.get("submittedAt")),
+    "firstSubmittedEpoch": _coerce_epoch(job.get("firstSubmittedEpoch")) or _coerce_epoch(job.get("submittedEpoch")),
     "source": job.get("source") or {"hostId": "unknown"},
     **({"targetHostId": normalize_text(payload.get("targetHostId")).lower()} if normalize_text(payload.get("targetHostId")) else {}),
     "routing": {
@@ -6173,6 +6200,18 @@ def submit_job(
     "message": "queued",
     "submittedAt": now,
     "submittedEpoch": time.time(),
+    # First arrival anywhere: carried through forwarding so wait-time
+    # standards measure total queue time, not time on this host alone.
+    # Honored only on genuine forwards (forwardDepth > 0); a fresh
+    # submission always starts its own clock.
+    "firstSubmittedAt": (
+      normalize_text(payload.get("firstSubmittedAt"))
+      if route_forward_depth(payload) > 0 else ""
+    ) or now,
+    "firstSubmittedEpoch": (
+      _coerce_epoch(payload.get("firstSubmittedEpoch"))
+      if route_forward_depth(payload) > 0 else 0.0
+    ) or time.time(),
     "startedEpoch": None,
     "finishedEpoch": None,
     "executionSeconds": None,
@@ -6773,8 +6812,8 @@ def job_status(remote_job_id: str, *, refresh: bool = True) -> Optional[Dict[str
     "finishedAt": job.get("finishedAt") or "",
     "timings": {
       "routeMs": (job.get("route") or {}).get("routeElapsedMs"),
-      "queueWaitMs": round(max(0.0, (float(job.get("startedEpoch") or 0) - float(job.get("submittedEpoch") or 0)) * 1000), 3)
-      if job.get("startedEpoch") and job.get("submittedEpoch") else None,
+      "queueWaitMs": round(max(0.0, (float(job.get("startedEpoch") or 0) - job_first_arrival_epoch(job)) * 1000), 3)
+      if job.get("startedEpoch") and job_first_arrival_epoch(job) > 0 else None,
       "runtimeMs": round(float(job.get("executionSeconds") or 0) * 1000, 3)
       if job.get("executionSeconds") else None
     },

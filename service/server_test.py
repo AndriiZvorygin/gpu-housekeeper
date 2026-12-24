@@ -9038,6 +9038,66 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.assertTrue(server._JOBS["stale-glimmer"]["forwarded"])
     self.assertEqual(server._LATENCY_GUIDELINE_STATS["rehomed"], 1)
 
+  def test_job_queue_wait_seconds_uses_first_arrival_not_local_receipt(self):
+    now = time.time()
+    job = {
+      "submittedAt": datetime.fromtimestamp(now, timezone.utc).isoformat().replace("+00:00", "Z"),
+      "submittedEpoch": now,
+      "firstSubmittedAt": datetime.fromtimestamp(now - 120, timezone.utc).isoformat().replace("+00:00", "Z"),
+      "firstSubmittedEpoch": now - 120,
+    }
+    self.assertAlmostEqual(server.job_queue_wait_seconds(job, now), 120.0, places=3)
+    # Without a first-arrival stamp, local receipt time is the fallback.
+    self.assertAlmostEqual(server.job_queue_wait_seconds({"submittedEpoch": now - 30}, now), 30.0, places=3)
+
+  def test_forward_job_to_peer_carries_first_submitted_time(self):
+    captured = {}
+
+    def fake_submit(_url, payload, **_kwargs):
+      captured.update(payload)
+      return {"accepted": True, "remoteJobId": "peer-job"}
+
+    job = {
+      "remoteJobId": "job-orig", "handleId": "openai-abc", "runtimeName": "glimmer",
+      "profileName": "glimmer", "priority": 100,
+      "submittedAt": "2026-12-24T20:00:00Z", "submittedEpoch": 1798147200.0,
+      "firstSubmittedAt": "2026-12-24T19:58:00Z", "firstSubmittedEpoch": 1798147080.0,
+      "jobSpec": {"kind": "glimmer-chat", "payload": {"model": "glimmer"}},
+    }
+    route = {"selected": {"hostId": "swac", "url": "http://swac:18886", "runtimeName": "glimmer",
+                          "resolvedModel": "glimmer", "deviceId": "gpu0"}, "candidates": []}
+    with patch.object(server, "peer_submit_request_json", side_effect=fake_submit), \
+         patch.object(server, "peer_forward_submit_timeout_ms", return_value=10), \
+         patch.object(server, "peer_forward_submit_retry_seconds", return_value=0):
+      result = server.forward_job_to_peer({"routing": {"originHostId": "macstudio"}}, job, route)
+    self.assertTrue(result.get("accepted"), result)
+    self.assertEqual(captured.get("firstSubmittedAt"), "2026-12-24T19:58:00Z")
+    self.assertEqual(captured.get("firstSubmittedEpoch"), 1798147080.0)
+
+  def test_submit_job_preserves_first_submitted_time_only_on_forward(self):
+    now = time.time()
+    with patch.object(server, "select_route", return_value={"selected": {"hostId": "mriczo"}, "forwarded": False}), \
+         patch.object(server, "start_registered_job", return_value=False):
+      forwarded = server.submit_job({
+        "handleId": "fwd-1", "runtimeName": "glimmer", "profileName": "glimmer",
+        "jobSpec": {"kind": "glimmer-chat", "payload": {"model": "glimmer"}},
+        "routing": {"forwardDepth": 1, "originHostId": "macstudio"},
+        "firstSubmittedAt": "2026-12-24T19:58:00Z", "firstSubmittedEpoch": now - 300,
+      }, {"glimmer": {}}, "mriczo")
+      fresh = server.submit_job({
+        "handleId": "fresh-1", "runtimeName": "glimmer", "profileName": "glimmer",
+        "jobSpec": {"kind": "glimmer-chat", "payload": {"model": "glimmer"}},
+        "firstSubmittedAt": "2026-12-24T19:58:00Z", "firstSubmittedEpoch": now - 300,
+      }, {"glimmer": {}}, "mriczo")
+    self.assertTrue(forwarded.get("accepted"), forwarded)
+    self.assertTrue(fresh.get("accepted"), fresh)
+    forwarded_job = server._JOBS[forwarded["remoteJobId"]]
+    self.assertEqual(forwarded_job.get("firstSubmittedAt"), "2026-12-24T19:58:00Z")
+    self.assertAlmostEqual(forwarded_job.get("firstSubmittedEpoch") or 0, now - 300, places=0)
+    fresh_job = server._JOBS[fresh["remoteJobId"]]
+    self.assertEqual(fresh_job.get("firstSubmittedAt"), fresh_job.get("submittedAt"))
+    self.assertAlmostEqual(fresh_job.get("firstSubmittedEpoch") or 0, fresh_job.get("submittedEpoch") or 0, places=0)
+
   def test_rehome_allowed_allows_self_pin_rejects_remote_pin(self):
     # The chat handler self-pins targetHostId to the receiving host; that is
     # default placement, not an explicit remote request, so the latency
