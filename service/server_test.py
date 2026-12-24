@@ -6063,6 +6063,43 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertEqual(route["selected"]["hostId"], "mriczo")
     self.assertEqual(route["selectionPolicy"], "local-queued")
 
+  def _glimmer_depth_cap_route(self, local_depth, peer_depth, cap=3):
+    local = {
+      "hostId": "mriczo", "available": True, "immediate": False,
+      "queueDepth": local_depth, "score": 30, "reason": "local execution slot occupied"
+    }
+    peer = {
+      "hostId": "macstudio", "url": "http://macstudio:18886", "available": True,
+      "immediate": False, "queueDepth": peer_depth, "score": 30,
+      "reason": "peer execution slot occupied"
+    }
+    with patch.object(server, "configured_peers", return_value={"macstudio": "http://macstudio:18886"}), \
+         patch.object(server, "local_route_state", return_value=local), \
+         patch.object(server, "peer_route_candidate_quick", return_value=peer), \
+         patch.object(server, "routing_config", return_value={"maxQueueDepth": cap}):
+      return server.select_route(
+        {}, {"runtimeName": "glimmer", "profileName": "glimmer-model", "jobSpec": {}},
+        {"glimmer": {}}, "mriczo"
+      )
+
+  def test_glimmer_at_queue_depth_cap_forwards_to_shallower_peer(self):
+    route = self._glimmer_depth_cap_route(local_depth=3, peer_depth=1)
+    self.assertTrue(route["forwarded"])
+    self.assertEqual(route["selected"]["hostId"], "macstudio")
+    self.assertEqual(route["selectionPolicy"], "glimmer-depth-cap")
+
+  def test_glimmer_below_queue_depth_cap_queues_locally(self):
+    route = self._glimmer_depth_cap_route(local_depth=2, peer_depth=1)
+    self.assertFalse(route["forwarded"])
+    self.assertEqual(route["selected"]["hostId"], "mriczo")
+    self.assertEqual(route["selectionPolicy"], "local-queued")
+
+  def test_glimmer_at_cap_stays_local_when_peer_is_no_shallower(self):
+    route = self._glimmer_depth_cap_route(local_depth=3, peer_depth=3)
+    self.assertFalse(route["forwarded"])
+    self.assertEqual(route["selected"]["hostId"], "mriczo")
+    self.assertEqual(route["selectionPolicy"], "local-queued")
+
   def test_remote_pinned_job_does_not_reserve_this_local_host(self):
     server._JOBS["remote-strata"] = {
       "remoteJobId": "remote-strata",

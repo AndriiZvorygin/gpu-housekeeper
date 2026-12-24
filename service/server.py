@@ -4809,6 +4809,38 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
       "selectionPolicy": selection_policy
     }
   if local.get("available"):
+    # Nothing is immediate, so a job would queue locally. When the local
+    # host is already at the queue-depth cap and a shallower peer is
+    # available, queue on the peer instead of deepening the local queue.
+    # This mirrors the llm pool's cap, which the glimmer path lacked.
+    cap = routing_config().get("maxQueueDepth") or 0
+    adjusted_local = next(
+      (item for item in candidates
+       if normalize_text(item.get("hostId")).lower() == normalize_text(host_id).lower()),
+      local,
+    )
+    local_depth = int(adjusted_local.get("queueDepth") or 0)
+    if cap and cap > 0 and local_depth >= cap:
+      shallower = [
+        item for item in candidates
+        if normalize_text(item.get("hostId")).lower() != normalize_text(host_id).lower()
+        and item.get("available")
+        and int(item.get("queueDepth") or 0) < local_depth
+      ]
+      if shallower:
+        selected = min(shallower, key=lambda item: (
+          int(item.get("queueDepth") or 0),
+          -int(item.get("score") or 0),
+          -int(item.get("routePriority") or 0),
+          normalize_text(item.get("hostId")).lower()
+        ))
+        return {
+          "selected": selected,
+          "candidates": candidates,
+          "forwarded": True,
+          "reason": "local host at queue-depth cap; queued on shallower peer",
+          "selectionPolicy": "glimmer-depth-cap"
+        }
     return {"selected": local, "candidates": candidates, "forwarded": False, "reason": "no peer has an immediate free slot", "selectionPolicy": "local-queued"}
   return {
     "selected": None,
