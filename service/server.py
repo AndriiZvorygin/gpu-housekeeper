@@ -3184,6 +3184,10 @@ def llama_cpp_job_requires_vision(job: Dict[str, Any]) -> bool:
   return job_requires_vision(job, "llama.cpp")
 
 
+def glimmer_job_requires_vision(job: Dict[str, Any]) -> bool:
+  return job_requires_vision(job, "glimmer")
+
+
 def llama_cpp_runtime_properties(runtime_entry: Dict[str, Any]) -> Dict[str, Any]:
   """Read llama.cpp's current context and modality capabilities."""
   try:
@@ -3390,6 +3394,22 @@ def local_route_state(job: Dict[str, Any], runtime_registry: Dict[str, Dict[str,
         "immediate": False,
         "deviceId": explicit_execution_device_id(job),
         "reason": "llama.cpp runtime does not advertise image support",
+        "visionAvailable": vision_available
+      }
+  if runtime_name == "glimmer" and glimmer_job_requires_vision(job):
+    # The dedicated glimmer runtime is also a llama.cpp OpenAI server; a
+    # text-only build (e.g. Betelgeuse) has no projector and rejects image
+    # jobs with a 400. Decline here so the router sends the job somewhere
+    # that can see. Jobs already rewritten to llama.cpp above are handled
+    # by the llama.cpp check.
+    vision_available = llama_cpp_vision_available(runtime_entry)
+    if vision_available is not True:
+      return {
+        "hostId": host_id,
+        "available": False,
+        "immediate": False,
+        "deviceId": explicit_execution_device_id(job),
+        "reason": "glimmer runtime does not advertise image support",
         "visionAvailable": vision_available
       }
   if normalize_text(runtime_entry.get("runtimeMode")).lower() == "rust-vliw-http":
@@ -3973,13 +3993,24 @@ def peer_route_candidate(
         "available": False,
         "reason": f"peer llama.cpp model {model_id} is disabled"
       }
-    if llama_cpp_job_requires_vision(job) and runtime.get("visionAvailable") is not True:
+    # Judge the rewritten candidate job: a glimmer job served through this
+    # peer's llama.cpp Glimmer model is a llama.cpp job by execution time,
+    # and checking the original glimmer envelope would never fire.
+    if llama_cpp_job_requires_vision(candidate_job) and runtime.get("visionAvailable") is not True:
       return {
         "hostId": peer_host_id,
         "url": peer_url,
         "available": False,
         "reason": "peer llama.cpp runtime does not advertise image support"
       }
+  if runtime_name == "glimmer" and glimmer_job_requires_vision(candidate_job) \
+      and runtime.get("visionAvailable") is not True:
+    return {
+      "hostId": peer_host_id,
+      "url": peer_url,
+      "available": False,
+      "reason": "peer glimmer runtime does not advertise image support"
+    }
   if runtime_name == "strata":
     if strata_job_requires_vision(job) and runtime.get("visionAvailable") is not True:
       return {
@@ -12888,6 +12919,8 @@ def execute_glimmer_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[st
   status = parse_runtime_status(runtime_entry)
   if status.get("status") != "running" or status.get("loaded") is not True:
     raise RuntimeError(status.get("message") or "glimmer model is not ready")
+  if glimmer_job_requires_vision(job) and status.get("visionAvailable") is not True:
+    raise RuntimeError("glimmer runtime does not advertise image support")
 
   request = dict(payload)
   request["model"] = model

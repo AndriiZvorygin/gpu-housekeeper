@@ -10126,6 +10126,71 @@ class HousekeeperVisionRoutingTests(unittest.TestCase):
     self.assertFalse(candidate["available"])
     self.assertIn("does not advertise image support", candidate["reason"])
 
+  def glimmer_image_job(self):
+    return {
+      "runtimeName": "glimmer", "profileName": "glimmer",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {"model": "glimmer", "messages": [
+        {"role": "user", "content": [
+          {"type": "text", "text": "What is in this image?"},
+          {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]}
+      ]}}
+    }
+
+  def test_glimmer_image_job_requires_matching_runtime(self):
+    job = self.glimmer_image_job()
+    self.assertTrue(server.glimmer_job_requires_vision(job))
+    self.assertFalse(server.glimmer_job_requires_vision({
+      "runtimeName": "glimmer", "jobSpec": {"kind": "glimmer-chat", "payload": {
+        "messages": [{"role": "user", "content": "What is in this image?"}]
+      }}
+    }))
+    self.assertFalse(server.glimmer_job_requires_vision({**job, "runtimeName": "llama.cpp"}))
+
+  def test_local_glimmer_route_fails_closed_when_vision_unavailable(self):
+    job = self.glimmer_image_job()
+    registry = {"glimmer": {"runtimeName": "glimmer", "runtimeMode": "llama.cpp-openai",
+                            "defaultContextLength": 524288}}
+    for vision in (False, None):
+      with patch.object(server, "llama_cpp_vision_available", return_value=vision):
+        candidate = server.local_route_state(job, registry, "mriczo")
+      self.assertFalse(candidate["available"])
+      self.assertIn("does not advertise image support", candidate["reason"])
+
+  def test_peer_glimmer_route_rejects_image_when_vision_not_advertised(self):
+    snapshot = {"runtimes": [{
+      "runtimeName": "glimmer", "status": "running", "loaded": True,
+      "model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K", "visionAvailable": False
+    }]}
+    with patch.object(server, "peer_request_json", return_value=snapshot):
+      candidate = server.peer_route_candidate("swac", "http://swac:18886", self.glimmer_image_job())
+    self.assertFalse(candidate["available"])
+    self.assertIn("does not advertise image support", candidate["reason"])
+
+  def test_peer_glimmer_via_llama_cpp_route_rejects_image_when_vision_not_advertised(self):
+    # A peer without a dedicated glimmer runtime serves glimmer jobs through
+    # its llama.cpp Glimmer model; the vision guard must judge the rewritten
+    # candidate job, not the original glimmer envelope.
+    snapshot = {"runtimes": [{
+      "runtimeName": "llama.cpp", "status": "running", "loaded": True,
+      "model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "openaiModelId": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "visionAvailable": False
+    }]}
+    with patch.object(server, "peer_request_json", return_value=snapshot):
+      candidate = server.peer_route_candidate("swac", "http://swac:18886", self.glimmer_image_job())
+    self.assertFalse(candidate["available"])
+    self.assertIn("does not advertise image support", candidate["reason"])
+
+  def test_glimmer_execution_does_not_send_image_to_text_only_runtime(self):
+    status = {"status": "running", "loaded": True, "model": "glimmer", "visionAvailable": False}
+    with patch.object(server, "ensure_runtime_ready"), \
+         patch.object(server, "parse_runtime_status", return_value=status), \
+         patch.object(server, "request_llama_cpp_json") as request:
+      with self.assertRaisesRegex(RuntimeError, "does not advertise image support"):
+        server.execute_glimmer_job(self.glimmer_image_job(), {"glimmer": {}})
+    request.assert_not_called()
+
 
 class HousekeeperComfyuiModelPlacementTests(unittest.TestCase):
   def setUp(self):

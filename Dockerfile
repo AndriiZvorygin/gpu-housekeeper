@@ -3,11 +3,15 @@ FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONUNBUFFERED=1
 
+# ffmpeg provides the ffprobe/ffmpeg binaries libmtmd shells out to for
+# image/audio/video decoding; the llamampere llama-server runs as this
+# image's entrypoint, so vision input needs them here too.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     ca-certificates \
     python3 \
     docker.io \
+    ffmpeg \
     libegl1 \
     libvulkan1 \
     libx11-6 \
