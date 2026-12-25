@@ -10183,9 +10183,10 @@ class HousekeeperVisionRoutingTests(unittest.TestCase):
     self.assertIn("does not advertise image support", candidate["reason"])
 
   def test_glimmer_execution_does_not_send_image_to_text_only_runtime(self):
-    status = {"status": "running", "loaded": True, "model": "glimmer", "visionAvailable": False}
+    status = {"status": "running", "loaded": True, "model": "glimmer"}
     with patch.object(server, "ensure_runtime_ready"), \
          patch.object(server, "parse_runtime_status", return_value=status), \
+         patch.object(server, "llama_cpp_vision_available", return_value=False), \
          patch.object(server, "request_llama_cpp_json") as request:
       with self.assertRaisesRegex(RuntimeError, "does not advertise image support"):
         server.execute_glimmer_job(self.glimmer_image_job(), {"glimmer": {}})

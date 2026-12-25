@@ -12919,7 +12919,9 @@ def execute_glimmer_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[st
   status = parse_runtime_status(runtime_entry)
   if status.get("status") != "running" or status.get("loaded") is not True:
     raise RuntimeError(status.get("message") or "glimmer model is not ready")
-  if glimmer_job_requires_vision(job) and status.get("visionAvailable") is not True:
+  # parse_runtime_status returns early for llama.cpp-openai without a
+  # visionAvailable field; probe /props directly, as the route guard does.
+  if glimmer_job_requires_vision(job) and llama_cpp_vision_available(runtime_entry) is not True:
     raise RuntimeError("glimmer runtime does not advertise image support")
 
   request = dict(payload)
