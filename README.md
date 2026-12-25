@@ -154,6 +154,21 @@ curl -sS http://127.0.0.1:18886/health
 `docker compose up -d --build` also works for a first boot, but skips
 the network and queue guards; use `begin.sh` for redeploys.
 
+### Prebuilt image
+
+The Housekeeper service itself is published as
+[`liberit/gpu-housekeeper`](https://hub.docker.com/r/liberit/gpu-housekeeper)
+(`v1.0.0` and `latest`, built from the tagged release by CI). For a first
+boot you can run it directly:
+
+```bash
+docker run --rm -p 18886:18886 liberit/gpu-housekeeper:v1.0.0
+```
+
+The runtime containers (Ollama, llama.cpp, …) are still started and managed
+by the Housekeeper from your compose setup, so the published image replaces
+only the service build — `begin.sh` remains the canonical deploy path.
+
 ### 3. Install a model first
 
 The Housekeeper does not download models by default. Install one in
