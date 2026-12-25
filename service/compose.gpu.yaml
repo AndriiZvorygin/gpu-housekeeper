@@ -78,7 +78,8 @@ services:
       - --alias
       - meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K
       - --host
-      - 0.0.0.0
+      # Dual-stack bind so the published port answers on IPv4 and IPv6.
+      - ::
       - --port
       - "8083"
       - --ctx-size
@@ -104,6 +105,10 @@ services:
       - --no-webui
     networks:
       - default
+    ports:
+      # Publish on the host so direct (non-Housekeeper) clients can use a
+      # stable 127.0.0.1:8083 endpoint instead of the container's bridge IP.
+      - "8083:8083"
     expose:
       - "8083"
     restart: unless-stopped
