@@ -44,6 +44,8 @@ class CompactionTests(unittest.TestCase):
       self.assertNotIn('|eot|', text)
       self.assertNotIn('to=bash<', text)
       self.assertEqual(payload.get('temperature'), 0)
+      self.assertEqual(payload.get('reasoning_effort'), 'low')
+      self.assertEqual(payload.get('chat_template_kwargs'), {'reasoning_effort': 'low'})
       self.assertIn('tool-call syntax', payload['messages'][0]['content'])
     self.assertIn('tool-call <', calls[0]['messages'][-1]['content'])
 

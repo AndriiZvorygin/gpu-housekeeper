@@ -64,7 +64,12 @@ def compact(messages, capacity, summarize):
     budget = int(capacity * .85) - SUMMARY_LIMIT - 256
     size = min(len(transcript) - cursor, budget * 3)
     while size > 0:
-      payload = {'stream': False, 'max_tokens': SUMMARY_LIMIT, 'temperature': 0, 'messages': [
+      # Summaries are mechanical: keep reasoning at the template's minimum
+      # ('low'; Glimmer's template rejects 'none'/'off' and defaults to
+      # 'xhigh'), so thinking cannot exhaust the checkpoint budget and
+      # truncate the summary with finish_reason 'length'.
+      payload = {'stream': False, 'max_tokens': SUMMARY_LIMIT, 'temperature': 0,
+                 'reasoning_effort': 'low', 'chat_template_kwargs': {'reasoning_effort': 'low'}, 'messages': [
         {'role': 'system', 'content': INSTRUCTION},
         {'role': 'user', 'content': 'Previous checkpoint:\n' + sanitize_fragment(summary)
          + '\nNext fragment:\n' + sanitize_fragment(transcript[cursor:cursor + size])}]}
