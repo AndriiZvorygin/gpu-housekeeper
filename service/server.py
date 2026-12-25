@@ -1582,15 +1582,17 @@ def openai_alias_route(model: str, runtime_registry: Dict[str, Dict[str, Any]]) 
   """Map a public /v1 model alias to (runtimeName, jobKind, profileName).
 
   Mirrors the DSH plugin's job envelope: `llm` is the generic capability
-  pool, `glimmer` is the Glimmer runtime, and `qwen4` / `qwen4-<host>` go
-  through Strata (a `qwen4-<host>` pin is derived from the profile name at
-  routing time). Returns None for the llama.cpp model id and legacy ids,
-  which keep the local-runtime path.
+  pool, `glimmer` and its configured model id are the Glimmer runtime, and
+  `qwen4` / `qwen4-<host>` go through Strata (a `qwen4-<host>` pin is derived
+  from the profile name at routing time). Returns None for other llama.cpp
+  model ids and legacy ids, which keep the local-runtime path.
   """
   normalized = normalize_text(model).lower()
   if normalized == "llm":
     return ("llm", "llm-chat", "llm")
-  if normalized == "glimmer":
+  glimmer_entry = runtime_registry.get("glimmer") or {}
+  glimmer_model = normalize_text(glimmer_entry.get("openaiModelId")).lower()
+  if normalized == "glimmer" or (glimmer_model and normalized == glimmer_model):
     return ("glimmer", "glimmer-chat", "glimmer")
   if normalized == "qwen4" or normalized.startswith("qwen4-"):
     return ("strata", "strata-chat", normalized)
@@ -1616,6 +1618,9 @@ def openai_model_catalog(runtime_registry: Dict[str, Dict[str, Any]]) -> Dict[st
   if "strata" in runtime_registry:
     add("qwen4")
   if "glimmer" in runtime_registry:
+    glimmer_model_id = normalize_text(runtime_registry["glimmer"].get("openaiModelId"))
+    if glimmer_model_id:
+      add(glimmer_model_id)
     add("glimmer")
   return {"object": "list", "data": models}
 

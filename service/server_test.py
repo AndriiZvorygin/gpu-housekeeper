@@ -415,6 +415,7 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
     cases = [
       ("llm", "llm", "llm-chat", "llm"),
       ("glimmer", "glimmer", "glimmer-chat", "glimmer"),
+      ("meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K", "glimmer", "glimmer-chat", "glimmer"),
       ("qwen4", "strata", "strata-chat", "qwen4"),
       ("qwen4-swac", "strata", "strata-chat", "qwen4-swac"),
     ]
@@ -449,7 +450,7 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
       with urlopen(f"{self.root}/v1/models", timeout=2) as response:
         catalog = json.loads(response.read())
     ids = {item["id"] for item in catalog["data"]}
-    self.assertTrue({"llm", "glimmer", "qwen4"} <= ids)
+    self.assertTrue({"llm", "glimmer", "qwen4", "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"} <= ids)
 
   def test_openai_llm_pool_translates_ollama_member_result(self):
     server.state.RUNTIME_REGISTRY = {
