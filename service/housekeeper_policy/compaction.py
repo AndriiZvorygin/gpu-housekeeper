@@ -33,6 +33,14 @@ def protected(job):
   return bool(job.get('compactHistory') or (isinstance(spec, dict) and spec.get('localSummary')))
 
 
+def summary_child(job):
+  # Summary children are mechanical llm-pool work: they may be rehomed to a
+  # peer for timeliness, but never overflow externally (protected stays
+  # True for them). The compactHistory parent is fully protected.
+  spec = job.get('jobSpec')
+  return isinstance(spec, dict) and bool(spec.get('localSummary'))
+
+
 def split_history(messages):
   if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
     return None

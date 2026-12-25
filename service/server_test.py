@@ -12527,6 +12527,76 @@ class CodexOverflowTests(unittest.TestCase):
     ids = {job["remoteJobId"] for job in server.external_overflow_eligible_jobs()}
     self.assertEqual(ids, set())
 
+  def test_eligibility_reads_glimmer_chat_template_effort(self):
+    job = {
+      **self.job,
+      "remoteJobId": "glimmer-nested-effort",
+      "runtimeName": "glimmer",
+      "profileName": "glimmer",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {
+        "model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+        "messages": [{"role": "user", "content": "Explain this"}],
+        "max_tokens": 64,
+        "chat_template_kwargs": {"reasoning_effort": "xhigh"}}},
+    }
+    server._JOBS[job["remoteJobId"]] = job
+    ids = {item["remoteJobId"] for item in server.external_overflow_eligible_jobs()}
+    self.assertEqual(ids, {job["remoteJobId"]})
+
+  def test_eligibility_keeps_low_and_image_glimmer_jobs_local(self):
+    low = {
+      **self.job,
+      "remoteJobId": "glimmer-low",
+      "runtimeName": "glimmer",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {
+        "messages": [{"role": "user", "content": "Explain this"}],
+        "chat_template_kwargs": {"reasoning_effort": "low"}}},
+    }
+    image = {
+      **self.job,
+      "remoteJobId": "glimmer-image",
+      "runtimeName": "glimmer",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {
+        "messages": [{"role": "user", "content": [
+          {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        ]}],
+        "chat_template_kwargs": {"reasoning_effort": "xhigh"}}},
+    }
+    server._JOBS.update({low["remoteJobId"]: low, image["remoteJobId"]: image})
+    ids = {item["remoteJobId"] for item in server.external_overflow_eligible_jobs()}
+    self.assertNotIn(low["remoteJobId"], ids)
+    self.assertNotIn(image["remoteJobId"], ids)
+
+  def test_codex_executor_preserves_nested_glimmer_effort(self):
+    job = {
+      **self.job,
+      "runtimeName": "glimmer",
+      "profileName": "glimmer",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {
+        "model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+        "messages": [{"role": "user", "content": "Explain this"}],
+        "max_tokens": 64,
+        "chat_template_kwargs": {"reasoning_effort": "xhigh"}}},
+    }
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+      calls.append(json.loads(req.data.decode("utf-8")))
+      class Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self):
+          return codex_sse_response({
+            "id": "resp-1", "model": "gpt-6-luna",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+          }).encode()
+      return Resp()
+
+    with patch.object(server, "urlopen", side_effect=fake_urlopen):
+      result = server.execute_codex_overflow_job(job, {})
+    self.assertEqual(result["choices"][0]["message"]["content"], "ok")
+    self.assertEqual(calls[0]["reasoning"]["effort"], "xhigh")
+
   def test_sweep_flags_job_and_worker_rewrites_to_codex(self):
     server._JOBS[self.job["remoteJobId"]] = self.job
     re_dispatched = []

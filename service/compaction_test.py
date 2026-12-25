@@ -82,12 +82,19 @@ class CompactionTests(unittest.TestCase):
     self.messages[1]['content'] = [{'type':'image_url'}]
     self.assertIsNone(split_history(self.messages))
 
-  def test_no_external_or_rehome(self):
-    for key in ('localSummary', 'compactHistory'):
-      job = {key: True, 'jobSpec': {key: True, 'payload': {'messages': self.messages}}, 'runtimeName':'glimmer'}
+  def test_no_external_overflow_but_children_rehomeable(self):
+    # Summary children are llm-pool work: rehomeable for timeliness, but
+    # still never externally overflowed. The compactHistory parent stays
+    # fully protected.
+    child = {'jobSpec': {'localSummary': True, 'payload': {'messages': self.messages}},
+             'runtimeName': 'llm'}
+    parent = {'compactHistory': True,
+              'jobSpec': {'payload': {'messages': self.messages}}, 'runtimeName': 'glimmer'}
+    for job in (child, parent):
       self.assertTrue(protected(job))
-      self.assertFalse(server.rehome_allowed(job, 'other'))
       self.assertFalse(server.commandcode_overflow_eligible(job))
+    self.assertTrue(server.rehome_allowed(child, 'other'))
+    self.assertFalse(server.rehome_allowed(parent, 'other'))
 
   def test_largest_running_local_runtime(self):
     with patch.object(server, 'configured_peers', return_value={'large':'http://large'}), \
@@ -96,6 +103,81 @@ class CompactionTests(unittest.TestCase):
            dict(runtimeName='commandcode', status='running', contextLength=1000000, model='external')]}):
       self.assertEqual(server.summary_target({}, 'small'),
                        (524288, 'large', 'glimmer', 'large'))
+
+  def test_idle_large_context_beats_busy_max_context(self):
+    # The parent compaction job waits on its busy local Glimmer slot; summary
+    # children must prefer the idle large-context peer instead of contending
+    # for the exact slot the parent cannot get.
+    def peer_snapshot(_url, _path, **_kwargs):
+      return {'hostId': 'swac', 'queueDepth': 0, 'runtimes': [
+        dict(runtimeName='glimmer', status='running', contextLength=524288,
+             model='meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K'),
+        dict(runtimeName='llama.cpp', status='running', contextLength=65536,
+             model='jakeatx/Qwen4-35B-A3B-ATX-12GB-3.5bpw-GGUF')]}
+    with patch.object(server, 'configured_peers', return_value={'swac': 'http://swac:18886'}), \
+         patch.object(server, 'peer_request_json', side_effect=peer_snapshot), \
+         patch.object(server, 'queue_depth', return_value=1), \
+         patch.object(server, 'list_runtime_statuses', return_value=[
+           dict(runtimeName='glimmer', status='running', contextLength=524288,
+                openaiModelId='meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K')]):
+      self.assertEqual(server.summary_target({}, 'mriczo'),
+                       (524288, 'swac', 'glimmer',
+                        'meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K'))
+
+  def test_busy_large_context_is_used_when_no_idle_target_exists(self):
+    with patch.object(server, 'configured_peers', return_value={'large': 'http://large'}), \
+         patch.object(server, 'peer_request_json', side_effect=lambda *a, **k: {'hostId': 'large', 'queueDepth': 0, 'runtimes': []}), \
+         patch.object(server, 'list_runtime_statuses', return_value=[
+           dict(runtimeName='glimmer', status='running', contextLength=524288,
+                openaiModelId='meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K')]):
+      self.assertEqual(server.summary_target({}, 'mriczo'),
+                       (524288, 'mriczo', 'glimmer',
+                        'meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K'))
+
+  def test_summary_children_are_llm_pool_jobs(self):
+    # Compaction children must be submitted through the llm pool so any idle
+    # large-context runtime anywhere can take them, not pinned to one host's
+    # concrete runtime. The capacity bound still comes from summary_target.
+    job = {'executionHostId': 'small',
+           'jobSpec': {'kind': 'llm-chat',
+                       'payload': {'messages': [
+                         dict(role='system', content='rules'),
+                         dict(role='user', content='old decision'),
+                         dict(role='user', content='continue')]}}}
+    captured = []
+    def submit(request, _registry, _host):
+      captured.append(request)
+      return {'accepted': True, 'remoteJobId': 'child-1', 'forwarded': False}
+    with patch.object(server, 'summary_target', return_value=(32768, 'small', 'glimmer', 'glimmer')), \
+         patch.object(server, 'submit_job', side_effect=submit), \
+         patch.object(server, 'start_registered_job'), \
+         patch.object(server, 'wait_job_status', return_value={
+           'status': 'success',
+           'result': {'choices': [{'finish_reason': 'stop', 'message': {'content': 'decision kept'}}]}}), \
+         patch.object(server, 'local_route_state', return_value={'available': True}):
+      result = server.compact_job(job, {}, __import__('threading').Event())
+    self.assertTrue(captured)
+    for request in captured:
+      self.assertEqual(request['runtimeName'], 'llm')
+      self.assertEqual(request['profileName'], 'llm')
+      self.assertNotIn('targetHostId', request)
+      self.assertEqual(request['jobSpec']['kind'], 'llm-chat')
+      self.assertTrue(request['jobSpec']['localSummary'])
+      self.assertEqual(request['jobSpec']['payload']['model'], 'llm')
+      requirements = request['jobSpec']['poolRequirements']
+      self.assertEqual(requirements['capabilities'], ['text'])
+      self.assertGreaterEqual(requirements['contextLength'], 4096)
+    self.assertIn('decision kept',
+                  result['jobSpec']['payload']['messages'][1]['content'])
+
+  def test_summary_child_is_rehomeable_but_parent_is_not(self):
+    child = {'runtimeName': 'llm',
+             'jobSpec': {'kind': 'llm-chat', 'localSummary': True,
+                         'payload': {'messages': []}}}
+    parent = {'compactHistory': True,
+              'jobSpec': {'kind': 'llm-chat', 'payload': {'messages': []}}}
+    self.assertTrue(server.rehome_allowed(child, 'other'))
+    self.assertFalse(server.rehome_allowed(parent, 'other'))
 
   def test_admit_and_run_without_holding_parent_gate(self):
     registry = {'glimmer': {'runtimeName':'glimmer', 'defaultContextLength':32768}}
@@ -109,10 +191,17 @@ class CompactionTests(unittest.TestCase):
     def local(job, registry, host):
       block = server.context_capacity_block(server.estimated_prompt_tokens(job), 32768)
       return dict(hostId=host, available=not block, reason=block, runtimeName='glimmer')
+    def pool_route(_payload, _job, _registry, host_id):
+      return {'selected': {'hostId': host_id, 'runtimeName': 'glimmer',
+                           'resolvedModel': 'glimmer', 'available': True,
+                           'immediate': True, 'deviceId': 'gpu0'},
+              'candidates': [], 'forwarded': False,
+              'selectionPolicy': 'llm-pool', 'reason': 'pool candidate'}
     with patch.dict(server._JOBS, {}, clear=True), patch.dict(server._PROFILES, {}, clear=True), \
          patch.dict(server._JOB_STATUS_EVENTS, {}, clear=True), patch.dict(server._JOB_CANCEL_EVENTS, {}, clear=True), \
          patch.dict(server._JOB_REHOME_EVENTS, {}, clear=True), patch.object(server, 'persist_durable_job'), \
          patch.object(server, 'record_queue_transition'), patch.object(server, 'local_route_state', side_effect=local), \
+         patch.object(server, 'select_llm_pool_route', side_effect=pool_route), \
          patch.object(server, 'execute_job', side_effect=run), patch.object(server, 'summary_target', return_value=(32768,'small','glimmer','glimmer')):
       response = server.submit_job(request, registry, 'small')
       self.assertTrue(response['accepted'], response)
@@ -125,6 +214,7 @@ class CompactionTests(unittest.TestCase):
       self.assertGreaterEqual(len(calls), 3)
       for child in calls[:-1]:
         self.assertTrue(child['jobSpec']['localSummary'])
-        self.assertEqual(child['targetHostId'], 'small')
+        self.assertEqual(child.get('llmPoolAlias'), 'llm')
+        self.assertFalse(child.get('targetHostId'))
       self.assertEqual(calls[-1]['jobSpec']['payload']['messages'][-3:], self.messages[-3:])
       self.assertIn('decision kept', calls[-1]['jobSpec']['payload']['messages'][1]['content'])

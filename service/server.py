@@ -4664,7 +4664,10 @@ def latency_guideline_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
 
 
 def rehome_allowed(job: Dict[str, Any], host: str) -> bool:
-  if compaction.protected(job):
+  # Summary children are llm-pool work submitted without a host pin; the
+  # latency guideline may rehome them to a peer for timeliness. The
+  # compactHistory parent stays fully protected.
+  if compaction.protected(job) and not compaction.summary_child(job):
     return False
   # A self-pin (targetHostId == this host) is the chat handler's default
   # placement, not an explicit remote request: the latency guideline may
@@ -4911,7 +4914,15 @@ CODEX_OVERFLOW_EFFORTS = {"high", "xhigh"}
 def job_reasoning_effort(job: Dict[str, Any]) -> str:
   spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
   payload = spec.get("payload") if isinstance(spec.get("payload"), dict) else {}
-  return normalize_text(payload.get("reasoning_effort") or payload.get("reasoningEffort")).lower()
+  effort = payload.get("reasoning_effort") or payload.get("reasoningEffort")
+  if not effort:
+    # The Glimmer provider rewrite stores the caller's effort in
+    # chat_template_kwargs. Preserve that origin for queue-wait overflow and
+    # last-resort Codex eligibility after the concrete runtime rewrite.
+    template_kwargs = payload.get("chat_template_kwargs")
+    if isinstance(template_kwargs, dict):
+      effort = template_kwargs.get("reasoning_effort")
+  return normalize_text(effort).lower()
 
 
 def external_overflow_eligible_jobs(now: Optional[float] = None) -> List[Dict[str, Any]]:
@@ -4942,6 +4953,10 @@ def external_overflow_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
         continue
       spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
       if not isinstance(spec.get("payload"), dict) or not isinstance(spec["payload"].get("messages"), list):
+        continue
+      if _payload_contains_image(spec.get("payload")):
+        # Codex overflow is text-only here. Image turns remain on a vision-capable
+        # Glimmer/Qwen4 route instead of silently losing their attachment.
         continue
       if job_reasoning_effort(job) not in CODEX_OVERFLOW_EFFORTS:
         continue
@@ -13958,16 +13973,22 @@ def resume_runtime_dispatch(runtime_name: str, runtime_registry: Dict[str, Dict[
 
 
 def summary_target(registry, host):
+  # Summary children are submitted as explicit-target jobs, so they wait
+  # behind whatever the target host is already running. Prefer an idle
+  # large-context runtime over the busy max-context one: the parent is
+  # usually waiting on its own busy local slot, and pinning children to
+  # that same slot is what stalls compaction until its deadline.
   candidates = []
 
-  def consider(owner, runtime, model, capacity):
+  def consider(owner, runtime, model, capacity, idle):
     if runtime in {"glimmer", "llama.cpp"} and model and str(capacity).isdigit() and int(capacity) >= 16384:
-      candidates.append((int(capacity), owner, runtime, model))
+      candidates.append((idle, int(capacity), owner, runtime, model))
 
   local = {name: entry for name, entry in registry.items() if name in {"llama.cpp", "glimmer"}}
+  local_idle = queue_depth() == 0
   for entry in list_runtime_statuses(local):
     if entry.get("status") == "running":
-      consider(host, entry.get("runtimeName"), entry.get("openaiModelId") or entry.get("model"), entry.get("contextLength"))
+      consider(host, entry.get("runtimeName"), entry.get("openaiModelId") or entry.get("model"), entry.get("contextLength"), local_idle)
   for peer, urls in configured_peers().items():
     if peer_is_quarantined(peer):
       continue
@@ -13976,27 +13997,45 @@ def summary_target(registry, host):
         snapshot = peer_request_json(url, "/snapshot", timeout_ms=peer_timeout_ms())
       except Exception:
         continue
+      peer_idle = snapshot.get("queueDepth") == 0
       for entry in snapshot.get("runtimes", []):
         if entry.get("status") == "running":
-          consider(peer, entry.get("runtimeName"), entry.get("openaiModelId") or entry.get("model"), entry.get("contextLength"))
+          consider(peer, entry.get("runtimeName"), entry.get("openaiModelId") or entry.get("model"), entry.get("contextLength"), peer_idle)
       break
   if not candidates:
     raise RuntimeError("No running local summary model with a known context window")
-  return max(candidates, key=lambda candidate: candidate[0])
+  idle_candidates = [candidate for candidate in candidates if candidate[0]]
+  pool = idle_candidates or candidates
+  _, capacity, owner, runtime, model = max(pool, key=lambda candidate: candidate[1])
+  return capacity, owner, runtime, model
 
 
 def compact_job(job, registry, cancel):
   host = job["executionHostId"]
-  capacity, owner, runtime, model = summary_target(registry, host)
+  # Only the capacity bound is used now; summary children are pool-routed.
+  capacity, *_ = summary_target(registry, host)
   deadline = time.monotonic() + 1800
 
   def summarize(body):
     if cancel.is_set():
       raise CancelledJobError("cancelled during compaction")
+    # Summary children run through the llm pool, not pinned to one host's
+    # concrete runtime: pool placement (and latency-guideline rehome) can
+    # put them on any idle large-context runtime anywhere. The requirement
+    # is the payload's own estimated size, so a chosen runtime always fits
+    # the fragment; summary_target's capacity only bounds fragment sizing.
     request = {
-      "handleId": f"summary-{uuid.uuid4().hex}", "runtimeName": runtime, "profileName": model,
-      "targetHostId": owner, "priority": job_priority(job),
-      "jobSpec": {"kind": runtime + "-chat", "localSummary": True, "payload": dict(body, model=model)}
+      "handleId": f"summary-{uuid.uuid4().hex}", "runtimeName": "llm", "profileName": "llm",
+      "priority": job_priority(job),
+      "jobSpec": {
+        "kind": "llm-chat",
+        "localSummary": True,
+        "poolRequirements": {
+          "capabilities": ["text"],
+          "contextLength": estimated_prompt_tokens({"jobSpec": {"payload": body}}),
+        },
+        "payload": dict(body, model="llm"),
+      },
     }
     accepted = submit_job(request, registry, host)
     if not accepted.get("accepted"):
