@@ -13987,7 +13987,7 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
   call_identity: Dict[str, str] = {}
   execution_started: Optional[float] = None
   gate_held = False
-  last_capacity_reaper_check = 0.0
+  last_capacity_reaper_check = None
   outcome = "fail"
   call_result: Any = None
   with _LOCK:
@@ -14217,7 +14217,7 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
       should_reacquire_gate = True
       try:
         now = time.monotonic()
-        if now - last_capacity_reaper_check >= idle_runtime_reaper_interval_seconds():
+        if last_capacity_reaper_check is None or now - last_capacity_reaper_check >= idle_runtime_reaper_interval_seconds():
           last_capacity_reaper_check = now
           try:
             run_idle_runtime_reaper_once(runtime_registry)
