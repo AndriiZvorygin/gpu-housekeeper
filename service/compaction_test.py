@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 import server
@@ -24,6 +25,27 @@ class CompactionTests(unittest.TestCase):
     self.assertEqual(len(self.messages), 6)
     for payload in calls:
       self.assertLess(server.estimated_prompt_tokens({'jobSpec': {'payload': payload}}), 16384)
+
+  def test_peg_native_tool_syntax_is_sanitized(self):
+    messages = [
+      dict(role='system', content='rules'),
+      dict(role='assistant', content=' to=bash< |message|>{"command": "ls"}< |eot|>'),
+      dict(role='user', content='continue'),
+    ]
+    calls = []
+    def summarize(payload):
+      calls.append(payload)
+      return 'kept'
+    compact(messages, 16384, summarize)
+    self.assertTrue(calls)
+    for payload in calls:
+      text = json.dumps(payload)
+      self.assertNotIn('|message|', text)
+      self.assertNotIn('|eot|', text)
+      self.assertNotIn('to=bash<', text)
+      self.assertEqual(payload.get('temperature'), 0)
+      self.assertIn('tool-call syntax', payload['messages'][0]['content'])
+    self.assertIn('tool-call <', calls[0]['messages'][-1]['content'])
 
   def test_no_lossy_fallback(self):
     self.assertIsNone(split_history(self.messages[:2]))

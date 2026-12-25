@@ -10182,6 +10182,27 @@ class HousekeeperVisionRoutingTests(unittest.TestCase):
     self.assertFalse(candidate["available"])
     self.assertIn("does not advertise image support", candidate["reason"])
 
+  def test_glimmer_execution_retries_no_tool_peg_native_failure_once(self):
+    job = {
+      "runtimeName": "glimmer", "profileName": "glimmer",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {"model": "glimmer",
+        "messages": [{"role": "user", "content": "Summarize this."}]}}
+    }
+    status = {"status": "running", "loaded": True, "model": "glimmer"}
+    peg_error = RuntimeError(
+      'llama.cpp API request failed (500): {"error":{"code":500,"message":'
+      '"The model produced output that does not match the expected peg-native format"}}')
+    ok = {"choices": [{"message": {"role": "assistant", "content": "summary"}}]}
+    with patch.object(server, "ensure_runtime_ready"), \
+         patch.object(server, "parse_runtime_status", return_value=status), \
+         patch.object(server, "request_llama_cpp_json", side_effect=[peg_error, ok]) as request:
+      result = server.execute_glimmer_job(job, {"glimmer": {}})
+    self.assertEqual(result, ok)
+    self.assertEqual(request.call_count, 2)
+    self.assertEqual(request.call_args_list[1].kwargs.get("body", {}).get("reasoning_effort")
+                     if "body" in request.call_args_list[1].kwargs else
+                     request.call_args_list[1].args[1].get("reasoning_effort"), "none")
+
   def test_glimmer_execution_does_not_send_image_to_text_only_runtime(self):
     status = {"status": "running", "loaded": True, "model": "glimmer"}
     with patch.object(server, "ensure_runtime_ready"), \

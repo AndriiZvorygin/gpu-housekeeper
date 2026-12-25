@@ -12940,8 +12940,14 @@ def execute_glimmer_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[st
     except RuntimeError as first:
       # HTTP rejection precedes any streamed deltas. Never replay a partial
       # stream. Keep the original tools and budget; free reasoning tokens.
-      if not (request.get("tools") and str(first).startswith("llama.cpp API request failed (500):")
-              and parse_error in str(first) and request.get("reasoning_effort") != "none"):
+      # A no-tools request whose output tripped the peg-native chat parser
+      # (e.g. a compaction summary echoing tool syntax) gets one retry with
+      # reasoning freed; tool-using requests keep their original tools.
+      retry = str(first).startswith("llama.cpp API request failed (500):") \
+        and request.get("reasoning_effort") != "none" \
+        and ((request.get("tools") and parse_error in str(first))
+             or (not request.get("tools") and "peg-native" in str(first)))
+      if not retry:
         raise
       result = complete(dict(request, reasoning_effort="none"))
   except RuntimeError as err:
