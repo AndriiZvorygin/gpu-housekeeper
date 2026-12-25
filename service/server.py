@@ -6774,6 +6774,10 @@ def refresh_forwarded_job(remote_job_id: str, wait_timeout_ms: int = 0, after: O
         current["peerFailureCount"] = 0
         current["startedAt"] = ""
         current["startedEpoch"] = None
+        # Drop the peer's device pin and stale route: re-dispatching with
+        # e.g. deviceId "apple0" on an NVIDIA host fails immediately.
+        current["deviceId"] = ""
+        current["route"] = {}
         current["executionHostId"] = local_host_id
         current["message"] = f"reclaimed from unavailable peer {peer_host_id}; re-queued locally"
         _ACTIVE_FORWARDED_JOB_IDS.discard(remote_job_id)

@@ -5328,6 +5328,8 @@ class HousekeeperFederationTests(unittest.TestCase):
       "peerJobId": "peer-down",
       "executionHostId": "macstudio",
       "status": "running",
+      "deviceId": "apple0",
+      "route": {"executionHostId": "macstudio", "deviceId": "apple0"},
       "submittedAt": server.utc_now_iso(),
       "submittedEpoch": time.time() - 3600,
     }
@@ -5347,6 +5349,8 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertEqual(job["status"], "queued")
     self.assertEqual(job.get("peerJobId"), "")
     self.assertEqual(job.get("peerUrl"), "")
+    self.assertEqual(job.get("deviceId"), "")
+    self.assertEqual(job.get("route"), {})
     self.assertEqual(job.get("executionHostId"), server.state.HOST_ID)
     self.assertNotIn("job-down-peer", server._ACTIVE_FORWARDED_JOB_IDS)
     start.assert_called_once_with("job-down-peer", server.state.RUNTIME_REGISTRY)
