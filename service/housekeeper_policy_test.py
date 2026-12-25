@@ -141,6 +141,22 @@ class HousekeeperPolicyTests(unittest.TestCase):
     low = models.llm_pool_job_for_runtime(pool_job("low"), "llama.cpp", "qwen4-model")
     self.assertEqual(low["jobSpec"]["payload"]["reasoning_effort"], "low")
 
+  def test_llm_pool_rewrite_restores_effort_after_glimmer_rewrite(self):
+    # A job first rewritten for glimmer (effort moved into
+    # chat_template_kwargs) and then re-dispatched to llama.cpp must
+    # keep its effort, or the external-overflow eligibility check sees
+    # no effort and never flags it.
+    glimmer = models.llm_pool_job_for_runtime(
+      {"runtimeName": "llm", "profileName": "llm",
+       "jobSpec": {"kind": "llm-chat",
+                   "payload": {"model": "llm", "reasoning_effort": "high",
+                               "messages": [{"role": "user", "content": "hi"}]}}},
+      "glimmer", "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+    )
+    self.assertNotIn("reasoning_effort", glimmer["jobSpec"]["payload"])
+    llama = models.llm_pool_job_for_runtime(glimmer, "llama.cpp", "qwen4-model")
+    self.assertEqual(llama["jobSpec"]["payload"]["reasoning_effort"], "xhigh")
+
   def test_llm_capabilities_require_positive_evidence_for_tools_and_images(self):
     qwen = "jakeatx/Swift-Qwen4-35B-A3B-ATX-24GB-4.6bpw-GGUF"
     self.assertEqual(

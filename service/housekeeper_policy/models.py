@@ -350,6 +350,13 @@ def llm_pool_job_for_runtime(job: Dict[str, Any], runtime_name: str, model_name:
     template_kwargs = dict(template_kwargs) if isinstance(template_kwargs, dict) else {}
     template_kwargs["reasoning_effort"] = effort
     provider_payload["chat_template_kwargs"] = template_kwargs
+  elif not provider_payload.get("reasoning_effort"):
+    # A previous glimmer rewrite moved the effort into chat_template_kwargs;
+    # restore it so re-dispatch to another runtime (and the overflow
+    # eligibility check) still sees the caller's requested effort.
+    template_kwargs = provider_payload.get("chat_template_kwargs")
+    if isinstance(template_kwargs, dict) and template_kwargs.get("reasoning_effort"):
+      provider_payload["reasoning_effort"] = template_kwargs["reasoning_effort"]
   provider_spec["payload"] = provider_payload
   result["jobSpec"] = provider_spec
   return result
