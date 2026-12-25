@@ -89,7 +89,12 @@ published to the internet.
   (Qwen4 ↔ Glimmer on a shared GPU) happen inside the Housekeeper, so
   a request may wait while another job runs. Keep client timeouts long
   (minutes, not seconds) and use `"stream": true` for long
-  generations.
+  generations. A queued `llm` job that has not started within 30s is
+  rehomed to the soonest peer across all chat runtimes (the pool
+  origin is preserved through the runtime rewrite, so a job that
+  landed on Glimmer can still move to Qwen4), and `high`/`xhigh`
+  jobs overflow to the external Codex provider at 120s. See
+  [agent-guide.md](agent-guide.md#forwarding-and-queue-waits).
 - **Context and quality.** Pool destinations serve up to 262144-token
   contexts with tool calling, versus the 9B Ollama default. Responses
   will differ from `qwen3.5:9b` for the same prompt — re-check any

@@ -84,6 +84,25 @@ Rules that matter:
   identical envelope: the Housekeeper deduplicates by `handleId` and
   returns the original `remoteJobId` (`replayed: true`).
 
+## Forwarding and queue waits
+
+Queue-wait clocks run from **first arrival at any housekeeper**, not
+from receipt on the current host, so forwarding does not reset them.
+
+- **30 seconds** — a queued pool chat job that has not started is
+  rehomed to the peer that can run it soonest (shortest queue among
+  idle peers). `llm` jobs are probed against every peer's chat
+  runtimes (Glimmer, llama.cpp, Qwen4, …); the rewritten runtime of
+  the current holder does not limit where the job can go. Rehoming is
+  not blocked by visit history.
+- **120 seconds** — queued `high`/`xhigh` chat jobs overflow to the
+  external Codex provider. The origin host's Codex credentials are
+  used directly when present, otherwise the job is forwarded to a
+  Codex-capable peer.
+- A forwarded job whose peer goes unreachable is reclaimed into the
+  origin's local queue after repeated failed polls, so it can rehome
+  or overflow again instead of waiting on a down host.
+
 ## When things go wrong
 
 | What you see | What it means | What to do |
@@ -91,10 +110,10 @@ Rules that matter:
 | 401 `invalid_api_key` | `/v1` bearer token missing or wrong | Use the configured key; do not retry unauthenticated |
 | 404 `model_not_found` | Model not advertised here | Use `llm`, or check `GET /v1/models` |
 | 503 `runtime_unavailable` | The model exists but no backing runtime is configured | Use `llm` (it picks a configured member) |
-| 503 `housekeeper_starting` | The Housekeeper is restoring its queue | Wait the `Retry-After` seconds and retry |
+| 503 `housekeeper_starting` | The Housekeeper is restoring its queue | Check `startup.phase` in `GET /health` to see which sub-step it is on (registry, queued jobs, backfill, metrics cache, background loops), then wait the `Retry-After` seconds and retry |
 | 400 with a `jobSpec.kind must be ...` error | Runtime/kind mismatch | Fix the pairing above; the error names the right kind |
 | `accepted: false` on `/submit` | Validation failed | Read `error`; fix exactly that field and resubmit with a new `handleId` |
-| Job stuck on `queued` | Waiting for VRAM or a peer | Wait. The queue is fair; resubmitting only duplicates work |
+| Job stuck on `queued` | Waiting for VRAM or a peer | Wait. Jobs relocate automatically at 30s (peer rehome) and 120s (external overflow for `high`/`xhigh`); resubmitting only duplicates work |
 | Job `fail` | Runtime error | Read `error`/`message`; if it says the model does not fit, pick a smaller model or use `llm` |
 
 ## Speech with ComfyUI: `comfyui-say` and `comfyui-hear`
