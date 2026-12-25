@@ -3269,10 +3269,26 @@ def estimated_prompt_tokens(job: Dict[str, Any], *, include_completion: bool = T
   return prompt_tokens + max(0, max_tokens)
 
 
+# The estimator is an approximate chars/3 + max_tokens count, not a real
+# tokenizer, and deliberately errs conservative. A small proportional
+# grace absorbs boundary noise (a few hundred tokens on a 512K context)
+# so an estimate that only overshoots by estimator error does not kill
+# the turn; genuinely oversized prompts are still blocked hard.
+CONTEXT_ESTIMATOR_GRACE_FRACTION = 0.02
+CONTEXT_ESTIMATOR_GRACE_MIN_TOKENS = 512
+
+
+def context_capacity_grace(capacity: int) -> int:
+  return max(
+    CONTEXT_ESTIMATOR_GRACE_MIN_TOKENS,
+    int(capacity * CONTEXT_ESTIMATOR_GRACE_FRACTION),
+  )
+
+
 def context_capacity_block(estimate: int, capacity: int) -> Optional[str]:
   if estimate <= 0 or capacity <= 0:
     return None
-  if estimate > capacity:
+  if estimate > capacity + context_capacity_grace(capacity):
     return (
       f"context {capacity:,} too small for estimated prompt + output "
       f"(~{estimate:,} tokens)"

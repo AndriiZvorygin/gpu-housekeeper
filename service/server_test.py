@@ -9206,6 +9206,18 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     job["routing"]["forwardDepth"] = 2
     self.assertTrue(server.rehome_allowed(job, "mriczo"))
 
+  def test_context_capacity_allows_estimator_grace_but_blocks_real_oversize(self):
+    # Boundary noise: 205 over a 524288 context (the reported regression)
+    # is within estimator grace and must not block.
+    self.assertIsNone(server.context_capacity_block(524493, 524288))
+    self.assertIsNone(server.context_capacity_block(524288, 524288))
+    # A genuinely oversized prompt still blocks hard, even with grace.
+    self.assertIn("too small", server.context_capacity_block(700000, 524288))
+    self.assertIn("too small", server.context_capacity_block(100000, 32768))
+    # Zero/unknown capacity or estimate never blocks.
+    self.assertIsNone(server.context_capacity_block(0, 524288))
+    self.assertIsNone(server.context_capacity_block(524493, 0))
+
   def test_wait_for_startup_ready_returns_true_when_ready(self):
     server.set_startup_status("ready", restored_jobs=0)
     self.assertTrue(server.wait_for_startup_ready(timeout_seconds=1))
