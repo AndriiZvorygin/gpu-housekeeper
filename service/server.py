@@ -37,7 +37,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 import kubernetes_runtime
 import pyac_wire
-from housekeeper_policy import normalize_text
+from housekeeper_policy import normalize_text, compaction
 from housekeeper_policy.models import (
   LLM_POOL_RUNTIME_JOB_KINDS,
   TURN_SCOPED_THINKING_MODELS,
@@ -4564,6 +4564,8 @@ def latency_guideline_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
 
 
 def rehome_allowed(job: Dict[str, Any], host: str) -> bool:
+  if compaction.protected(job):
+    return False
   # A self-pin (targetHostId == this host) is the chat handler's default
   # placement, not an explicit remote request: the latency guideline may
   # still rehome such a job to a faster peer. Pins to another host stay
@@ -4828,6 +4830,8 @@ def external_overflow_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
       if not remote_job_id:
         continue
       if normalize_text(job.get("status")).lower() != "queued":
+        continue
+      if compaction.protected(job):
         continue
       if bool(job.get("forwarded", False)) or bool(job.get("externalOverflowed", False)):
         continue
@@ -6474,6 +6478,22 @@ def submit_job(
     while not route.get("selected") and route.get("retryable") and time.monotonic() < retry_deadline:
         time.sleep(_ROUTE_RETRY_INTERVAL_SEC)
         route = select_route(payload, job, runtime_registry, selected_host)
+    if not route.get("selected") and not compaction.protected(job) and runtime_lower in {
+        "llama.cpp", "glimmer", "strata", "llm"}:
+      # Only retry an actual context refusal. Probe the same placement rules
+      # with space reserved for a checkpoint, never with a different model.
+      if any("too small for estimated prompt + output" in normalize_text(item.get("reason"))
+             for item in [route, *route.get("candidates", [])]):
+        job["compactHistory"] = True
+        body = job_spec.get("payload") if isinstance(job_spec, dict) else None
+        parts = compaction.split_history(body.get("messages")) if isinstance(body, dict) else None
+        if parts:
+          messages = compaction.handoff(parts, " " * (3 * compaction.SUMMARY_LIMIT))
+          probe = dict(job, jobSpec=dict(job_spec, payload=dict(body, messages=messages)))
+          retry = select_route(payload, probe, runtime_registry, selected_host)
+          selected_runtime = (retry.get("selected") or {}).get("runtimeName") or runtime_lower
+          if retry.get("selected") and selected_runtime in {"llama.cpp", "glimmer", "strata"}:
+            route = retry
     if commandcode_overflow_eligible(job, route):
       # Low-tier text work overflows to free external capacity instead of
       # queueing behind GPU jobs. The local registration path below runs it
@@ -12126,6 +12146,8 @@ def fleet_concurrent_jobs() -> int:
 
 
 def commandcode_overflow_eligible(job: Dict[str, Any], route: Optional[Dict[str, Any]] = None) -> bool:
+  if compaction.protected(job):
+    return False
   if route and ((route.get("selected") or {}).get("immediate") or any(
       item.get("available") and item.get("immediate") for item in route.get("candidates", []))):
     return False
@@ -13654,6 +13676,77 @@ def resume_runtime_dispatch(runtime_name: str, runtime_registry: Dict[str, Dict[
   return resumed
 
 
+def summary_target(registry, host):
+  candidates = []
+
+  def consider(owner, runtime, model, capacity):
+    if runtime in {"glimmer", "llama.cpp"} and model and str(capacity).isdigit() and int(capacity) >= 16384:
+      candidates.append((int(capacity), owner, runtime, model))
+
+  local = {name: entry for name, entry in registry.items() if name in {"llama.cpp", "glimmer"}}
+  for entry in list_runtime_statuses(local):
+    if entry.get("status") == "running":
+      consider(host, entry.get("runtimeName"), entry.get("openaiModelId") or entry.get("model"), entry.get("contextLength"))
+  for peer, urls in configured_peers().items():
+    if peer_is_quarantined(peer):
+      continue
+    for url in urls.split("|"):
+      try:
+        snapshot = peer_request_json(url, "/snapshot", timeout_ms=peer_timeout_ms())
+      except Exception:
+        continue
+      for entry in snapshot.get("runtimes", []):
+        if entry.get("status") == "running":
+          consider(peer, entry.get("runtimeName"), entry.get("openaiModelId") or entry.get("model"), entry.get("contextLength"))
+      break
+  if not candidates:
+    raise RuntimeError("No running local summary model with a known context window")
+  return max(candidates, key=lambda candidate: candidate[0])
+
+
+def compact_job(job, registry, cancel):
+  host = job["executionHostId"]
+  capacity, owner, runtime, model = summary_target(registry, host)
+  deadline = time.monotonic() + 1800
+
+  def summarize(body):
+    if cancel.is_set():
+      raise CancelledJobError("cancelled during compaction")
+    request = {
+      "handleId": f"summary-{uuid.uuid4().hex}", "runtimeName": runtime, "profileName": model,
+      "targetHostId": owner, "priority": job_priority(job),
+      "jobSpec": {"kind": runtime + "-chat", "localSummary": True, "payload": dict(body, model=model)}
+    }
+    accepted = submit_job(request, registry, host)
+    if not accepted.get("accepted"):
+      raise RuntimeError(accepted.get("error") or "Local summary rejected")
+    child = accepted["remoteJobId"]
+    if not accepted.get("forwarded"):
+      start_registered_job(child, registry)
+    while not cancel.is_set() and time.monotonic() < deadline:
+      status = wait_job_status(child, timeout_ms=1000)
+      if not status or status["status"] in {"fail", "cancelled"}:
+        raise RuntimeError((status or {}).get("message") or "Local summary unavailable")
+      if status["status"] == "success":
+        choice = status["result"]["choices"][0]
+        if choice.get("finish_reason") != "stop":
+          raise RuntimeError("Local checkpoint was incomplete")
+        return choice["message"]["content"]
+    cancel_job({"remoteJobId": child})
+    if cancel.is_set():
+      raise CancelledJobError("cancelled during compaction")
+    raise RuntimeError("Local compaction timed out")
+
+  spec = job["jobSpec"]
+  body = spec["payload"]
+  messages = compaction.compact(body["messages"], capacity, summarize)
+  compacted = dict(job, jobSpec=dict(spec, payload=dict(body, messages=messages)))
+  placement = local_route_state(compacted, registry, host)
+  if not placement.get("available"):
+    raise RuntimeError(placement.get("reason") or "Compacted conversation does not fit")
+  return compacted
+
+
 def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[str, Any]]) -> None:
   execution_host_id = ""
   call_identity: Dict[str, str] = {}
@@ -13691,6 +13784,22 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
   gate = execution_gate_for(device_id)
   try:
     wait_for_dispatch_resume(cancel_event)
+    # Child jobs need the same GPU gate. Never hold it while waiting on them.
+    compacted = None
+    if initial.get("compactHistory"):
+      try:
+        compacted = compact_job(initial, runtime_registry, cancel_event)
+      except CancelledJobError:
+        raise
+      except Exception as err:
+        if cancel_event.is_set():
+          raise CancelledJobError("cancelled during compaction") from err
+        with _LOCK:
+          message = f"Local compaction failed: {err}"
+          initial.update(status="fail", message=message, error={"message": message},
+                         finishedAt=utc_now_iso(), finishedEpoch=time.time())
+          persist_durable_job(initial)
+        return
     if latency_guideline_preflight_rehome(remote_job_id, initial):
       return
     if try_external_overflow_job(remote_job_id, runtime_registry):
@@ -13986,7 +14095,7 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
 
     try:
       result = execute_job(
-        job,
+        compacted or job,
         runtime_registry,
         on_capacity_wait=wait_for_capacity,
         on_capacity_ready=capacity_ready,
