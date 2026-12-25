@@ -13972,23 +13972,20 @@ def resume_runtime_dispatch(runtime_name: str, runtime_registry: Dict[str, Dict[
   return resumed
 
 
-def summary_target(registry, host):
-  # Summary children are submitted as explicit-target jobs, so they wait
-  # behind whatever the target host is already running. Prefer an idle
-  # large-context runtime over the busy max-context one: the parent is
-  # usually waiting on its own busy local slot, and pinning children to
-  # that same slot is what stalls compaction until its deadline.
-  candidates = []
+def summary_capacity(registry, host):
+  # Summary children are pool-routed, so placement (including idle hosts)
+  # is the pool router's job. This only bounds fragment sizing: the largest
+  # context among running glimmer/llama.cpp runtimes, local or peer.
+  capacities = []
 
-  def consider(owner, runtime, model, capacity, idle):
+  def consider(runtime, model, capacity):
     if runtime in {"glimmer", "llama.cpp"} and model and str(capacity).isdigit() and int(capacity) >= 16384:
-      candidates.append((idle, int(capacity), owner, runtime, model))
+      capacities.append(int(capacity))
 
   local = {name: entry for name, entry in registry.items() if name in {"llama.cpp", "glimmer"}}
-  local_idle = queue_depth() == 0
   for entry in list_runtime_statuses(local):
     if entry.get("status") == "running":
-      consider(host, entry.get("runtimeName"), entry.get("openaiModelId") or entry.get("model"), entry.get("contextLength"), local_idle)
+      consider(entry.get("runtimeName"), entry.get("openaiModelId") or entry.get("model"), entry.get("contextLength"))
   for peer, urls in configured_peers().items():
     if peer_is_quarantined(peer):
       continue
@@ -13997,23 +13994,18 @@ def summary_target(registry, host):
         snapshot = peer_request_json(url, "/snapshot", timeout_ms=peer_timeout_ms())
       except Exception:
         continue
-      peer_idle = snapshot.get("queueDepth") == 0
       for entry in snapshot.get("runtimes", []):
         if entry.get("status") == "running":
-          consider(peer, entry.get("runtimeName"), entry.get("openaiModelId") or entry.get("model"), entry.get("contextLength"), peer_idle)
+          consider(entry.get("runtimeName"), entry.get("openaiModelId") or entry.get("model"), entry.get("contextLength"))
       break
-  if not candidates:
+  if not capacities:
     raise RuntimeError("No running local summary model with a known context window")
-  idle_candidates = [candidate for candidate in candidates if candidate[0]]
-  pool = idle_candidates or candidates
-  _, capacity, owner, runtime, model = max(pool, key=lambda candidate: candidate[1])
-  return capacity, owner, runtime, model
+  return max(capacities)
 
 
 def compact_job(job, registry, cancel):
   host = job["executionHostId"]
-  # Only the capacity bound is used now; summary children are pool-routed.
-  capacity, *_ = summary_target(registry, host)
+  capacity = summary_capacity(registry, host)
   deadline = time.monotonic() + 1800
 
   def summarize(body):
@@ -14023,7 +14015,7 @@ def compact_job(job, registry, cancel):
     # concrete runtime: pool placement (and latency-guideline rehome) can
     # put them on any idle large-context runtime anywhere. The requirement
     # is the payload's own estimated size, so a chosen runtime always fits
-    # the fragment; summary_target's capacity only bounds fragment sizing.
+    # the fragment; summary_capacity only bounds fragment sizing.
     request = {
       "handleId": f"summary-{uuid.uuid4().hex}", "runtimeName": "llm", "profileName": "llm",
       "priority": job_priority(job),

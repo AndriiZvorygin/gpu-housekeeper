@@ -96,48 +96,24 @@ class CompactionTests(unittest.TestCase):
     self.assertTrue(server.rehome_allowed(child, 'other'))
     self.assertFalse(server.rehome_allowed(parent, 'other'))
 
-  def test_largest_running_local_runtime(self):
-    with patch.object(server, 'configured_peers', return_value={'large':'http://large'}), \
-         patch.object(server, 'peer_request_json', return_value={'runtimes':[
-           dict(runtimeName='glimmer', status='running', contextLength=524288, model='large'),
-           dict(runtimeName='commandcode', status='running', contextLength=1000000, model='external')]}):
-      self.assertEqual(server.summary_target({}, 'small'),
-                       (524288, 'large', 'glimmer', 'large'))
-
-  def test_idle_large_context_beats_busy_max_context(self):
-    # The parent compaction job waits on its busy local Glimmer slot; summary
-    # children must prefer the idle large-context peer instead of contending
-    # for the exact slot the parent cannot get.
-    def peer_snapshot(_url, _path, **_kwargs):
-      return {'hostId': 'swac', 'queueDepth': 0, 'runtimes': [
-        dict(runtimeName='glimmer', status='running', contextLength=524288,
-             model='meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K'),
-        dict(runtimeName='llama.cpp', status='running', contextLength=65536,
-             model='jakeatx/Qwen4-35B-A3B-ATX-12GB-3.5bpw-GGUF')]}
-    with patch.object(server, 'configured_peers', return_value={'swac': 'http://swac:18886'}), \
-         patch.object(server, 'peer_request_json', side_effect=peer_snapshot), \
-         patch.object(server, 'queue_depth', return_value=1), \
-         patch.object(server, 'list_runtime_statuses', return_value=[
-           dict(runtimeName='glimmer', status='running', contextLength=524288,
-                openaiModelId='meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K')]):
-      self.assertEqual(server.summary_target({}, 'mriczo'),
-                       (524288, 'swac', 'glimmer',
-                        'meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K'))
-
-  def test_busy_large_context_is_used_when_no_idle_target_exists(self):
+  def test_summary_capacity_is_largest_running_chat_runtime(self):
+    # Fragment sizing only needs a bound: the largest context among running
+    # glimmer/llama.cpp runtimes, local or peer. Placement (idle first) is
+    # the llm pool router's job, not this helper's.
     with patch.object(server, 'configured_peers', return_value={'large': 'http://large'}), \
-         patch.object(server, 'peer_request_json', side_effect=lambda *a, **k: {'hostId': 'large', 'queueDepth': 0, 'runtimes': []}), \
+         patch.object(server, 'peer_request_json', return_value={'runtimes': [
+           dict(runtimeName='glimmer', status='running', contextLength=524288, model='large'),
+           dict(runtimeName='llama.cpp', status='running', contextLength=65536, model='small'),
+           dict(runtimeName='commandcode', status='running', contextLength=1000000, model='external')]}), \
          patch.object(server, 'list_runtime_statuses', return_value=[
-           dict(runtimeName='glimmer', status='running', contextLength=524288,
+           dict(runtimeName='glimmer', status='running', contextLength=262144,
                 openaiModelId='meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K')]):
-      self.assertEqual(server.summary_target({}, 'mriczo'),
-                       (524288, 'mriczo', 'glimmer',
-                        'meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K'))
+      self.assertEqual(server.summary_capacity({}, 'small'), 524288)
 
   def test_summary_children_are_llm_pool_jobs(self):
     # Compaction children must be submitted through the llm pool so any idle
     # large-context runtime anywhere can take them, not pinned to one host's
-    # concrete runtime. The capacity bound still comes from summary_target.
+    # concrete runtime. The capacity bound still comes from summary_capacity.
     job = {'executionHostId': 'small',
            'jobSpec': {'kind': 'llm-chat',
                        'payload': {'messages': [
@@ -148,7 +124,7 @@ class CompactionTests(unittest.TestCase):
     def submit(request, _registry, _host):
       captured.append(request)
       return {'accepted': True, 'remoteJobId': 'child-1', 'forwarded': False}
-    with patch.object(server, 'summary_target', return_value=(32768, 'small', 'glimmer', 'glimmer')), \
+    with patch.object(server, 'summary_capacity', return_value=32768), \
          patch.object(server, 'submit_job', side_effect=submit), \
          patch.object(server, 'start_registered_job'), \
          patch.object(server, 'wait_job_status', return_value={
@@ -202,7 +178,7 @@ class CompactionTests(unittest.TestCase):
          patch.dict(server._JOB_REHOME_EVENTS, {}, clear=True), patch.object(server, 'persist_durable_job'), \
          patch.object(server, 'record_queue_transition'), patch.object(server, 'local_route_state', side_effect=local), \
          patch.object(server, 'select_llm_pool_route', side_effect=pool_route), \
-         patch.object(server, 'execute_job', side_effect=run), patch.object(server, 'summary_target', return_value=(32768,'small','glimmer','glimmer')):
+         patch.object(server, 'execute_job', side_effect=run), patch.object(server, 'summary_capacity', return_value=32768):
       response = server.submit_job(request, registry, 'small')
       self.assertTrue(response['accepted'], response)
       parent = response['remoteJobId']
