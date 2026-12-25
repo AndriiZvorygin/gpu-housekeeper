@@ -1,0 +1,17 @@
+su name gpu housekeeper routing configuration be json map def
+su name schema version ob num 1 ya
+su name route priority ob num 0 ya
+su name throughput prior model ob text "qwen3.5:9b" ya
+su name throughput prior tokens per second ob num 43.2859 ya
+su name queue depth cap ob num 3 ya
+su name llm pool runtimes ob text "[\"glimmer\", \"llama.cpp\", \"strata\", \"qwen4_fast\", \"ollama\"]" ya
+su name queue wait seconds ob num 30 ya
+su name latency guideline interval seconds ob num 5 ya
+su name external overflow wait seconds ob num 120 ya
+su name external overflow runtimes ob text "[\"strata\", \"glimmer\", \"llama.cpp\", \"qwen4_fast\", \"llm\"]" ya
+su name external overflow efforts ob text "[\"high\", \"xhigh\"]" ya
+su name codex overflow model ob text "gpt-6-luna" ya
+su name codex overflow effort ob text "xhigh" ya
+su name commandcode overflow models ob text "[\"command-code-latest\"]" ya
+su name commandcode overflow threshold ob num 3 ya
+prah

@@ -244,15 +244,22 @@ def llm_pool_capabilities(
 
 def llm_pool_member_candidates(
   runtime_statuses: List[Dict[str, Any]],
-  ollama_models: Optional[List[Dict[str, Any]]] = None
+  ollama_models: Optional[List[Dict[str, Any]]] = None,
+  allowed_runtimes: Optional[set] = None
 ) -> List[Dict[str, Any]]:
-  """Describe exact configured chat models exposed by Housekeeper runtime status."""
+  """Describe exact configured chat models exposed by Housekeeper runtime status.
+
+  ``allowed_runtimes`` is the routing table's pool membership; None means
+  every runtime with a known job kind (the pre-table behavior).
+  """
   members: List[Dict[str, Any]] = []
   catalog = ollama_models if isinstance(ollama_models, list) else []
   for runtime_status in runtime_statuses if isinstance(runtime_statuses, list) else []:
     if not isinstance(runtime_status, dict):
       continue
     runtime_name = normalize_text(runtime_status.get("runtimeName")).lower()
+    if allowed_runtimes is not None and runtime_name not in allowed_runtimes:
+      continue
     job_kind = LLM_POOL_RUNTIME_JOB_KINDS.get(runtime_name)
     if not job_kind:
       continue

@@ -1,6 +1,6 @@
 import unittest
 
-from housekeeper_policy import metrics, models, routing, tiering
+from housekeeper_policy import metrics, models, routing, routing_table, tiering
 
 
 def _chat_job(content, **extra):
@@ -467,3 +467,82 @@ class HousekeeperPolicyTests(unittest.TestCase):
     }
     selected, _policy = routing.select_llm_pool_candidate([local, peer], "mriczo", max_queue_depth=3)
     self.assertIs(selected, local)
+
+
+class RoutingTableTests(unittest.TestCase):
+  FALLBACKS = {
+    "routePriority": 0,
+    "throughputPriorModel": "",
+    "throughputPriorTokensPerSecond": 0.0,
+    "maxQueueDepth": 3,
+    "poolRuntimes": None,
+    "queueWaitSeconds": 30.0,
+    "latencyGuidelineIntervalSeconds": 5.0,
+    "externalOverflowWaitSeconds": 120.0,
+    "externalOverflowRuntimes": ["strata", "glimmer", "llama.cpp", "qwen4_fast", "llm"],
+    "externalOverflowEfforts": ["high", "xhigh"],
+    "codexOverflowModel": "gpt-6-luna",
+    "codexOverflowEffort": "xhigh",
+    "commandcodeOverflowModels": ["default-model"],
+    "commandcodeOverflowThreshold": 3,
+  }
+
+  def build(self, fields):
+    return routing_table.build_routing_table(fields, dict(self.FALLBACKS))
+
+  def test_missing_fields_fall_back_to_env_defaults(self):
+    table = self.build({})
+    self.assertEqual(table["queueWaitSeconds"], 30.0)
+    self.assertEqual(table["externalOverflowWaitSeconds"], 120.0)
+    self.assertEqual(table["codexOverflow"], {"model": "gpt-6-luna", "effort": "xhigh"})
+    self.assertEqual(table["commandcodeOverflow"], {"models": ["default-model"], "threshold": 3})
+    self.assertIsNone(table["poolRuntimes"])
+
+  def test_table_wins_over_fallbacks(self):
+    table = self.build({
+      "queue wait seconds": 45,
+      "external overflow wait seconds": 90,
+      "codex overflow model": "gpt-6-luna",
+      "codex overflow effort": "high",
+      "commandcode overflow threshold": 5,
+      "queue depth cap": 7,
+      "route priority": 100,
+    })
+    self.assertEqual(table["queueWaitSeconds"], 45.0)
+    self.assertEqual(table["externalOverflowWaitSeconds"], 90.0)
+    self.assertEqual(table["codexOverflow"]["effort"], "high")
+    self.assertEqual(table["commandcodeOverflow"]["threshold"], 5)
+    self.assertEqual(table["maxQueueDepth"], 7)
+    self.assertEqual(table["routePriority"], 100)
+
+  def test_json_text_lists_are_parsed_normalized_and_deduped(self):
+    table = self.build({
+      "llm pool runtimes": '["Glimmer", "llama.cpp", "glimmer"]',
+      "external overflow runtimes": '["glimmer", "llm"]',
+      "external overflow efforts": '["HIGH", "xhigh", "high"]',
+      "commandcode overflow models": '["a-model", "b-model"]',
+    })
+    self.assertEqual(table["poolRuntimes"], ["glimmer", "llama.cpp"])
+    self.assertEqual(table["externalOverflowRuntimes"], ["glimmer", "llm"])
+    self.assertEqual(table["externalOverflowEfforts"], ["high", "xhigh"])
+    self.assertEqual(table["commandcodeOverflow"]["models"], ["a-model", "b-model"])
+
+  def test_invalid_values_fall_back(self):
+    table = self.build({
+      "queue wait seconds": "soon",
+      "latency guideline interval seconds": -4,
+      "external overflow runtimes": '["glimmer", 42]',  # non-string item: unparseable
+      "commandcode overflow threshold": 0,
+      "throughput prior tokens per second": float("inf"),
+    })
+    self.assertEqual(table["queueWaitSeconds"], 30.0)
+    self.assertEqual(table["latencyGuidelineIntervalSeconds"], 1.0)  # clamped, as before
+    self.assertEqual(table["externalOverflowRuntimes"], self.FALLBACKS["externalOverflowRuntimes"])
+    self.assertEqual(table["commandcodeOverflow"]["threshold"], 1)  # clamped, as before
+    self.assertEqual(table["throughputPrior"]["tokensPerSecond"], 0.0)
+
+  def test_numeric_bounds_are_clamped(self):
+    table = self.build({"route priority": 200000, "queue depth cap": 5000, "queue wait seconds": -1})
+    self.assertEqual(table["routePriority"], 100000)
+    self.assertEqual(table["maxQueueDepth"], 1000)
+    self.assertEqual(table["queueWaitSeconds"], 0.0)

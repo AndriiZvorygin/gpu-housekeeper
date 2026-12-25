@@ -38,6 +38,7 @@ from urllib.request import Request, urlopen
 import kubernetes_runtime
 import pyac_wire
 from housekeeper_policy import normalize_text, compaction
+from housekeeper_policy import routing_table as routing_table_policy
 from housekeeper_policy.models import (
   LLM_POOL_RUNTIME_JOB_KINDS,
   TURN_SCOPED_THINKING_MODELS,
@@ -1149,27 +1150,66 @@ def job_is_pool_chat_call(job: Dict[str, Any]) -> bool:
 
 
 def routing_config() -> Dict[str, Any]:
+  """Central routing table: routing.pya fields win over env fallbacks.
+
+  Routing decisions only (pools, thresholds, overflow targets); runtime
+  deployment config stays in the environment. See routing.pya.example.
+  """
   fields = read_pya_observation(pya_loading_dir() / "routing.pya", ROUTING_CONFIG_ROOT) or {}
+  return routing_table_policy.build_routing_table(fields, {
+    "routePriority": 0,
+    "throughputPriorModel": "",
+    "throughputPriorTokensPerSecond": 0.0,
+    "maxQueueDepth": 3,
+    "poolRuntimes": None,
+    "queueWaitSeconds": max_queue_wait_env_seconds(),
+    "latencyGuidelineIntervalSeconds": latency_guideline_interval_env_seconds(),
+    "externalOverflowWaitSeconds": external_overflow_wait_env_seconds(),
+    "externalOverflowRuntimes": ["strata", "glimmer", "llama.cpp", "qwen4_fast", "llm"],
+    "externalOverflowEfforts": ["high", "xhigh"],
+    "codexOverflowModel": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_MODEL")) or DEFAULT_CODEX_MODEL,
+    "codexOverflowEffort": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_EFFORT")).lower() or DEFAULT_CODEX_EFFORT,
+    "commandcodeOverflowModels": [
+      item.strip() for item in normalize_text(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_MODELS")).split(",")
+      if item.strip()
+    ] or list(COMMANDCODE_DEFAULT_MODELS),
+    "commandcodeOverflowThreshold": commandcode_overflow_threshold_env(),
+  })
+
+
+def _pool_runtimes_filter() -> Optional[set]:
+  pool_runtimes = routing_config().get("poolRuntimes")
+  return set(pool_runtimes) if pool_runtimes else None
+
+
+def max_queue_wait_env_seconds() -> float:
   try:
-    priority = max(-100_000, min(100_000, int(fields.get("route priority", 0))))
+    return max(0.0, float(os.environ.get("GPU_HOUSEKEEPER_MAX_QUEUE_WAIT_SEC", str(DEFAULT_MAX_QUEUE_WAIT_SECONDS))))
   except (TypeError, ValueError):
-    priority = 0
-  model = normalize_text(fields.get("throughput prior model"))
+    return DEFAULT_MAX_QUEUE_WAIT_SECONDS
+
+
+def latency_guideline_interval_env_seconds() -> float:
   try:
-    tokens_per_second = float(fields.get("throughput prior tokens per second", 0))
+    return max(1.0, float(os.environ.get("GPU_HOUSEKEEPER_LATENCY_GUIDELINE_INTERVAL_SEC", str(DEFAULT_LATENCY_GUIDELINE_INTERVAL_SECONDS))))
   except (TypeError, ValueError):
-    tokens_per_second = 0
-  if not math.isfinite(tokens_per_second) or tokens_per_second <= 0:
-    tokens_per_second = 0
+    return DEFAULT_LATENCY_GUIDELINE_INTERVAL_SECONDS
+
+
+def external_overflow_wait_env_seconds() -> float:
   try:
-    queue_depth_cap = max(0, min(1000, int(fields.get("queue depth cap", 3))))
+    return max(0.0, float(os.environ.get(
+      "GPU_HOUSEKEEPER_QUEUE_WAIT_EXTERNAL_OVERFLOW_SEC",
+      str(DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS))))
   except (TypeError, ValueError):
-    queue_depth_cap = 3
-  return {
-    "routePriority": priority,
-    "throughputPrior": {"modelName": model, "tokensPerSecond": tokens_per_second},
-    "maxQueueDepth": queue_depth_cap
-  }
+    return DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS
+
+
+def commandcode_overflow_threshold_env() -> int:
+  try:
+    return max(1, int(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_OVERFLOW_CONCURRENT", "3")))
+  except (TypeError, ValueError):
+    return 3
 
 
 def route_priority() -> int:
@@ -4568,19 +4608,11 @@ def preferred_residence_host(payload: Dict[str, Any], job: Dict[str, Any]) -> st
 
 
 def max_queue_wait_seconds() -> float:
-  raw = os.environ.get("GPU_HOUSEKEEPER_MAX_QUEUE_WAIT_SEC", str(DEFAULT_MAX_QUEUE_WAIT_SECONDS))
-  try:
-    return max(0.0, float(raw))
-  except (TypeError, ValueError):
-    return DEFAULT_MAX_QUEUE_WAIT_SECONDS
+  return routing_config()["queueWaitSeconds"]
 
 
 def latency_guideline_interval_seconds() -> float:
-  raw = os.environ.get("GPU_HOUSEKEEPER_LATENCY_GUIDELINE_INTERVAL_SEC", str(DEFAULT_LATENCY_GUIDELINE_INTERVAL_SECONDS))
-  try:
-    return max(1.0, float(raw))
-  except (TypeError, ValueError):
-    return DEFAULT_LATENCY_GUIDELINE_INTERVAL_SECONDS
+  return routing_config()["latencyGuidelineIntervalSeconds"]
 
 
 def parse_iso_epoch(value: Any) -> float:
@@ -4907,8 +4939,12 @@ def latency_guideline_preflight_rehome(remote_job_id: str, job: Dict[str, Any]) 
 # codex-overflow runtime and re-dispatches through the non-GPU gate path.
 # Low/medium-effort jobs stay local (or CommandCode at submission); a
 # targetHostId pin always wins.
-CODEX_OVERFLOW_RUNTIMES = {"strata", "glimmer", "llama.cpp", "qwen4_fast", "llm"}
-CODEX_OVERFLOW_EFFORTS = {"high", "xhigh"}
+def external_overflow_eligible_runtime(runtime_name: str) -> bool:
+  return normalize_text(runtime_name).lower() in routing_config()["externalOverflowRuntimes"]
+
+
+def external_overflow_eligible_effort(effort: str) -> bool:
+  return normalize_text(effort).lower() in routing_config()["externalOverflowEfforts"]
 
 
 def job_reasoning_effort(job: Dict[str, Any]) -> str:
@@ -4948,7 +4984,7 @@ def external_overflow_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
         continue
       if normalize_text(job.get("targetHostId")):
         continue
-      if normalize_text(job.get("runtimeName")).lower() not in CODEX_OVERFLOW_RUNTIMES \
+      if not external_overflow_eligible_runtime(job.get("runtimeName")) \
           and not is_logical_llm_pool_job(job):
         continue
       spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
@@ -4958,7 +4994,7 @@ def external_overflow_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
         # Codex overflow is text-only here. Image turns remain on a vision-capable
         # Glimmer/Qwen4 route instead of silently losing their attachment.
         continue
-      if job_reasoning_effort(job) not in CODEX_OVERFLOW_EFFORTS:
+      if not external_overflow_eligible_effort(job_reasoning_effort(job)):
         continue
       event = _JOB_REHOME_EVENTS.get(remote_job_id)
       if event is not None and event.is_set():
@@ -5272,7 +5308,7 @@ def llm_pool_route_candidates(
       if "ollama" in runtime_registry:
         catalog = ollama_model_catalog()
         ollama_models = catalog.get("models", []) if catalog.get("available") else []
-      members = llm_pool_member_candidates(statuses, ollama_models)
+      members = llm_pool_member_candidates(statuses, ollama_models, _pool_runtimes_filter())
       if members:
         for member in members:
           add_member(member, local_host_id)
@@ -5318,7 +5354,7 @@ def llm_pool_route_candidates(
     statuses = endpoint_snapshot.get("runtimes") if isinstance(endpoint_snapshot.get("runtimes"), list) else []
     ollama_catalog = endpoint_snapshot.get("ollamaModelCatalog") if isinstance(endpoint_snapshot.get("ollamaModelCatalog"), dict) else {}
     ollama_models = ollama_catalog.get("models", []) if ollama_catalog.get("available") else []
-    members = llm_pool_member_candidates(statuses, ollama_models)
+    members = llm_pool_member_candidates(statuses, ollama_models, _pool_runtimes_filter())
     if not members:
       candidates.append({
         "hostId": peer_name, "url": endpoint_used, "available": False, "immediate": False,
@@ -12346,18 +12382,13 @@ COMMANDCODE_MAX_EFFORT = {
 
 def commandcode_config() -> Dict[str, Any]:
   """External free-model overflow capacity (CommandCode Provider API)."""
-  raw_models = normalize_text(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_MODELS"))
-  models = [item.strip() for item in raw_models.split(",") if item.strip()] or list(COMMANDCODE_DEFAULT_MODELS)
-  try:
-    threshold = max(1, int(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_OVERFLOW_CONCURRENT", "3")))
-  except (TypeError, ValueError):
-    threshold = 3
+  overflow = routing_config()["commandcodeOverflow"]
   return {
     "baseUrl": normalize_text(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_BASE_URL"))
       or "https://api.commandcode.ai/provider/v1",
     "apiKey": normalize_text(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_API_KEY")),
-    "models": models,
-    "threshold": threshold,
+    "models": overflow["models"],
+    "threshold": overflow["threshold"],
   }
 
 
@@ -12421,13 +12452,13 @@ def codex_failure_eligible(job: Dict[str, Any]) -> bool:
     return False
   if normalize_text(job.get("targetHostId")).lower():
     return False
-  if normalize_text(job.get("runtimeName")).lower() not in CODEX_OVERFLOW_RUNTIMES \
+  if not external_overflow_eligible_runtime(job.get("runtimeName")) \
       and not is_logical_llm_pool_job(job):
     return False
   spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
   if not isinstance(spec.get("payload"), dict) or not isinstance(spec["payload"].get("messages"), list):
     return False
-  return job_reasoning_effort(job) in CODEX_OVERFLOW_EFFORTS
+  return external_overflow_eligible_effort(job_reasoning_effort(job))
 
 
 def convert_job_to_external(job: Dict[str, Any], runtime_name: str) -> Dict[str, Any]:
@@ -12526,14 +12557,7 @@ DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS = 120.0
 
 
 def external_overflow_queue_wait_seconds() -> float:
-  raw = os.environ.get(
-    "GPU_HOUSEKEEPER_QUEUE_WAIT_EXTERNAL_OVERFLOW_SEC",
-    str(DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS),
-  )
-  try:
-    return max(0.0, float(raw))
-  except (TypeError, ValueError):
-    return DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS
+  return routing_config()["externalOverflowWaitSeconds"]
 
 
 def codex_overflow_config() -> Dict[str, Any]:
@@ -12546,8 +12570,8 @@ def codex_overflow_config() -> Dict[str, Any]:
     "authFile": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_AUTH_FILE")) or DEFAULT_CODEX_AUTH_FILE,
     "tokenUrl": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_TOKEN_URL")) or DEFAULT_CODEX_TOKEN_URL,
     "clientId": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_CLIENT_ID")) or DEFAULT_CODEX_CLIENT_ID,
-    "model": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_MODEL")) or DEFAULT_CODEX_MODEL,
-    "effort": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_EFFORT")).lower() or DEFAULT_CODEX_EFFORT,
+    "model": routing_config()["codexOverflow"]["model"],
+    "effort": routing_config()["codexOverflow"]["effort"],
     "serviceTier": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_SERVICE_TIER")) or DEFAULT_CODEX_SERVICE_TIER,
     "timeoutSec": timeout,
   }
