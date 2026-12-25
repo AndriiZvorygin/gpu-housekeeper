@@ -6762,6 +6762,7 @@ def refresh_forwarded_job(remote_job_id: str, wait_timeout_ms: int = 0, after: O
       current["message"] = f"forwarded job status unavailable: {normalize_text(err) or 'peer request failed'}"
       age = job_age_seconds(current)
       lost = missing and age > forwarded_job_missing_grace_seconds()
+      reclaimed = False
       if not lost and failures >= peer_failure_limit() and age > forwarded_job_missing_grace_seconds():
         # The peer is unreachable (not merely missing the job): reclaim
         # the proxy into the local queue so the rehome/overflow sweeps
@@ -6784,19 +6785,25 @@ def refresh_forwarded_job(remote_job_id: str, wait_timeout_ms: int = 0, after: O
           f"[gpu-housekeeper] reclaimed forwarded job {remote_job_id} from unavailable peer {peer_host_id}",
           flush=True
         )
-        return
-      terminal = lost or (not peer_host_id and failures >= peer_failure_limit())
-      if not terminal:
-        try:
-          persist_durable_job(current)
-        except Exception as persist_error:
-          print(f"[gpu-housekeeper] could not persist forwarded job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
-        return
-      lost_message = (
-        f"peer {peer_host_id} no longer has job {normalize_text(job.get('peerJobId')) or remote_job_id}; "
-        "the execution host lost it, most likely because its Housekeeper restarted"
-      )
-      unavailable_message = current["message"]
+        reclaimed = True
+      else:
+        terminal = lost or (not peer_host_id and failures >= peer_failure_limit())
+        if not terminal:
+          try:
+            persist_durable_job(current)
+          except Exception as persist_error:
+            print(f"[gpu-housekeeper] could not persist forwarded job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
+          return
+        lost_message = (
+          f"peer {peer_host_id} no longer has job {normalize_text(job.get('peerJobId')) or remote_job_id}; "
+          "the execution host lost it, most likely because its Housekeeper restarted"
+        )
+        unavailable_message = current["message"]
+    if reclaimed:
+      # Forwarded jobs have no worker thread; without one the rehome
+      # event nobody waits on and the job would sit queued forever.
+      start_registered_job(remote_job_id, state.RUNTIME_REGISTRY)
+      return
     finalize_forwarded_job(
       remote_job_id,
       lost_message if lost else unavailable_message,
