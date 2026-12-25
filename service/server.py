@@ -6534,55 +6534,154 @@ def submit_job(
                   f"({fleet_concurrent_jobs()} concurrent jobs)",
       }
     selected = route.get("selected") or {}
-    qwen4_route_reserved = normalize_text(route.get("selectionPolicy")).startswith("qwen4-pool-")
-    glimmer_route_reserved = (
-      normalize_text(job.get("runtimeName")).lower() == "glimmer" and bool(selected)
-    )
-    if glimmer_route_reserved:
-      reserve_glimmer_route(selected.get("hostId") or selected_host)
-    if route.get("forwarded"):
+    # Forwarding is best-effort per host. A definitive peer rejection (an
+    # HTTP error response or an explicit accepted:false) must not fail the
+    # turn while another host or an external provider remains untried, so
+    # re-select excluding the failed host and try again. Transport failures
+    # stay fail-fast: the peer may have accepted the idempotent submission
+    # even though the response was lost, and a local duplicate would be
+    # worse than a retryable error.
+    tried_forward_hosts = set()
+    last_forward_error = ""
+    glimmer_reserved = False
+
+    def reselect_after_forward_failure(failed_host_id: str) -> Optional[Dict[str, Any]]:
+      """Re-run selection excluding every host whose forward already failed.
+
+      Returns the next route with a selection, or None when no untried
+      option remains. Explicit host pins stay strict and are never rehomed.
+      """
+      tried_forward_hosts.add(normalize_text(failed_host_id).lower())
+      if target_host_id:
+        return None
+      reselect_payload = {
+        **payload,
+        "routing": {
+          **(payload.get("routing") if isinstance(payload.get("routing"), dict) else {}),
+          "visitedHosts": list(dict.fromkeys([*route_visited_hosts(payload), *tried_forward_hosts])),
+        },
+      }
+      next_route = select_route(reselect_payload, job, runtime_registry, selected_host)
+      if not next_route.get("selected"):
+        return None
+      if normalize_text((next_route.get("selected") or {}).get("hostId")).lower() in tried_forward_hosts:
+        return None
+      return next_route
+
+    while route.get("forwarded") and route.get("selected"):
+      selected = route.get("selected") or {}
+      attempt_qwen4_reserved = normalize_text(route.get("selectionPolicy")).startswith("qwen4-pool-")
+      attempt_glimmer_reserved = (
+        normalize_text(job.get("runtimeName")).lower() == "glimmer" and bool(selected)
+      )
+      if attempt_glimmer_reserved:
+        reserve_glimmer_route(selected.get("hostId") or selected_host)
+        glimmer_reserved = True
       try:
         result = forward_job_to_peer(payload, job, route)
-        route_elapsed_ms = round((time.monotonic() - route_started) * 1000, 3)
-        record_housekeeper_latency("route", route_elapsed_ms)
-        if result.get("accepted"):
-          job["route"]["routeElapsedMs"] = route_elapsed_ms
-          with _LOCK:
-            try:
-              persist_durable_job(job)
-            except Exception as persist_error:
-              print(f"[gpu-housekeeper] could not persist forwarded route timing {remote_job_id}: {normalize_text(persist_error)}", flush=True)
-          result["route"] = job["route"]
-        if result.get("accepted") and affinity_id and not qwen4_pool_job and not llm_pool_job:
-          remember_session_affinity(affinity_id, normalize_text(result.get("executionHostId")) or normalize_text(selected.get("hostId")))
-        if not result.get("accepted") and qwen4_route_reserved:
-          release_qwen4_route(selected.get("hostId"))
-        if not result.get("accepted") and glimmer_route_reserved:
-          release_glimmer_route(selected.get("hostId"))
-        return result
       except Exception as err:
         peer_host_id = normalize_text(selected.get("hostId"))
         if peer_host_id:
           record_peer_failure(peer_host_id, normalize_text(err) or "forwarded submission failed")
-        if qwen4_route_reserved:
+        if attempt_qwen4_reserved:
           release_qwen4_route(peer_host_id)
-        if glimmer_route_reserved:
+        if attempt_glimmer_reserved:
           release_glimmer_route(peer_host_id)
+          glimmer_reserved = False
+        if not (isinstance(err, PeerRequestError) and err.status_code):
+          return {
+            "accepted": False,
+            "retryable": isinstance(err, PeerRequestError) and err.retryable,
+            "error": f"peer forwarding failed: {normalize_text(err) or 'unknown error'}",
+            "route": {"candidates": route.get("candidates", [])}
+          }
+        last_forward_error = f"peer forwarding failed: {normalize_text(err) or 'unknown error'}"
+        next_route = reselect_after_forward_failure(peer_host_id)
+        if next_route is None:
+          route = {**route, "selected": None, "forwarded": False}
+          break
+        route = next_route
+        continue
+      if result.get("accepted"):
+        route_elapsed_ms = round((time.monotonic() - route_started) * 1000, 3)
+        record_housekeeper_latency("route", route_elapsed_ms)
+        job["route"]["routeElapsedMs"] = route_elapsed_ms
+        with _LOCK:
+          try:
+            persist_durable_job(job)
+          except Exception as persist_error:
+            print(f"[gpu-housekeeper] could not persist forwarded route timing {remote_job_id}: {normalize_text(persist_error)}", flush=True)
+        result["route"] = job["route"]
+        if affinity_id and not qwen4_pool_job and not llm_pool_job:
+          remember_session_affinity(affinity_id, normalize_text(result.get("executionHostId")) or normalize_text(selected.get("hostId")))
+        return result
+      # Definitive peer rejection: try another host before giving up.
+      if attempt_qwen4_reserved:
+        release_qwen4_route(selected.get("hostId"))
+      if attempt_glimmer_reserved:
+        release_glimmer_route(selected.get("hostId"))
+        glimmer_reserved = False
+      last_forward_error = normalize_text(result.get("error")) or "peer rejected forwarded job"
+      next_route = reselect_after_forward_failure(selected.get("hostId"))
+      if next_route is None:
+        route = {**route, "selected": None, "forwarded": False}
+        break
+      route = next_route
+
+    selected = route.get("selected") or {}
+    if not selected:
+      # Every GPU option failed. Fall back to an external provider before
+      # failing the turn; the helpers keep their safety gates (low-tier
+      # text only for CommandCode, high/xhigh effort only for Codex).
+      if commandcode_failure_eligible(job):
+        route = convert_job_to_external(job, "commandcode")
+        runtime_name = "commandcode"
+        profile_name = "commandcode"
+        selected = route["selected"]
+      elif codex_failure_eligible(job):
+        if codex_auth_available():
+          route = convert_job_to_external(job, "codex-overflow")
+          runtime_name = "codex-overflow"
+          profile_name = codex_overflow_config()["model"]
+          selected = route["selected"]
+        else:
+          target = codex_overflow_peer_target(job)
+          if target:
+            forwarded_job = {
+              **job,
+              "runtimeName": "codex-overflow",
+              "deviceId": "codex-overflow",
+              "profileName": codex_overflow_config()["model"],
+              "jobSpec": {
+                **(job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}),
+                "kind": "codex-overflow-chat",
+              },
+            }
+            try:
+              result = forward_job_to_peer(
+                {"routing": job.get("routing") or {}},
+                forwarded_job,
+                {"selected": target, "candidates": [target], "selectionPolicy": "codex-overflow-fallback"},
+              )
+            except Exception as err:
+              result = {"accepted": False, "error": normalize_text(err) or "codex overflow forward failed"}
+            if result.get("accepted"):
+              return result
+            last_forward_error = normalize_text(result.get("error")) or "codex overflow peer rejected job"
+      if not selected:
+        route_elapsed_ms = round((time.monotonic() - route_started) * 1000, 3)
+        record_housekeeper_latency("route", route_elapsed_ms)
         return {
           "accepted": False,
-          "retryable": isinstance(err, PeerRequestError) and err.retryable,
-          "error": f"peer forwarding failed: {normalize_text(err) or 'unknown error'}",
+          "retryable": True,
+          "error": last_forward_error or route.get("reason") or "no executable local or peer GPU target",
           "route": {"candidates": route.get("candidates", [])}
         }
-    if not selected:
-      route_elapsed_ms = round((time.monotonic() - route_started) * 1000, 3)
-      record_housekeeper_latency("route", route_elapsed_ms)
-      return {
-        "accepted": False,
-        "retryable": True,
-        "error": route.get("reason") or "no executable local or peer GPU target",
-        "route": {"candidates": route.get("candidates", [])}
-      }
+    qwen4_route_reserved = normalize_text(route.get("selectionPolicy")).startswith("qwen4-pool-")
+    if normalize_text(job.get("runtimeName")).lower() == "glimmer" and selected and not glimmer_reserved:
+      reserve_glimmer_route(selected.get("hostId") or selected_host)
+      glimmer_reserved = True
+    glimmer_route_reserved = glimmer_reserved
     if llm_pool_job and runtime_name == "commandcode":
       job["llmPoolAlias"] = "llm"
       job["llmPoolRequestDigest"] = llm_pool_digest
@@ -12187,6 +12286,61 @@ def commandcode_overflow_eligible(job: Dict[str, Any], route: Optional[Dict[str,
   if not isinstance(spec.get("payload"), dict) or not isinstance(spec["payload"].get("messages"), list):
     return False
   return classify_job_tier(job) == "low" and fleet_concurrent_jobs() >= commandcode_config()["threshold"]
+
+
+def commandcode_failure_eligible(job: Dict[str, Any]) -> bool:
+  """Last-resort CommandCode eligibility after every GPU route failed.
+
+  Drops the load-shedding gates of commandcode_overflow_eligible (an
+  immediate candidate, fleet concurrency) but keeps the safety gates:
+  low-tier text only, no host pin, chat payload, provider configured.
+  """
+  if compaction.protected(job):
+    return False
+  if not commandcode_enabled() or dispatch_paused():
+    return False
+  if normalize_text(job.get("targetHostId")).lower():
+    return False
+  spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  if not isinstance(spec.get("payload"), dict) or not isinstance(spec["payload"].get("messages"), list):
+    return False
+  return classify_job_tier(job) == "low"
+
+
+def codex_failure_eligible(job: Dict[str, Any]) -> bool:
+  """Last-resort Codex eligibility after every GPU route failed."""
+  if compaction.protected(job):
+    return False
+  if dispatch_paused():
+    return False
+  if normalize_text(job.get("targetHostId")).lower():
+    return False
+  if normalize_text(job.get("runtimeName")).lower() not in CODEX_OVERFLOW_RUNTIMES \
+      and not is_logical_llm_pool_job(job):
+    return False
+  spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  if not isinstance(spec.get("payload"), dict) or not isinstance(spec["payload"].get("messages"), list):
+    return False
+  return job_reasoning_effort(job) in CODEX_OVERFLOW_EFFORTS
+
+
+def convert_job_to_external(job: Dict[str, Any], runtime_name: str) -> Dict[str, Any]:
+  """Rewrite a failed GPU job to an external runtime and return its synthetic route."""
+  job["runtimeName"] = runtime_name
+  job["profileName"] = runtime_name if runtime_name == "commandcode" else codex_overflow_config()["model"]
+  job["deviceId"] = runtime_name
+  job["jobSpec"] = {
+    **(job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}),
+    "kind": runtime_name + "-chat",
+  }
+  return {
+    "selected": {"hostId": runtime_name, "deviceId": runtime_name,
+                 "available": True, "immediate": True, "routePriority": 0},
+    "candidates": [],
+    "forwarded": False,
+    "selectionPolicy": runtime_name + "-fallback",
+    "reason": f"all GPU routes failed; fell back to external {runtime_name}",
+  }
 
 
 def execute_commandcode_job(

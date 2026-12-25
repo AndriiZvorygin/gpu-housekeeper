@@ -7311,6 +7311,174 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertFalse(result["accepted"])
     self.assertEqual(server._JOBS, {})
 
+  def test_peer_http_rejection_reselects_excluding_failed_host(self):
+    payload = {
+      "handleId": "reselect-after-503",
+      "runtimeName": "llama.cpp",
+      "profileName": "glimmer",
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+        "messages": [{"role": "user", "content": "Explain the quarterly results in detail."}],
+        "max_tokens": 1024}},
+    }
+    first_route = {
+      "selected": {"hostId": "macstudio", "url": "http://macstudio:18886", "available": True,
+                   "immediate": True, "deviceId": "apple0", "runtimeName": "llama.cpp"},
+      "candidates": [], "forwarded": True, "selectionPolicy": "session-affinity",
+    }
+    local_route = {
+      "selected": {"hostId": "mriczo", "available": True, "immediate": False,
+                   "deviceId": "gpu0", "runtimeName": "llama.cpp"},
+      "candidates": [], "forwarded": False, "selectionPolicy": "local-queued",
+    }
+    rejection = server.PeerRequestError(
+      'peer request failed 503: {"accepted": false, "error": "context 32,768 too small"}',
+      status_code=503, retryable=True)
+    with patch.object(server, "select_route", side_effect=[first_route, local_route]) as select, \
+         patch.object(server, "forward_job_to_peer", side_effect=rejection) as forward, \
+         patch.object(server, "persist_durable_job"):
+      result = server.submit_job(payload, {"llama.cpp": {}}, "mriczo")
+    self.assertTrue(result["accepted"])
+    self.assertFalse(result["forwarded"])
+    self.assertEqual(result["executionHostId"], "mriczo")
+    forward.assert_called_once()
+    self.assertEqual(select.call_count, 2)
+    self.assertIn("macstudio", select.call_args.args[0]["routing"]["visitedHosts"])
+
+  def test_peer_http_rejection_falls_back_to_commandcode_for_low_tier(self):
+    payload = {
+      "handleId": "commandcode-fallback",
+      "runtimeName": "llama.cpp",
+      "profileName": "glimmer",
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+        "messages": [{"role": "user", "content": "Summarize this paragraph briefly."}],
+        "max_tokens": 256}},
+    }
+    first_route = {
+      "selected": {"hostId": "macstudio", "url": "http://macstudio:18886", "available": True,
+                   "immediate": True, "deviceId": "apple0", "runtimeName": "llama.cpp"},
+      "candidates": [], "forwarded": True, "selectionPolicy": "session-affinity",
+    }
+    no_route = {"selected": None, "candidates": [], "forwarded": False,
+                "reason": "no executable local or peer GPU target"}
+    rejection = server.PeerRequestError("peer request failed 503: no fit", status_code=503, retryable=True)
+    with patch.object(server, "select_route", side_effect=[first_route, no_route]), \
+         patch.object(server, "forward_job_to_peer", side_effect=rejection), \
+         patch.object(server, "commandcode_enabled", return_value=True), \
+         patch.object(server, "dispatch_paused", return_value=False), \
+         patch.object(server, "persist_durable_job"):
+      result = server.submit_job(payload, {"llama.cpp": {}}, "mriczo")
+    self.assertTrue(result["accepted"])
+    self.assertEqual(result["route"]["selectionPolicy"], "commandcode-fallback")
+    registered = next(iter(server._JOBS.values()))
+    self.assertEqual(registered["runtimeName"], "commandcode")
+    self.assertEqual(registered["deviceId"], "commandcode")
+    self.assertEqual(registered["jobSpec"]["kind"], "commandcode-chat")
+
+  def test_transport_failure_does_not_fall_back(self):
+    payload = {
+      "handleId": "transport-no-fallback",
+      "runtimeName": "llama.cpp",
+      "profileName": "glimmer",
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+        "messages": [{"role": "user", "content": "Explain the quarterly results in detail."}],
+        "max_tokens": 1024}},
+    }
+    route = {
+      "selected": {"hostId": "macstudio", "url": "http://macstudio:18886", "available": True,
+                   "immediate": True, "deviceId": "apple0", "runtimeName": "llama.cpp"},
+      "candidates": [], "forwarded": True, "selectionPolicy": "session-affinity",
+    }
+    failure = server.PeerRequestError("peer request failed: connection reset", retryable=True)
+    with patch.object(server, "select_route", return_value=route) as select, \
+         patch.object(server, "forward_job_to_peer", side_effect=failure):
+      result = server.submit_job(payload, {"llama.cpp": {}}, "mriczo")
+    self.assertFalse(result["accepted"])
+    self.assertTrue(result["retryable"])
+    self.assertTrue(result["error"].startswith("peer forwarding failed"))
+    self.assertEqual(server._JOBS, {})
+    select.assert_called_once()
+
+  def test_peer_http_rejection_falls_back_to_codex_locally(self):
+    payload = {
+      "handleId": "codex-fallback-local",
+      "runtimeName": "llama.cpp",
+      "profileName": "glimmer",
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+        "messages": [{"role": "user", "content": "Explain the quarterly results in detail."}],
+        "max_tokens": 1024, "reasoning_effort": "xhigh"}},
+    }
+    first_route = {
+      "selected": {"hostId": "macstudio", "url": "http://macstudio:18886", "available": True,
+                   "immediate": True, "deviceId": "apple0", "runtimeName": "llama.cpp"},
+      "candidates": [], "forwarded": True, "selectionPolicy": "session-affinity",
+    }
+    no_route = {"selected": None, "candidates": [], "forwarded": False,
+                "reason": "no executable local or peer GPU target"}
+    rejection = server.PeerRequestError("peer request failed 503: no fit", status_code=503, retryable=True)
+    with patch.object(server, "select_route", side_effect=[first_route, no_route]), \
+         patch.object(server, "forward_job_to_peer", side_effect=rejection), \
+         patch.object(server, "codex_auth_available", return_value=True), \
+         patch.object(server, "dispatch_paused", return_value=False), \
+         patch.object(server, "persist_durable_job"):
+      result = server.submit_job(payload, {"llama.cpp": {}}, "mriczo")
+    self.assertTrue(result["accepted"])
+    self.assertEqual(result["route"]["selectionPolicy"], "codex-overflow-fallback")
+    registered = next(iter(server._JOBS.values()))
+    self.assertEqual(registered["runtimeName"], "codex-overflow")
+    self.assertEqual(registered["deviceId"], "codex-overflow")
+    self.assertEqual(registered["jobSpec"]["kind"], "codex-overflow-chat")
+
+  def test_peer_http_rejection_falls_back_to_codex_peer(self):
+    payload = {
+      "handleId": "codex-fallback-peer",
+      "runtimeName": "llama.cpp",
+      "profileName": "glimmer",
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+        "messages": [{"role": "user", "content": "Explain the quarterly results in detail."}],
+        "max_tokens": 1024, "reasoning_effort": "high"}},
+    }
+    first_route = {
+      "selected": {"hostId": "macstudio", "url": "http://macstudio:18886", "available": True,
+                   "immediate": True, "deviceId": "apple0", "runtimeName": "llama.cpp"},
+      "candidates": [], "forwarded": True, "selectionPolicy": "session-affinity",
+    }
+    no_route = {"selected": None, "candidates": [], "forwarded": False,
+                "reason": "no executable local or peer GPU target"}
+    rejection = server.PeerRequestError("peer request failed 503: no fit", status_code=503, retryable=True)
+    target = {"hostId": "swac", "url": "http://swac:18886", "deviceId": "codex-overflow",
+              "available": True, "immediate": True}
+    with patch.object(server, "select_route", side_effect=[first_route, no_route]), \
+         patch.object(server, "forward_job_to_peer",
+                      side_effect=[rejection, {"accepted": True, "remoteJobId": "peer-codex-1",
+                                               "executionHostId": "swac"}]) as forward, \
+         patch.object(server, "codex_auth_available", return_value=False), \
+         patch.object(server, "codex_overflow_peer_target", return_value=target), \
+         patch.object(server, "dispatch_paused", return_value=False):
+      result = server.submit_job(payload, {"llama.cpp": {}}, "mriczo")
+    self.assertTrue(result["accepted"])
+    self.assertEqual(forward.call_count, 2)
+    outgoing, job, route = forward.call_args.args
+    self.assertEqual(route["selectionPolicy"], "codex-overflow-fallback")
+    self.assertEqual(job["runtimeName"], "codex-overflow")
+    self.assertEqual(job["jobSpec"]["kind"], "codex-overflow-chat")
+
+  def test_failure_eligibility_keeps_safety_gates(self):
+    low = {"jobSpec": {"payload": {"messages": [{"role": "user", "content": "Summarize this."}]}}}
+    high = {"jobSpec": {"payload": {"messages": [{"role": "user", "content": "Explain the results in detail."}]}}}
+    xhigh = {"runtimeName": "llama.cpp", "jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "Explain the results in detail."}],
+      "reasoning_effort": "xhigh"}}}
+    with patch.object(server, "commandcode_enabled", return_value=True), \
+         patch.object(server, "dispatch_paused", return_value=False):
+      self.assertTrue(server.commandcode_failure_eligible(low))
+      self.assertFalse(server.commandcode_failure_eligible(high))
+      self.assertFalse(server.commandcode_failure_eligible({**low, "targetHostId": "swac"}))
+      self.assertTrue(server.codex_failure_eligible(xhigh))
+      self.assertFalse(server.codex_failure_eligible({**xhigh, "jobSpec": {"payload": {
+        "messages": [{"role": "user", "content": "Explain the results in detail."}],
+        "reasoning_effort": "low"}}}))
+      self.assertFalse(server.codex_failure_eligible({**xhigh, "targetHostId": "swac"}))
+
   def test_no_peer_configuration_preserves_local_submission(self):
     server.configured_peers = lambda: {}
     server.local_route_state = lambda _job, _registry, _host: {
