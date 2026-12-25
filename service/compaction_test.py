@@ -26,6 +26,34 @@ class CompactionTests(unittest.TestCase):
     for payload in calls:
       self.assertLess(server.estimated_prompt_tokens({'jobSpec': {'payload': payload}}), 16384)
 
+  def test_incomplete_length_checkpoint_retries_smaller_fragment(self):
+    attempted_sizes = []
+    accepted_sizes = []
+    def summarize(payload):
+      content = payload['messages'][-1]['content']
+      fragment = content.split('\nNext fragment:\n', 1)[1]
+      attempted_sizes.append(len(fragment))
+      if len(fragment) > 8000:
+        raise server.compaction.IncompleteCheckpointError('length')
+      accepted_sizes.append(len(fragment))
+      return 'checkpoint'
+
+    result = compact(self.messages, 16384, summarize)
+    self.assertTrue(result[1]['content'].endswith('checkpoint'))
+    self.assertGreater(len(attempted_sizes), len(accepted_sizes))
+    self.assertGreater(max(attempted_sizes), 8000)
+    self.assertLessEqual(max(accepted_sizes), 8000)
+
+  def test_non_length_checkpoint_failure_is_not_retried(self):
+    calls = []
+    def summarize(payload):
+      calls.append(payload)
+      raise server.compaction.IncompleteCheckpointError('content_filter')
+
+    with self.assertRaisesRegex(RuntimeError, 'finish_reason=content_filter'):
+      compact(self.messages, 16384, summarize)
+    self.assertEqual(len(calls), 1)
+
   def test_peg_native_tool_syntax_is_sanitized(self):
     messages = [
       dict(role='system', content='rules'),

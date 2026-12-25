@@ -14006,7 +14006,7 @@ def compact_job(job, registry, cancel):
       if status["status"] == "success":
         choice = status["result"]["choices"][0]
         if choice.get("finish_reason") != "stop":
-          raise RuntimeError("Local checkpoint was incomplete")
+          raise compaction.IncompleteCheckpointError(choice.get("finish_reason"))
         return choice["message"]["content"]
     cancel_job({"remoteJobId": child})
     if cancel.is_set():
