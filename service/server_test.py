@@ -9166,6 +9166,26 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     job["routing"]["forwardDepth"] = 2
     self.assertTrue(server.rehome_allowed(job, "mriczo"))
 
+  def test_submit_job_accepts_rehome_return_to_visited_host(self):
+    # A latency-guideline rehome returns a job to a host already in
+    # visitedHosts; the peer must accept it (the cycle guard exempts
+    # rehome forwards). The same payload without the rehome marker is
+    # still rejected as a cycle.
+    payload = {
+      "handleId": "rehome-return", "runtimeName": "glimmer", "profileName": "glimmer",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {"model": "glimmer"}},
+      "routing": {"originHostId": "mriczo", "forwardDepth": 2, "visitedHosts": ["mriczo", "macstudio"]},
+    }
+    with patch.object(server, "select_route", return_value={"selected": {"hostId": "mriczo"}, "forwarded": False}), \
+         patch.object(server, "start_registered_job", return_value=False):
+      rejected = server.submit_job(dict(payload), {"glimmer": {}}, "mriczo")
+      accepted = server.submit_job(
+        {**payload, "routing": {**payload["routing"], "rehome": True}}, {"glimmer": {}}, "mriczo"
+      )
+    self.assertFalse(rejected.get("accepted"), rejected)
+    self.assertIn("cycle", rejected.get("error") or "")
+    self.assertTrue(accepted.get("accepted"), accepted)
+
   def test_latency_guideline_eligible_at_30_seconds_default(self):
     # The local-host budget is 30s from first arrival: at 31s a queued
     # pool job is eligible, at 29s it is not (no env override).

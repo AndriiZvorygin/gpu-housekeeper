@@ -5769,7 +5769,10 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
     "routing": {
       "originHostId": origin,
       "forwardDepth": route_forward_depth(payload) + 1,
-      "visitedHosts": list(dict.fromkeys([*visited, normalize_text(state.HOST_ID)]))
+      "visitedHosts": list(dict.fromkeys([*visited, normalize_text(state.HOST_ID)])),
+      # A latency-guideline rehome is a deliberate rescue move: the peer
+      # must accept it even when it returns to a visited host.
+      **({"rehome": True} if normalize_text(route.get("selectionPolicy")) == "latency-guideline-rehome" else {})
     }
   }
   upload_stream = payload.get("_pyac_upload_stream")
@@ -6246,7 +6249,11 @@ def submit_job(
     if runtime_lower != "strata" or aliases.get(model_routing_name.lower()) != profile_name:
       return {"accepted": False, "error": "modelRoutingName must name a configured alias for this exact Strata model"}
   source = normalize_job_source(payload, source_address)
-  if selected_host.lower() in route_visited_hosts(payload) or route_forward_depth(payload) > MAX_ROUTE_FORWARD_DEPTH:
+  routing = payload.get("routing") if isinstance(payload.get("routing"), dict) else {}
+  if not bool(routing.get("rehome")) and (
+    selected_host.lower() in route_visited_hosts(payload)
+    or route_forward_depth(payload) > MAX_ROUTE_FORWARD_DEPTH
+  ):
     return {"accepted": False, "error": "forwarding cycle or route depth exceeded"}
   if route_forward_depth(payload) > 0 and not parse_bool_env("GPU_HOUSEKEEPER_ACCEPT_FORWARDED", True):
     return {
