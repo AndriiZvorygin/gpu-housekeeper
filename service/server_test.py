@@ -11586,6 +11586,31 @@ class HousekeeperGlimmerRuntimeTests(unittest.TestCase):
     with patch.object(server, "read_pya_observation", return_value=None):
       self.assertEqual(server.routing_config()["maxQueueDepth"], 3)
 
+  def test_routing_config_caches_by_mtime_and_reloads_on_change(self):
+    import os as _os
+    server._ROUTING_TABLE_CACHE.update({"path": None, "mtime": None, "table": None})
+    server._ROUTING_TABLE_WARNED.clear()
+    with tempfile.TemporaryDirectory() as routing_dir:
+      path = pathlib.Path(routing_dir) / "routing.pya"
+      path.write_text(
+        "su name gpu housekeeper routing configuration be json map def\n"
+        "su name schema version ob num 1 ya\n"
+        "su name route priority ob num 42 ya\nprah\n", encoding="utf-8")
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_PYA_DIR": routing_dir}):
+        self.assertEqual(server.routing_config()["routePriority"], 42)
+        # Second read must come from the cache, not the file.
+        with patch.object(server, "read_pya_observation",
+                          side_effect=AssertionError("must not re-read")):
+          self.assertEqual(server.routing_config()["routePriority"], 42)
+        # A rewritten table is picked up on the next read.
+        path.write_text(
+          "su name gpu housekeeper routing configuration be json map def\n"
+          "su name schema version ob num 1 ya\n"
+          "su name route priority ob num 7 ya\nprah\n", encoding="utf-8")
+        _os.utime(path, ns=(path.stat().st_atime_ns + 1_000_000_000,
+                            path.stat().st_mtime_ns + 1_000_000_000))
+        self.assertEqual(server.routing_config()["routePriority"], 7)
+
   def test_llm_pool_route_passes_the_queue_depth_cap(self):
     full_local = {
       "hostId": "mriczo", "runtimeName": "glimmer", "available": True,

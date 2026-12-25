@@ -1149,14 +1149,33 @@ def job_is_pool_chat_call(job: Dict[str, Any]) -> bool:
   return rewritten
 
 
+_ROUTING_TABLE_CACHE: Dict[str, Any] = {"path": None, "mtime": None, "table": None}
+_ROUTING_TABLE_WARNED: set = set()
+
+
 def routing_config() -> Dict[str, Any]:
   """Central routing table: routing.pya fields win over env fallbacks.
 
   Routing decisions only (pools, thresholds, overflow targets); runtime
   deployment config stays in the environment. See routing.pya.example.
+
+  Cached by file mtime: re-read only when the table actually changes.
+  A present-but-unparseable table falls back to env defaults and warns
+  once per file version, instead of failing silently.
   """
-  fields = read_pya_observation(pya_loading_dir() / "routing.pya", ROUTING_CONFIG_ROOT) or {}
-  return routing_table_policy.build_routing_table(fields, {
+  path = pya_loading_dir() / "routing.pya"
+  try:
+    mtime = path.stat().st_mtime_ns
+  except OSError:
+    mtime = None
+  if mtime is not None and _ROUTING_TABLE_CACHE.get("path") == str(path) \
+      and _ROUTING_TABLE_CACHE.get("mtime") == mtime and _ROUTING_TABLE_CACHE.get("table") is not None:
+    return _ROUTING_TABLE_CACHE["table"]
+  fields = read_pya_observation(path, ROUTING_CONFIG_ROOT)
+  if mtime is not None and fields is None and (str(path), mtime) not in _ROUTING_TABLE_WARNED:
+    _ROUTING_TABLE_WARNED.add((str(path), mtime))
+    print(f"[gpu-housekeeper] routing.pya at {path} is unparseable; using env fallbacks", flush=True)
+  table = routing_table_policy.build_routing_table(fields or {}, {
     "routePriority": 0,
     "throughputPriorModel": "",
     "throughputPriorTokensPerSecond": 0.0,
@@ -1175,6 +1194,9 @@ def routing_config() -> Dict[str, Any]:
     ] or list(COMMANDCODE_DEFAULT_MODELS),
     "commandcodeOverflowThreshold": commandcode_overflow_threshold_env(),
   })
+  if mtime is not None:
+    _ROUTING_TABLE_CACHE.update({"path": str(path), "mtime": mtime, "table": table})
+  return table
 
 
 def _pool_runtimes_filter() -> Optional[set]:
@@ -5867,6 +5889,7 @@ def make_snapshot(host_id: str) -> Dict[str, Any]:
     "hostId": host_id,
     "routePriority": route_priority(),
     "routeThroughputPrior": throughput_prior,
+    "routingTable": routing_config(),
     "codexOverflow": codex_auth_available(),
     "accelerator": {
       "memoryBackend": telemetry.get("backend") or accelerator_memory_backend(),
