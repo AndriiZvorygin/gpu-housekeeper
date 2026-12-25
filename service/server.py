@@ -4551,6 +4551,34 @@ def latency_guideline_peer_target(
   because a Strata warmup only takes about 30 seconds. Pre-execution checks can
   wait for the first peer probe so an overdue job does not start locally first."""
   max_wait = max_queue_wait_seconds()
+  if is_logical_llm_pool_job(job):
+    # An llm-pool call's origin intention is capability-aware routing
+    # across chat runtimes; the rewritten runtimeName is irrelevant.
+    # Probe every peer's chat-runtime members (glimmer, llama.cpp,
+    # strata/Qwen4, ...) instead of only the runtime the job landed on,
+    # or a glimmer-rewritten job can never rehome to an idle Qwen4 host.
+    try:
+      candidates = llm_pool_route_candidates(
+        {"targetHostId": normalize_text(job.get("targetHostId"))},
+        job, state.RUNTIME_REGISTRY, state.HOST_ID,
+      )
+    except Exception:
+      return {}
+    peer_candidates = [
+      candidate for candidate in candidates
+      if normalize_text(candidate.get("hostId")).lower() != normalize_text(state.HOST_ID).lower()
+      and candidate.get("available")
+      and rehome_allowed(job, candidate.get("hostId"))
+      and (candidate.get("immediate") or float(candidate.get("estimatedLoadSeconds") or 0) <= max_wait)
+    ]
+    if not peer_candidates:
+      return {}
+    return min(peer_candidates, key=lambda candidate: (
+      0 if candidate.get("immediate") else 1,
+      int(candidate.get("queueDepth") or 0),
+      -int(candidate.get("score") or 0),
+      normalize_text(candidate.get("hostId")),
+    ))
   best: Dict[str, Any] = {}
   best_rank: Optional[tuple] = None
   eligible_candidates: List[Dict[str, Any]] = []
@@ -6638,6 +6666,7 @@ def expire_forwarded_job_if_stale(remote_job_id: str) -> bool:
 
 
 def refresh_forwarded_job(remote_job_id: str, wait_timeout_ms: int = 0, after: Optional[int] = None) -> Optional[list]:
+  local_host_id = normalize_text(state.HOST_ID).lower()
   with _LOCK:
     job = _JOBS.get(remote_job_id)
     if not job or not job.get("forwarded") or job.get("status") in {"success", "fail", "cancelled"}:
@@ -6653,14 +6682,14 @@ def refresh_forwarded_job(remote_job_id: str, wait_timeout_ms: int = 0, after: O
   if peer_is_quarantined(peer_host_id):
     # The health monitor already established the peer is unavailable; a second
     # failing poll per client would only add load to a host that is struggling.
-    state = peer_health_snapshot().get(normalize_text(peer_host_id).lower(), {})
+    health_state = peer_health_snapshot().get(normalize_text(peer_host_id).lower(), {})
     with _LOCK:
       current = _JOBS.get(remote_job_id)
       if not current or current.get("status") in {"success", "fail", "cancelled"}:
         return
       current["message"] = (
         f"forwarded job status deferred: peer {peer_host_id} unavailable "
-        f"(retry in {state.get('retryInSeconds', 0)}s)"
+        f"(retry in {health_state.get('retryInSeconds', 0)}s)"
       )
     return
   try:
@@ -6733,6 +6762,29 @@ def refresh_forwarded_job(remote_job_id: str, wait_timeout_ms: int = 0, after: O
       current["message"] = f"forwarded job status unavailable: {normalize_text(err) or 'peer request failed'}"
       age = job_age_seconds(current)
       lost = missing and age > forwarded_job_missing_grace_seconds()
+      if not lost and failures >= peer_failure_limit() and age > forwarded_job_missing_grace_seconds():
+        # The peer is unreachable (not merely missing the job): reclaim
+        # the proxy into the local queue so the rehome/overflow sweeps
+        # can relocate it instead of retrying a down host forever.
+        current["forwarded"] = False
+        current["status"] = "queued"
+        current["peerJobId"] = ""
+        current["peerUrl"] = ""
+        current["peerFailureCount"] = 0
+        current["startedAt"] = ""
+        current["startedEpoch"] = None
+        current["executionHostId"] = local_host_id
+        current["message"] = f"reclaimed from unavailable peer {peer_host_id}; re-queued locally"
+        _ACTIVE_FORWARDED_JOB_IDS.discard(remote_job_id)
+        try:
+          persist_durable_job(current)
+        except Exception as persist_error:
+          print(f"[gpu-housekeeper] could not persist reclaimed job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
+        print(
+          f"[gpu-housekeeper] reclaimed forwarded job {remote_job_id} from unavailable peer {peer_host_id}",
+          flush=True
+        )
+        return
       terminal = lost or (not peer_host_id and failures >= peer_failure_limit())
       if not terminal:
         try:

@@ -5316,6 +5316,39 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertEqual(job["error"]["executionHostId"], "swac")
     self.assertNotIn("job-orphan-lost", server._ACTIVE_FORWARDED_JOB_IDS)
 
+  def test_watchdog_pulls_back_forwarded_job_from_unreachable_peer(self):
+    # A peer that is down (not 404) must not strand the proxy forever:
+    # after peer_failure_limit() unreachable polls past the grace window
+    # the job is reclaimed into the local queue so the rehome/overflow
+    # sweeps can relocate it. A single transient failure does not.
+    server._JOBS["job-down-peer"] = {
+      "remoteJobId": "job-down-peer",
+      "forwarded": True,
+      "peerUrl": "http://macstudio:18886",
+      "peerJobId": "peer-down",
+      "executionHostId": "macstudio",
+      "status": "running",
+      "submittedAt": server.utc_now_iso(),
+      "submittedEpoch": time.time() - 3600,
+    }
+    server._ACTIVE_FORWARDED_JOB_IDS.add("job-down-peer")
+    error = server.PeerRequestError("peer request failed")
+    with patch.object(server, "peer_is_quarantined", return_value=False), \
+         patch.object(server, "peer_request_json", side_effect=error), \
+         patch.object(server, "persist_durable_job"):
+      server.refresh_forwarded_job("job-down-peer")
+      self.assertTrue(server._JOBS["job-down-peer"]["forwarded"])
+      self.assertIn("job-down-peer", server._ACTIVE_FORWARDED_JOB_IDS)
+      for _ in range(server.peer_failure_limit() - 1):
+        server.refresh_forwarded_job("job-down-peer")
+    job = server._JOBS["job-down-peer"]
+    self.assertFalse(job["forwarded"])
+    self.assertEqual(job["status"], "queued")
+    self.assertEqual(job.get("peerJobId"), "")
+    self.assertEqual(job.get("peerUrl"), "")
+    self.assertEqual(job.get("executionHostId"), server.state.HOST_ID)
+    self.assertNotIn("job-down-peer", server._ACTIVE_FORWARDED_JOB_IDS)
+
   def test_publish_job_chunk_records_progress(self):
     remote_job_id = "job-progress-chunk"
     server._JOBS[remote_job_id] = {"remoteJobId": remote_job_id, "status": "running"}
