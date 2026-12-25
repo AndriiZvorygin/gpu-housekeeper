@@ -295,10 +295,80 @@ def model_loading_observations(limit: int = 500) -> List[Dict[str, Any]]:
   return [record for path in paths if (record := read_loading_observation(path))]
 
 
+class MetricsCache:
+  """Single refresh worker; readers keep the previous immutable snapshot during I/O."""
+  def __init__(self, root: Path):
+    self.root = root
+    self.lock = threading.Lock()
+    self.rows = {"call": {}, "queue": {}}
+    self.pending = None
+
+  def refresh(self):
+    with self.lock:
+      self.pending = {"call": {}, "queue": {}}
+    fresh = {}
+    try:
+      for prefix, reader in (("call", read_runtime_call_observation), ("queue", read_queue_observation)):
+        paths = sorted(self.root.glob(f"{prefix}-*.pya"), reverse=True)[:METRIC_OBSERVATION_RETENTION]
+        fresh[prefix] = {path.name: row for path in paths if (row := reader(path))}
+    except Exception:
+      with self.lock:
+        self.pending = None
+      raise
+    with self.lock:
+      for prefix, writes in self.pending.items():
+        if writes:
+          fresh[prefix] = self.merge(fresh[prefix], writes)
+      self.rows = fresh
+      self.pending = None
+
+  @staticmethod
+  def merge(rows, writes):
+    # Filenames include the observation UUID. A write also seen by the
+    # scanner must only count once, even when it has an older timestamp.
+    merged = {**rows, **writes}
+    return {name: merged[name] for name in sorted(merged, reverse=True)[:METRIC_OBSERVATION_RETENTION]}
+
+  def add(self, prefix, path):
+    reader = read_runtime_call_observation if prefix == "call" else read_queue_observation
+    row = reader(path)
+    if row:
+      with self.lock:
+        self.rows[prefix] = self.merge(self.rows[prefix], {path.name: row})
+        if self.pending is not None:
+          self.pending[prefix][path.name] = row
+
+  def records(self, prefix, limit, since=None):
+    with self.lock:
+      rows = self.rows[prefix]
+    cutoff = since.strftime("%Y%m%dT%H%M%S%fZ") if since else None
+    result = []
+    for name, row in rows.items():
+      if cutoff and name[5:] < cutoff:
+        break
+      result.append(row)
+      if len(result) >= limit:
+        break
+    return result
+
+  def reconcile(self):
+    while True:
+      time.sleep(300)
+      try:
+        self.refresh()
+      except Exception as err:
+        print(f"[gpu-housekeeper] metrics refresh failed: {err}", flush=True)
+
+
+_metrics_cache: Optional[MetricsCache] = None
+
+
 def runtime_call_observations(
   limit: int = METRIC_OBSERVATION_RETENTION, since: Optional[datetime] = None
 ) -> List[Dict[str, Any]]:
   root = pya_loading_dir()
+  if _metrics_cache and _metrics_cache.root == root:
+    return _metrics_cache.records("call", limit, since)
   try:
     paths = sorted(root.glob("call-*.pya"), key=lambda item: item.name, reverse=True)
   except OSError:
@@ -314,6 +384,8 @@ def runtime_call_observations(
 
 def queue_observations(limit: int = METRIC_OBSERVATION_RETENTION) -> List[Dict[str, Any]]:
   root = pya_loading_dir()
+  if _metrics_cache and _metrics_cache.root == root:
+    return _metrics_cache.records("queue", limit)
   try:
     paths = sorted(root.glob("queue-*.pya"), key=lambda item: item.name, reverse=True)[:max(1, int(limit))]
   except OSError:
@@ -346,6 +418,8 @@ def write_pya_observation(
     stream.write("\n".join(lines))
     stream.flush()
     os.fsync(stream.fileno())
+  if _metrics_cache and _metrics_cache.root == root and prefix in ("call", "queue"):
+    _metrics_cache.add(prefix, path)
   if retention > 0:
     paths = sorted(root.glob(f"{prefix}-*.pya"), key=lambda item: item.name, reverse=True)
     for old_path in paths[retention:]:
@@ -14881,6 +14955,11 @@ def main() -> None:
           backfill_call_observations_from_durable_jobs()
         except Exception as err:
           print(f"[gpu-housekeeper] call-observation backfill failed: {normalize_text(err)}", flush=True)
+        global _metrics_cache
+        _metrics_cache = MetricsCache(pya_loading_dir())
+        _metrics_cache.refresh()
+        invalidate_routing_estimate_snapshot()
+        threading.Thread(target=_metrics_cache.reconcile, name="metrics-refresh", daemon=True).start()
         threading.Thread(
           target=ollama_gpu_watchdog_loop,
           args=(state.RUNTIME_REGISTRY,),

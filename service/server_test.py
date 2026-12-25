@@ -6718,6 +6718,55 @@ class HousekeeperFederationTests(unittest.TestCase):
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
 
+  def test_metrics_cache_backfill_restart_and_expiration(self):
+    now = datetime.now(timezone.utc)
+    with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"GPU_HOUSEKEEPER_PYA_DIR": root}):
+      self._persist_backfill_job("job-cached", now - timedelta(hours=2), usage={"prompt_tokens": 100, "completion_tokens": 10})
+      self.assertEqual(server.backfill_call_observations_from_durable_jobs(), 1)
+      expected = server.token_usage_window()
+      for _ in range(2):
+        with patch.object(server, "_metrics_cache", server.MetricsCache(server.pya_loading_dir())):
+          server._metrics_cache.refresh()
+          server._metrics_cache.refresh()
+          with patch.object(server.Path, "glob", side_effect=AssertionError("disk scan")):
+            actual = server.token_usage_window()
+            for key in ("jobCount", "totalTokens", "byRuntime", "byModel"):
+              self.assertEqual(actual[key], expected[key])
+            self.assertEqual(server.token_usage_window(window_hours=1)["jobCount"], 0)
+            self.assertEqual(len(server.runtime_call_observations()), 1)
+
+  def test_metrics_cache_concurrent_refresh_and_writes(self):
+    from concurrent.futures import ThreadPoolExecutor
+    with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"GPU_HOUSEKEEPER_PYA_DIR": root}), \
+         patch.object(server, "_metrics_cache", server.MetricsCache(server.pya_loading_dir())) as cache:
+      server.record_queue_transition("local", "started")
+      cache.refresh()
+      entered, release = threading.Event(), threading.Event()
+      reader = server.read_queue_observation
+      def blocked(path):
+        entered.set()
+        release.wait(5)
+        return reader(path)
+      with ThreadPoolExecutor(7) as pool, patch.object(server, "read_queue_observation", side_effect=blocked):
+        refresh = pool.submit(cache.refresh)
+        try:
+          self.assertTrue(entered.wait(2))
+          with patch.object(server.Path, "glob", side_effect=AssertionError("disk scan")):
+            results = [pool.submit(server.queue_metrics) for _ in range(6)]
+            self.assertEqual([r.result(1)["sampleCount"] for r in results], [1]*6)
+          server.write_pya_observation("call", server.MODEL_CALL_OBSERVATION_ROOT, {
+            "schema version": 1, "observation id": "new", "runtime name": "glimmer", "model name": "test", "job kind": "chat",
+            "execution seconds": 1, "outcome": "success", "observed timestamp": server.utc_now_iso(), "output tokens": 7})
+          self.assertEqual(server.token_usage_window()["outputTokens"], 7)
+        finally:
+          release.set()
+        refresh.result(2)
+      self.assertEqual(server.token_usage_window()["outputTokens"], 7)
+      server.record_queue_transition("local", "finished")
+      self.assertEqual(server.queue_metrics()["sampleCount"], 2)
+      cache.refresh()
+      self.assertEqual(server.token_usage_window()["jobCount"], 1)
+
   def test_token_usage_window_counts_more_than_500_observations(self):
     # The retention cap must not truncate a real 24h window: at fleet rates
     # 500 files span only ~100 minutes, so the window used to freeze at
