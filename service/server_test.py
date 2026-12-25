@@ -170,14 +170,46 @@ class HousekeeperServerConfigTests(unittest.TestCase):
       "GPU_HOUSEKEEPER_FORWARD_SUBMIT_RETRY_SECONDS": "",
       "GPU_HOUSEKEEPER_FORWARD_SUBMIT_TIMEOUT_MS": ""
     }, clear=False):
-      self.assertEqual(server.peer_forward_submit_retry_seconds(), 3)
-      self.assertEqual(server.peer_forward_submit_timeout_ms(), 1500)
+      self.assertEqual(server.peer_forward_submit_retry_seconds(), 30)
+      self.assertEqual(server.peer_forward_submit_timeout_ms(), 10000)
     with patch.dict(os.environ, {
       "GPU_HOUSEKEEPER_FORWARD_SUBMIT_RETRY_SECONDS": "90",
-      "GPU_HOUSEKEEPER_FORWARD_SUBMIT_TIMEOUT_MS": "9000"
+      "GPU_HOUSEKEEPER_FORWARD_SUBMIT_TIMEOUT_MS": "90000"
     }, clear=False):
-      self.assertEqual(server.peer_forward_submit_retry_seconds(), 30)
-      self.assertEqual(server.peer_forward_submit_timeout_ms(), 5000)
+      self.assertEqual(server.peer_forward_submit_retry_seconds(), 60)
+      self.assertEqual(server.peer_forward_submit_timeout_ms(), 30000)
+
+  def test_peer_submit_confirms_acceptance_after_timeout(self):
+    def fake_peer_request(base_url, pathname, payload=None, timeout_ms=1500):
+      if pathname == "/submit":
+        raise server.PeerRequestError("peer request timed out: timed out", retryable=True)
+      if pathname.startswith("/job-by-handle/"):
+        return {"remoteJobId": "job-peer-accepted", "executionHostId": "swac"}
+      raise AssertionError(f"unexpected pathname {pathname}")
+    with patch.object(server, "peer_request_json", side_effect=fake_peer_request):
+      result = server.peer_submit_request_json(
+        "http://swac:18886", {"handleId": "confirm-me"}, timeout_ms=10, retry_seconds=1)
+    self.assertEqual(result["remoteJobId"], "job-peer-accepted")
+    self.assertTrue(result["accepted"])
+
+  def test_peer_submit_raises_after_confirmation_misses(self):
+    def fake_peer_request(base_url, pathname, payload=None, timeout_ms=1500):
+      if pathname == "/submit":
+        raise server.PeerRequestError("peer request timed out: timed out", retryable=True)
+      raise server.PeerRequestError("peer request failed 404: not accepted", status_code=404)
+    with patch.object(server, "peer_request_json", side_effect=fake_peer_request):
+      with self.assertRaises(server.PeerRequestError) as raised:
+        server.peer_submit_request_json(
+          "http://swac:18886", {"handleId": "never-accepted"}, timeout_ms=10, retry_seconds=1)
+    self.assertIn("timed out", str(raised.exception))
+
+  def test_job_by_handle_returns_accepted_record(self):
+    server._JOBS["job-abc"] = {
+      "remoteJobId": "job-abc", "handleId": "h-1", "forwarded": True,
+      "executionHostId": "swac", "route": {"selectionPolicy": "peer"}, "source": {"hostId": "mriczo"},
+    }
+    self.assertEqual(server.job_by_handle("h-1")["remoteJobId"], "job-abc")
+    self.assertIsNone(server.job_by_handle("missing"))
 
   def test_ipv4_and_ipv6_housekeeper_listeners_bind_same_port(self):
     ipv4 = server.create_housekeeper_server("0.0.0.0", 0)
@@ -7388,12 +7420,41 @@ class HousekeeperFederationTests(unittest.TestCase):
                    "immediate": True, "deviceId": "apple0", "runtimeName": "llama.cpp"},
       "candidates": [], "forwarded": True, "selectionPolicy": "session-affinity",
     }
+    local_route = {
+      "selected": {"hostId": "mriczo", "available": True, "immediate": False,
+                   "deviceId": "gpu0", "runtimeName": "llama.cpp"},
+      "candidates": [], "forwarded": False, "selectionPolicy": "local-queued",
+    }
     failure = server.PeerRequestError("peer request failed: connection reset", retryable=True)
-    with patch.object(server, "select_route", return_value=route) as select, \
+    with patch.object(server, "select_route", side_effect=[route, local_route]) as select, \
          patch.object(server, "forward_job_to_peer", side_effect=failure):
       result = server.submit_job(payload, {"llama.cpp": {}}, "mriczo")
+    # peer_submit_request_json confirms by handleId before raising, so a
+    # timeout PeerRequestError falls back to the next host instead of
+    # failing the turn.
+    self.assertTrue(result["accepted"])
+    self.assertFalse(result["forwarded"])
+    self.assertEqual(result["executionHostId"], "mriczo")
+    self.assertEqual(select.call_count, 2)
+
+  def test_non_peer_exception_still_fails_fast(self):
+    payload = {
+      "handleId": "garbled-peer",
+      "runtimeName": "llama.cpp",
+      "profileName": "glimmer",
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+        "messages": [{"role": "user", "content": "Explain the quarterly results in detail."}],
+        "max_tokens": 1024}},
+    }
+    route = {
+      "selected": {"hostId": "macstudio", "url": "http://macstudio:18886", "available": True,
+                   "immediate": True, "deviceId": "apple0", "runtimeName": "llama.cpp"},
+      "candidates": [], "forwarded": True, "selectionPolicy": "session-affinity",
+    }
+    with patch.object(server, "select_route", return_value=route) as select, \
+         patch.object(server, "forward_job_to_peer", side_effect=RuntimeError("peer returned invalid JSON")):
+      result = server.submit_job(payload, {"llama.cpp": {}}, "mriczo")
     self.assertFalse(result["accepted"])
-    self.assertTrue(result["retryable"])
     self.assertTrue(result["error"].startswith("peer forwarding failed"))
     self.assertEqual(server._JOBS, {})
     select.assert_called_once()

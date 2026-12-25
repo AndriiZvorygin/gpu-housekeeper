@@ -33,7 +33,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 import kubernetes_runtime
 import pyac_wire
@@ -2323,19 +2323,19 @@ def peer_submit_retry_seconds() -> int:
 def peer_forward_submit_retry_seconds() -> int:
   raw = normalize_text(os.environ.get("GPU_HOUSEKEEPER_FORWARD_SUBMIT_RETRY_SECONDS"))
   try:
-    value = int(raw) if raw else 3
+    value = int(raw) if raw else 30
   except ValueError:
-    value = 3
-  return max(1, min(30, value))
+    value = 30
+  return max(1, min(60, value))
 
 
 def peer_forward_submit_timeout_ms() -> int:
   raw = normalize_text(os.environ.get("GPU_HOUSEKEEPER_FORWARD_SUBMIT_TIMEOUT_MS"))
   try:
-    value = int(raw) if raw else 1500
+    value = int(raw) if raw else 10000
   except ValueError:
-    value = 1500
-  return max(250, min(5000, value))
+    value = 10000
+  return max(250, min(30000, value))
 
 
 def peer_health_snapshot() -> Dict[str, Dict[str, Any]]:
@@ -3710,7 +3710,14 @@ def peer_submit_request_json(
   *,
   retry_seconds: Optional[int] = None
 ) -> Dict[str, Any]:
-  """Retry the same idempotent forwarded submission while a peer restarts."""
+  """Retry the same idempotent forwarded submission while a peer restarts.
+
+  A peer /submit legitimately takes seconds when it probes other hosts, so
+  the per-attempt timeout is generous. When transport retries exhaust on a
+  timeout (no HTTP response, so acceptance is ambiguous), confirm by
+  handleId before raising: a peer that accepted but lost the response must
+  not be re-forwarded elsewhere as a duplicate.
+  """
   retry_window = peer_submit_retry_seconds() if retry_seconds is None else max(1, min(3600, int(retry_seconds)))
   deadline = time.monotonic() + retry_window
   delay_seconds = 0.5
@@ -3719,10 +3726,56 @@ def peer_submit_request_json(
       return peer_request_json(base_url, "/submit", payload, timeout_ms=timeout_ms)
     except PeerRequestError as err:
       remaining = deadline - time.monotonic()
-      if not err.retryable or remaining <= 0:
-        raise
-      time.sleep(min(delay_seconds, remaining))
-      delay_seconds = min(5.0, delay_seconds * 2)
+      if err.retryable and remaining > 0:
+        time.sleep(min(delay_seconds, remaining))
+        delay_seconds = min(5.0, delay_seconds * 2)
+        continue
+      if err.status_code is None:
+        confirmed = peer_confirm_submission(base_url, payload)
+        if confirmed is not None:
+          return confirmed
+      raise
+
+
+def peer_confirm_submission(base_url: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+  """Return the peer's accepted record for this handleId, or None if absent.
+
+  Probes /job-by-handle a few times so a peer still processing the submit
+  is given a chance to register it before the caller falls back elsewhere.
+  """
+  handle_id = normalize_text(payload.get("handleId"))
+  if not handle_id:
+    return None
+  for attempt in range(3):
+    try:
+      result = peer_request_json(base_url, f"/job-by-handle/{quote(handle_id)}", timeout_ms=2000)
+      if isinstance(result, dict) and normalize_text(result.get("remoteJobId")):
+        return {**result, "accepted": True}
+    except Exception:
+      pass
+    if attempt < 2:
+      time.sleep(0.5)
+  return None
+
+
+def job_by_handle(handle_id: str) -> Optional[Dict[str, Any]]:
+  """Accepted-submission record for a handleId, or None when never seen."""
+  with _LOCK:
+    job = next(
+      (item for item in _JOBS.values() if normalize_text(item.get("handleId")) == handle_id),
+      None
+    )
+  if not job:
+    return None
+  return {
+    "remoteJobId": job.get("remoteJobId"),
+    "accepted": True,
+    "replayed": True,
+    "forwarded": bool(job.get("forwarded", False)),
+    "executionHostId": normalize_text(job.get("executionHostId")),
+    "route": job.get("route") or {},
+    "source": job.get("source") or {"hostId": "unknown"},
+  }
 
 
 def peer_submit_pyac_request(
@@ -6538,9 +6591,9 @@ def submit_job(
     # HTTP error response or an explicit accepted:false) must not fail the
     # turn while another host or an external provider remains untried, so
     # re-select excluding the failed host and try again. Transport failures
-    # stay fail-fast: the peer may have accepted the idempotent submission
-    # even though the response was lost, and a local duplicate would be
-    # worse than a retryable error.
+    # fall through the same way, but only after peer_submit_request_json
+    # confirms by handleId that the peer did not accept the submission --
+    # a peer that accepted with a lost response must not be duplicated.
     tried_forward_hosts = set()
     last_forward_error = ""
     glimmer_reserved = False
@@ -6588,7 +6641,9 @@ def submit_job(
         if attempt_glimmer_reserved:
           release_glimmer_route(peer_host_id)
           glimmer_reserved = False
-        if not (isinstance(err, PeerRequestError) and err.status_code):
+        if not isinstance(err, PeerRequestError):
+          # Not a peer transport/HTTP failure (e.g. malformed peer JSON):
+          # fail fast rather than risk duplicating an ambiguous submission.
           return {
             "accepted": False,
             "retryable": isinstance(err, PeerRequestError) and err.retryable,
@@ -14929,6 +14984,17 @@ class Handler(BaseHTTPRequestHandler):
       return
 
     request_url = urlsplit(self.path)
+    if request_url.path.startswith("/job-by-handle/"):
+      handle_id = unquote(request_url.path[len("/job-by-handle/"):].strip("/"))
+      if not handle_id:
+        json_response(self, 400, {"error": "handleId required"})
+        return
+      record = job_by_handle(handle_id)
+      if not record:
+        json_response(self, 404, {"error": "handleId not accepted on this host"})
+        return
+      json_response(self, 200, record)
+      return
     if request_url.path.startswith("/job/"):
       path_parts = request_url.path[len("/job/"):].strip("/").split("/")
       wait_requested = len(path_parts) == 2 and path_parts[1] == "wait"
