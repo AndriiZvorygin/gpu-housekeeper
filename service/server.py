@@ -448,7 +448,9 @@ def durable_job_path(remote_job_id: str) -> Path:
   return active_path if active_path.is_file() else durable_job_archive_path(remote_job_id)
 
 
-def set_startup_status(state: str, *, restored_jobs: Optional[int] = None, error: str = "") -> None:
+def set_startup_status(
+  state: str, *, restored_jobs: Optional[int] = None, error: str = "", phase: str = ""
+) -> None:
   normalized_state = normalize_text(state).lower() or "starting"
   with _STARTUP_LOCK:
     if restored_jobs is None:
@@ -457,6 +459,9 @@ def set_startup_status(state: str, *, restored_jobs: Optional[int] = None, error
       "state": normalized_state,
       "ready": normalized_state == "ready",
       "restoredJobs": max(0, int(restored_jobs)),
+      # Human-readable sub-step so a slow startup is diagnosable from
+      # /health instead of looking identical to a stuck one.
+      "phase": normalize_text(phase),
       "error": normalize_text(error)
     })
 
@@ -14942,9 +14947,10 @@ def main() -> None:
       listener_threads.append(listener)
 
     def initialize_housekeeper() -> None:
-      set_startup_status("restoring")
+      set_startup_status("restoring", phase="loading runtime registry")
       try:
         state.RUNTIME_REGISTRY = load_runtime_registry()
+        set_startup_status("restoring", phase="restoring session affinity and snapshots")
         restore_session_affinity_state()
         restore_glimmer_snapshots()
         threading.Thread(
@@ -14964,15 +14970,19 @@ def main() -> None:
             name="gpu-strata-status-cache",
             daemon=True
           ).start()
+        set_startup_status("restoring", phase="restoring queued jobs")
         restored_job_ids = restore_persisted_jobs()
+        set_startup_status("restoring", phase="backfilling call observations from durable job records")
         try:
           backfill_call_observations_from_durable_jobs()
         except Exception as err:
           print(f"[gpu-housekeeper] call-observation backfill failed: {normalize_text(err)}", flush=True)
+        set_startup_status("restoring", phase="warming metrics cache")
         global _metrics_cache
         _metrics_cache = MetricsCache(pya_loading_dir())
         _metrics_cache.refresh()
         invalidate_routing_estimate_snapshot()
+        set_startup_status("restoring", phase="starting background loops")
         threading.Thread(target=_metrics_cache.reconcile, name="metrics-refresh", daemon=True).start()
         threading.Thread(
           target=ollama_gpu_watchdog_loop,

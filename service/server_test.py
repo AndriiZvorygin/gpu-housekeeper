@@ -9166,6 +9166,17 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     job["routing"]["forwardDepth"] = 2
     self.assertTrue(server.rehome_allowed(job, "mriczo"))
 
+  def test_startup_status_reports_phase_until_ready(self):
+    server.set_startup_status("restoring", phase="warming metrics cache", restored_jobs=3)
+    status = server.startup_status()
+    self.assertEqual(status["state"], "restoring")
+    self.assertFalse(status["ready"])
+    self.assertEqual(status["phase"], "warming metrics cache")
+    self.assertEqual(status["restoredJobs"], 3)
+    server.set_startup_status("ready", restored_jobs=3)
+    self.assertTrue(server.startup_status()["ready"])
+    self.assertEqual(server.startup_status()["phase"], "")
+
   def test_rewritten_llm_pool_job_keeps_llm_family(self):
     # After llm_pool_job_for_runtime rewrites runtimeName/profileName to
     # the concrete destination, the job must still read as an llm-pool

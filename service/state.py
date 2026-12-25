@@ -77,6 +77,7 @@ _STARTUP_STATUS: Dict[str, Any] = {
   "state": "ready",
   "ready": True,
   "restoredJobs": 0,
+  "phase": "",
   "error": ""
 }
 _JOB_CONTEXT = threading.local()
