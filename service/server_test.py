@@ -219,7 +219,8 @@ class HousekeeperServerConfigTests(unittest.TestCase):
         headers={"Content-Type": "application/json"},
         method="POST"
       )
-      with patch.object(server, "submit_job") as submit_job:
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_STARTUP_WAIT_SEC": "0.1"}), \
+           patch.object(server, "submit_job") as submit_job:
         with self.assertRaises(HTTPError) as submit_error:
           urlopen(request, timeout=2)
       self.assertEqual(submit_error.exception.code, 503)
@@ -9204,6 +9205,14 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.assertTrue(server.rehome_allowed(job, "mriczo"))
     job["routing"]["forwardDepth"] = 2
     self.assertTrue(server.rehome_allowed(job, "mriczo"))
+
+  def test_wait_for_startup_ready_returns_true_when_ready(self):
+    server.set_startup_status("ready", restored_jobs=0)
+    self.assertTrue(server.wait_for_startup_ready(timeout_seconds=1))
+
+  def test_wait_for_startup_ready_times_out_when_not_ready(self):
+    with patch.object(server, "startup_status", return_value={"ready": False, "state": "restoring"}):
+      self.assertFalse(server.wait_for_startup_ready(timeout_seconds=0.05))
 
   def test_startup_status_reports_phase_until_ready(self):
     server.set_startup_status("restoring", phase="warming metrics cache", restored_jobs=3)

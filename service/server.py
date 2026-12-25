@@ -471,6 +471,26 @@ def startup_status() -> Dict[str, Any]:
     return dict(_STARTUP_STATUS)
 
 
+def wait_for_startup_ready(timeout_seconds: Optional[float] = None) -> bool:
+  """Block until startup completes or the timeout elapses.
+
+  Requests arriving while the Housekeeper restores its durable queue
+  wait instead of failing with 503, so a restart delays the caller's
+  turn instead of killing it. Returns True when ready.
+  """
+  if timeout_seconds is None:
+    try:
+      timeout_seconds = float(os.environ.get("GPU_HOUSEKEEPER_STARTUP_WAIT_SEC", "90"))
+    except (TypeError, ValueError):
+      timeout_seconds = 90.0
+  deadline = time.monotonic() + min(300.0, max(0.0, timeout_seconds))
+  while not startup_status()["ready"]:
+    if time.monotonic() >= deadline:
+      return False
+    time.sleep(0.1)
+  return True
+
+
 def write_active_job_migration_marker(active_dir: Path) -> None:
   marker = active_dir / ".legacy-flat-jobs-migrated-v1"
   if marker.exists():
@@ -14351,8 +14371,7 @@ class Handler(BaseHTTPRequestHandler):
         headers={"WWW-Authenticate": "Bearer"}
       )
       return
-    startup = startup_status()
-    if not startup["ready"]:
+    if not wait_for_startup_ready():
       json_response(
         self, 503,
         openai_error_payload("Housekeeper is restoring its durable queue", "server_error", "housekeeper_starting"),
@@ -14480,8 +14499,7 @@ class Handler(BaseHTTPRequestHandler):
         headers={"WWW-Authenticate": "Bearer"}
       )
       return
-    startup = startup_status()
-    if not startup["ready"]:
+    if not wait_for_startup_ready():
       json_response(
         self, 503,
         openai_error_payload("Housekeeper is restoring its durable queue", "server_error", "housekeeper_starting"),
@@ -14713,14 +14731,13 @@ class Handler(BaseHTTPRequestHandler):
       return
 
     if self.path == "/submit-pyac":
-      startup = startup_status()
-      if not startup["ready"]:
+      if not wait_for_startup_ready():
         json_response(self, 503, {
           "accepted": False,
           "code": "housekeeper_starting",
           "error": "Housekeeper is restoring its durable queue",
           "retryAfterSeconds": 2,
-          "startup": startup
+          "startup": startup_status()
         }, headers={"Retry-After": "2"})
         return
       if normalize_text(self.headers.get("Content-Type")).split(";", 1)[0].lower() != "application/vnd.pyac-vliw-upload":
@@ -14779,15 +14796,13 @@ class Handler(BaseHTTPRequestHandler):
       return
 
     if self.path == "/submit":
-      startup = startup_status()
-      if not startup["ready"]:
-        runtime_state = startup.get("runtime_state") or "starting"
+      if not wait_for_startup_ready():
         json_response(self, 503, {
           "accepted": False,
           "code": "housekeeper_starting",
           "error": "Housekeeper is restoring its durable queue",
           "retryAfterSeconds": 2,
-          "startup": startup
+          "startup": startup_status()
         }, headers={"Retry-After": "2"})
         return
       payload = read_json_body(self)
