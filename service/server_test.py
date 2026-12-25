@@ -8067,6 +8067,31 @@ class HousekeeperLatencyAndAffinityTests(unittest.TestCase):
     self.assertEqual(route["selected"]["hostId"], "swac")
     self.assertEqual(route["selectionPolicy"], "session-affinity")
 
+  def test_session_affinity_rehomes_large_prompt_off_busy_owner(self):
+    affinity = "c" * 64
+    server.remember_session_affinity(affinity, "swac")
+    job = {
+      "runtimeName": "glimmer",
+      "profileName": "glimmer",
+      "sessionAffinityId": affinity,
+      "jobSpec": {"kind": "glimmer-chat", "payload": {
+        "model": "glimmer",
+        "messages": [{"role": "user", "content": "word " * 20000}],
+      }}
+    }
+    local = {"hostId": "mriczo", "available": True, "immediate": False, "warm": True}
+    owner = {
+      "hostId": "swac", "url": "http://swac:18886", "available": True,
+      "immediate": False, "warm": True, "queueDepth": 2
+    }
+    with patch.object(server, "configured_peers", return_value={"swac": "http://swac:18886"}), \
+         patch.object(server, "local_route_state", return_value=local), \
+         patch.object(server, "peer_route_candidate_quick", return_value=owner):
+      route = server.select_route({}, job, {"glimmer": {}}, "mriczo")
+
+    self.assertEqual(route["selected"]["hostId"], "mriczo")
+    self.assertNotEqual(route["selectionPolicy"], "session-affinity")
+
   def test_session_affinity_waits_for_owner_probe_instead_of_using_another_host(self):
     affinity = "f" * 64
     server.remember_session_affinity(affinity, "swac")

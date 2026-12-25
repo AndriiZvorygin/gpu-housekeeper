@@ -5432,7 +5432,18 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
     and item.get("immediate")
     and not item.get("sessionAffinity")
   ]
-  can_rehome_affinity = (qwen4_pool_job or glimmer_job) and bool(alternate_immediate)
+  # A large prompt pays a full cold prefill wherever it lands, so queueing
+  # behind a busy cache-owner (whose prefix cache the growing transcript
+  # already invalidates) costs more than re-prefilling on an available
+  # alternate. Small prompts keep the owner pin to preserve its cache.
+  large_prompt = estimated_prompt_tokens(job, include_completion=False) >= 16384
+  alternate_available = [
+    item for item in candidates
+    if item.get("available") and not item.get("sessionAffinity")
+  ]
+  can_rehome_affinity = (qwen4_pool_job or glimmer_job) and bool(
+    alternate_immediate or (large_prompt and alternate_available)
+  )
   owner_probe_pending = bool(
     not qwen4_pool_job and affinity_host and affinity_host in pending_peer_hosts
   )
