@@ -3278,6 +3278,20 @@ CONTEXT_ESTIMATOR_GRACE_FRACTION = 0.02
 CONTEXT_ESTIMATOR_GRACE_MIN_TOKENS = 512
 
 
+def admission_context(runtime: Dict[str, Any]) -> int:
+  # A detached server can outlive a config reload. Neither the running slot
+  # nor the configured admission ceiling may be exceeded during that interval.
+  limits = []
+  for key in ("contextLength", "defaultContextLength"):
+    try:
+      value = int(runtime.get(key) or 0)
+    except (TypeError, ValueError, OverflowError):
+      continue
+    if value > 0:
+      limits.append(value)
+  return min(limits, default=0)
+
+
 def context_capacity_grace(capacity: int) -> int:
   return max(
     CONTEXT_ESTIMATOR_GRACE_MIN_TOKENS,
@@ -3888,10 +3902,7 @@ def peer_route_candidate(
         )
       }
   if runtime_name in {"glimmer", "llama.cpp", "strata", "qwen4_fast"}:
-    try:
-      peer_capacity = max(0, int(runtime.get("contextLength") or 0))
-    except (TypeError, ValueError, OverflowError):
-      peer_capacity = 0
+    peer_capacity = admission_context(runtime)
     block = context_capacity_block(estimated_prompt_tokens(job), peer_capacity)
     if block:
       return {"hostId": peer_host_id, "url": peer_url, "available": False, "reason": block}
@@ -10220,6 +10231,10 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
       observed_context = llama_cpp_context_from_properties(properties)
       if observed_context:
         status["contextLength"] = observed_context
+    if normalized_runtime_name in {"llama.cpp", "glimmer"}:
+      if observed_context:
+        status["observedContextLength"] = observed_context
+      status["contextLength"] = admission_context(status)
     status["concurrencySafe"] = bool(entry.get("concurrencySafe", False))
     status["exclusiveHostGpu"] = bool(entry.get("exclusiveHostGpu", False))
     status["deviceId"] = normalize_text(entry.get("deviceId"))

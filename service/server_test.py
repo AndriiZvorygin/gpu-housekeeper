@@ -11640,6 +11640,19 @@ class ContextCapacityRoutingTests(unittest.TestCase):
     self.assertFalse(candidate["available"])
     self.assertIn("262,144", candidate["reason"])
 
+  def test_peer_respects_smaller_configured_or_observed_window(self):
+    job = {"runtimeName": "llama.cpp", "jobSpec": {"payload": {"max_tokens": 65536}}}
+    for configured, observed in [(32768, 262144), (262144, 32768), (32768, 0)]:
+      runtime = {"runtimeName": "llama.cpp", "status": "running", "loaded": True,
+                 "defaultContextLength": configured, "contextLength": observed, "model": "glimmer"}
+      with self.subTest(configured=configured, observed=observed), patch.object(
+          server, "peer_request_json", return_value={"feasible": True, "decision": "fits"}) as probe:
+        candidate = server.peer_route_candidate("macstudio", "http://macstudio:18886", job,
+                                                snapshot_data={"runtimes": [runtime]})
+        self.assertFalse(candidate["available"])
+        self.assertIn("32,768", candidate["reason"])
+        probe.assert_not_called()
+
   def test_peer_candidate_accepts_fitting_context(self):
     job = {"runtimeName": "glimmer", "profileName": "glimmer", "jobSpec": {"payload": {
       "messages": [{"role": "user", "content": "hello"}], "max_tokens": 16}}}
