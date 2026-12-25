@@ -9166,6 +9166,43 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     job["routing"]["forwardDepth"] = 2
     self.assertTrue(server.rehome_allowed(job, "mriczo"))
 
+  def test_rewritten_llm_pool_job_keeps_llm_family(self):
+    # After llm_pool_job_for_runtime rewrites runtimeName/profileName to
+    # the concrete destination, the job must still read as an llm-pool
+    # job: rehome/overflow key on the origin, not the destination.
+    job = {
+      "runtimeName": "glimmer",
+      "profileName": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "llmPoolAlias": "llm",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {"model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"}},
+    }
+    self.assertTrue(server.is_logical_llm_pool_job(job))
+    self.assertEqual(server.job_pool_family(job), "llm")
+    self.assertTrue(server.job_is_pool_chat_call(job))
+
+  def test_forward_job_to_peer_carries_llm_pool_alias(self):
+    captured = {}
+
+    def fake_submit(_url, payload, **_kwargs):
+      captured.update(payload)
+      return {"accepted": True, "remoteJobId": "peer-job"}
+
+    job = {
+      "remoteJobId": "job-orig", "handleId": "dsh-gpu-abc", "runtimeName": "llm",
+      "profileName": "llm", "priority": 100,
+      "submittedAt": "2026-12-24T20:00:00Z", "submittedEpoch": 1798147200.0,
+      "jobSpec": {"kind": "llm-chat", "payload": {"model": "llm", "messages": []}},
+    }
+    route = {"selected": {"hostId": "mriczo", "url": "http://mriczo:18886", "runtimeName": "glimmer",
+                          "resolvedModel": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K", "deviceId": "gpu0"}, "candidates": []}
+    with patch.object(server, "peer_submit_request_json", side_effect=fake_submit), \
+         patch.object(server, "peer_forward_submit_timeout_ms", return_value=10), \
+         patch.object(server, "peer_forward_submit_retry_seconds", return_value=0):
+      result = server.forward_job_to_peer({"routing": {"originHostId": "macstudio"}}, job, route)
+    self.assertTrue(result.get("accepted"), result)
+    self.assertEqual(captured.get("llmPoolAlias"), "llm")
+    self.assertEqual(captured.get("runtimeName"), "glimmer")
+
   def test_submit_job_accepts_rehome_return_to_visited_host(self):
     # A latency-guideline rehome returns a job to a host already in
     # visitedHosts; the peer must accept it (the cycle guard exempts

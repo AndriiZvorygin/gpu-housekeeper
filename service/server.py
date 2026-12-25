@@ -5760,6 +5760,9 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
     **({"sessionDisplayTag": normalize_session_display_tag(job.get("sessionDisplayTag")) or session_display_tag(job.get("sessionAffinityId"))} if normalize_session_display_tag(job.get("sessionDisplayTag")) or session_display_tag(job.get("sessionAffinityId")) else {}),
     "deviceId": selected_device,
     "dischargeAllowed": job.get("dischargeAllowed", True),
+    # Carry the pool origin so the peer still sees an llm-pool job after
+    # the envelope is rewritten to the destination runtime.
+    **({"llmPoolAlias": "llm"} if normalize_text(forwarded_job.get("llmPoolAlias")).lower() == "llm" else {}),
     # Carry the first-arrival stamp so the peer's wait-time standards
     # measure total queue time across hops, not time on the peer alone.
     "firstSubmittedAt": normalize_text(job.get("firstSubmittedAt")) or normalize_text(job.get("submittedAt")),
@@ -6270,6 +6273,10 @@ def submit_job(
     "profileName": profile_name,
     **({"modelAlias": model_alias} if model_alias else {}),
     **({"modelRoutingName": model_routing_name} if model_routing_name else {}),
+    # Preserve the pool origin across forwarding: the forwarded envelope
+    # is already rewritten to the destination runtime, so this is the
+    # only signal that the call originated as an `llm` pool request.
+    **({"llmPoolAlias": "llm"} if normalize_text(payload.get("llmPoolAlias")).lower() == "llm" else {}),
     "priority": priority,
     "jobSpec": job_spec,
     "sessionAffinityId": affinity_id,
