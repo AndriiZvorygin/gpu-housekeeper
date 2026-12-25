@@ -44,7 +44,7 @@ def main():
     job = {
         "handleId": handle_id,
         "runtimeName": "llama.cpp",
-        "profileName": "llama.cpp-chat",
+        "profileName": args.model,
         "jobSpec": {
             "kind": "llama.cpp-chat",
             "payload": {

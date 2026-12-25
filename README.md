@@ -57,8 +57,10 @@ no Kubernetes, no changes to your models. Standard-library Python, Apache
 - **Runtimes managed for you.** The Housekeeper starts, stops and restarts
   registered containers and keeps warm models loaded, so a client never has
   to babysit container state.
-- **No extra model calls.** Admission, routing and pruning decisions are
-  deterministic — the Housekeeper itself makes no inference calls.
+- **Deterministic decisions.** Admission, routing and pruning decisions are
+  deterministic. The only inference the Housekeeper itself ever runs is a
+  local context-compaction summary for an oversized conversation (see below),
+  submitted through the same admission path as any client job.
 
 ## Runtimes
 
@@ -130,9 +132,10 @@ runtime containers; you do not need a GPU-aware model server of your own.
 ### 1. Configure
 
 ```bash
-cp .env.example .env
-# edit .env: set GPU_HOUSEKEEPER_HOST_ID (command/begin.sh derives it
-# from the hostname if left unset) and the runtime URL for your variant.
+cp .env.example service/.env
+# edit service/.env: set GPU_HOUSEKEEPER_HOST_ID (command/begin.sh derives
+# it from the hostname if left unset) and the runtime URL for your variant.
+# begin.sh reads service/.env, not a root .env.
 ```
 
 ### 2. Deploy
@@ -144,7 +147,7 @@ a migration unless the running queue is verifiable and idle.
 
 ```bash
 command/begin.sh
-docker compose ps        # gpu-housekeeper should become healthy
+docker ps --filter name=^gpu-housekeeper$   # should become healthy
 curl -sS http://127.0.0.1:18886/health
 ```
 
@@ -189,6 +192,20 @@ The `/v1` endpoints require a bearer token when
 unauthenticated: keep the service on loopback or a trusted private /
 overlay network and restrict inbound access with the host firewall. Do not
 publish it to the public internet.
+
+### Oversized conversations are compacted locally
+
+When an estimated prompt plus output exceeds the destination's context
+window, the Housekeeper does not reject the turn outright. It probes a
+checkpointed route (reserving room for a summary) and, once admitted, runs
+pinned **local** summary jobs — preferring the largest available local
+context window, splitting older history into chunks when needed — before
+acquiring the destination GPU. The latest request and active tool exchanges
+are preserved; the compacted history is then retried on the original target
+model. Compaction jobs never rehome and never overflow externally. If the
+history cannot be split (for example a single oversized message or image
+history), the job fails with the context-size error instead. See
+[docs/agent-guide.md](docs/agent-guide.md#oversized-conversations-are-compacted-locally).
 
 ## Using from an agent
 

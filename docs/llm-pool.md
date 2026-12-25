@@ -83,8 +83,8 @@ published to the internet.
   context-filtered: image input, tool calls, and large contexts only
   route to destinations that support them, and the choice follows
   idle-first routing (route priority, then warm idle entry host, then
-  Glimmer > Qwen4 > Ollama tiers). Pin `"model": "glimmer"` only if you
-  specifically need Glimmer.
+  Glimmer > Qwen4 tiers). Ollama is not a generic-pool destination at
+  all. Pin `"model": "glimmer"` only if you specifically need Glimmer.
 - **Requests queue.** Admission, VRAM checks, and runtime switching
   (Qwen4 ↔ Glimmer on a shared GPU) happen inside the Housekeeper, so
   a request may wait while another job runs. Keep client timeouts long

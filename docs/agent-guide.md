@@ -103,6 +103,30 @@ from receipt on the current host, so forwarding does not reset them.
   origin's local queue after repeated failed polls, so it can rehome
   or overflow again instead of waiting on a down host.
 
+## Oversized conversations are compacted locally
+
+If your estimated prompt plus output exceeds the destination model's
+context window, do not trim the history yourself first. The Housekeeper
+handles it:
+
+1. It probes whether a checkpointed version of the conversation would fit
+   the same target model (reserving room for a summary).
+2. If it fits, the job is admitted as a compaction job. Before the
+   destination GPU is acquired, the Housekeeper runs pinned **local**
+   summary jobs — preferring the largest available local context window
+   (for example a 524,288-token host) and splitting older history into
+   chunks when needed.
+3. The latest request and active tool exchanges are preserved verbatim;
+   older history is replaced by a historical checkpoint. The compacted
+   conversation is then retried on the original target model.
+
+Compaction summaries stay strictly inside the fleet: they never rehome
+and never overflow to external providers. If the history cannot be split
+(for example one single oversized message, or image history), the job
+fails with a `too small for estimated prompt + output` error — only then
+should you shorten the request yourself. Expect the turn to take longer
+when compaction runs: one summary call per chunk, in sequence.
+
 ## When things go wrong
 
 | What you see | What it means | What to do |
