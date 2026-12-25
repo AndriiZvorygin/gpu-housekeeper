@@ -188,7 +188,7 @@ DEFAULT_CAPACITY_POLL_SECONDS = 2
 # Latency guideline: a queued Strata job that has waited longer than this is a
 # candidate to be rehomed to another immediately available host, because a cold
 # Strata model only takes ~30s to warm up elsewhere.
-DEFAULT_MAX_QUEUE_WAIT_SECONDS = 60.0
+DEFAULT_MAX_QUEUE_WAIT_SECONDS = 30.0
 DEFAULT_LATENCY_GUIDELINE_INTERVAL_SECONDS = 5.0
 DEFAULT_PEER_TIMEOUT_MS = 5000
 DEFAULT_PEER_SUBMIT_RETRY_SECONDS = 300
@@ -2061,6 +2061,7 @@ def minimal_jobs() -> List[Dict[str, Any]]:
       "startedAt": job.get("startedAt") or "",
       "executionHostId": job.get("executionHostId") or "",
       "sessionTag": normalize_session_display_tag(job.get("sessionDisplayTag")) or session_display_tag(job.get("sessionAffinityId")),
+      "poolFamily": job_pool_family(job),
       "source": job.get("source") or {"hostId": "unknown"},
       "forwarded": bool(job.get("forwarded", False))
     })
@@ -4526,12 +4527,14 @@ def rehome_allowed(job: Dict[str, Any], host: str) -> bool:
   # placement, not an explicit remote request: the latency guideline may
   # still rehome such a job to a faster peer. Pins to another host stay
   # hard, because they represent a deliberate remote placement.
+  # No visited/depth guards: a job may rehome as often as needed while
+  # the peer probe says a peer is strictly better; the probe, not a
+  # visit history, decides. Blocking returns to a visited host stranded
+  # forwarded jobs on whichever host they landed on.
   target_host_id = normalize_text(job.get("targetHostId")).lower()
   return (
     (not target_host_id or target_host_id == normalize_text(state.HOST_ID).lower())
     and not host_strata_model_target(job)
-    and route_forward_depth(job) < MAX_ROUTE_FORWARD_DEPTH
-    and normalize_text(host).lower() not in route_visited_hosts(job)
   )
 
 
@@ -4900,14 +4903,11 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
 
 def codex_overflow_peer_target(job: Dict[str, Any]) -> Dict[str, Any]:
   """First peer advertising Codex overflow capacity, or {} when none does."""
-  visited = {
-    normalize_text(item).lower()
-    for item in (job.get("routing") or {}).get("visitedHosts", [])
-    if isinstance(item, str)
-  }
-  visited.add(normalize_text(state.HOST_ID).lower())
+  # No visited-host guard: the Codex peer is often the host the job was
+  # forwarded from, and blocking it made overflow report no capable peer
+  # for every forwarded job. Quarantine is the only exclusion.
   for peer_host_id, peer_urls in configured_peers().items():
-    if normalize_text(peer_host_id).lower() in visited or peer_is_quarantined(peer_host_id):
+    if peer_is_quarantined(peer_host_id):
       continue
     endpoints = [normalize_text(item) for item in peer_urls.split("|") if normalize_text(item)]
     if not endpoints:

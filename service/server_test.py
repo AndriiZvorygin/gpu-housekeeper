@@ -9155,6 +9155,46 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.assertTrue(server.rehome_allowed({}, "macstudio"))
     self.assertFalse(server.rehome_allowed({"targetHostId": "swac"}, "macstudio"))
 
+  def test_rehome_allowed_returns_to_visited_host(self):
+    # A job forwarded mriczo -> macstudio must be able to rehome back to
+    # mriczo when macstudio jams: the visited-host guard stranded every
+    # forwarded Glimmer job on macstudio (the only other Glimmer host).
+    # Rehoming is unlimited; the peer probe, not a visit history, decides
+    # whether the move is worthwhile.
+    job = {"routing": {"originHostId": "mriczo", "forwardDepth": 1, "visitedHosts": ["mriczo"]}}
+    self.assertTrue(server.rehome_allowed(job, "mriczo"))
+    job["routing"]["forwardDepth"] = 2
+    self.assertTrue(server.rehome_allowed(job, "mriczo"))
+
+  def test_latency_guideline_eligible_at_30_seconds_default(self):
+    # The local-host budget is 30s from first arrival: at 31s a queued
+    # pool job is eligible, at 29s it is not (no env override).
+    now = time.time()
+    server._JOBS.update({
+      "thirty-one": {"remoteJobId": "thirty-one", "status": "queued", "runtimeName": "glimmer",
+                     "jobSpec": {"kind": "glimmer-chat", "payload": {"messages": []}},
+                     "firstSubmittedEpoch": now - 31, "forwarded": False},
+      "twenty-nine": {"remoteJobId": "twenty-nine", "status": "queued", "runtimeName": "glimmer",
+                      "jobSpec": {"kind": "glimmer-chat", "payload": {"messages": []}},
+                      "firstSubmittedEpoch": now - 29, "forwarded": False},
+    })
+    eligible_ids = {job["remoteJobId"] for job in server.latency_guideline_eligible_jobs(now)}
+    self.assertIn("thirty-one", eligible_ids)
+    self.assertNotIn("twenty-nine", eligible_ids)
+
+  def test_codex_overflow_peer_target_reaches_visited_peer(self):
+    # The Codex peer (mriczo) must be reachable for external overflow even
+    # when the job was forwarded from it: the visited guard previously made
+    # overflow report "no Codex-capable peer" for every forwarded job.
+    job = {"routing": {"visitedHosts": ["mriczo"]}}
+    with patch.object(server.state, "HOST_ID", "macstudio"), \
+         patch.object(server, "configured_peers", return_value={"mriczo": "http://mriczo:18886"}), \
+         patch.object(server, "peer_is_quarantined", return_value=False), \
+         patch.object(server, "peer_request_json", return_value={"codexOverflow": True}):
+      target = server.codex_overflow_peer_target(job)
+    self.assertEqual(target.get("hostId"), "mriczo")
+    self.assertEqual(target.get("deviceId"), "codex-overflow")
+
   def test_latency_guideline_preflight_rehomes_self_pinned_llama_cpp_glimmer(self):
     # The stuck-job shape: a /v1/chat/completions Glimmer call landed on
     # macstudio's llama.cpp runtime and self-pinned to macstudio.
@@ -9353,13 +9393,17 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
       self.assertFalse(returned["accepted"])
       self.assertIn("cycle", returned["error"])
 
-  def test_rehome_skips_ancestors_and_pinned_hosts(self):
+  def test_rehome_allows_visited_hosts_blocks_only_hard_pins(self):
     server.configured_peers = lambda: {"swac": "http://swac"}
     with patch.object(server, "peer_route_candidate_quick", return_value={"available": True, "immediate": True, "hostId": "swac"}) as probe:
-      # A pin to another host (swac) stays hard; ancestors and depth do too.
-      for job in ({"routing": {"visitedHosts": ["SWAC"]}}, {"targetHostId": "swac"},
+      # Visited hosts and forward depth do not block rehome: the peer
+      # probe decides whether a peer is strictly better, and a job may
+      # rehome as often as needed. Only a pin to another host stays hard.
+      for job in ({"routing": {"visitedHosts": ["SWAC"]}},
                   {"routing": {"forwardDepth": server.MAX_ROUTE_FORWARD_DEPTH}}):
-        self.assertEqual(server.latency_guideline_peer_target(job), {})
+        self.assertEqual(server.latency_guideline_peer_target(job)["hostId"], "swac")
+      probe.call_count = 0
+      self.assertEqual(server.latency_guideline_peer_target({"targetHostId": "swac"}), {})
       probe.assert_not_called()
       # A self-pin (targetHostId == HOST_ID, the chat handler's default
       # placement) does not block rehome to a peer.
