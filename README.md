@@ -244,15 +244,17 @@ fleet — health, queue, devices, runtime residency and 24h usage — from
 python3 command/fleet_status.py
 ```
 
-Out of the box it reports the fleet shipped in `command/hosts.json`
-(mriczo, SWAC, Mac Studio). Hosts also come from `--host id=url` flags, a
-JSON config file (`--config PATH`, default
-`~/.config/gpu-housekeeper/hosts.json`, which overrides the shipped
-fleet), or fall back to the local Housekeeper (`GPU_HOUSEKEEPER_URL`,
-default `http://127.0.0.1:18886`). The config is either a list of
+Out of the box it auto-discovers the fleet from the local Housekeeper's
+`/snapshot` federation registry, so a fresh clone reports every host the
+server knows about. Hosts also come from `--host id=url` flags or a JSON
+config file (`--config PATH`, default
+`~/.config/gpu-housekeeper/hosts.json`), either a list of
 `{"id", "label", "baseUrl"}` objects or a `{"hosts": ..., "precedence": [...]}`
-wrapper. `--json` prints the normalized report; exit code is 1 when any
-host reports an error.
+wrapper. The shipped `command/hosts.json` is only a fallback when the
+local seed is unreachable; without any hosts it reports just the local
+Housekeeper (`GPU_HOUSEKEEPER_URL`, default `http://127.0.0.1:18886`).
+`--json` prints the normalized report; exit code is 1 when any host
+reports an error.
 
 For local runtime lifecycle operations (restart, deploy, model
 disable/load/verify), use `command/housekeeper.py` instead.

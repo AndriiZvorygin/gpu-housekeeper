@@ -159,14 +159,15 @@ class LoadHostsTests(unittest.TestCase):
                 missing = Path(directory) / "hosts.json"
                 fleet_status.USER_CONFIG_PATH = missing
                 fleet_status.REPO_DEFAULT_CONFIG = missing
-                hosts, precedence = fleet_status.load_hosts("/nonexistent/hosts.json", [])
+                hosts, precedence = fleet_status.load_hosts(
+                    "/nonexistent/hosts.json", [], discover=lambda url: None)
         finally:
             fleet_status.USER_CONFIG_PATH = original_user_path
             fleet_status.REPO_DEFAULT_CONFIG = original_repo_path
         self.assertEqual(len(hosts), 1)
         self.assertIsNone(precedence)
 
-    def test_repo_default_config_is_used_when_no_user_config(self):
+    def test_repo_default_config_is_used_when_discovery_fails(self):
         original_user_path = fleet_status.USER_CONFIG_PATH
         original_repo_path = fleet_status.REPO_DEFAULT_CONFIG
         try:
@@ -174,12 +175,58 @@ class LoadHostsTests(unittest.TestCase):
                 missing = Path(directory) / "hosts.json"
                 fleet_status.USER_CONFIG_PATH = missing
                 fleet_status.REPO_DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "command" / "hosts.json"
-                hosts, precedence = fleet_status.load_hosts(None, [])
+                hosts, precedence = fleet_status.load_hosts(None, [], discover=lambda url: None)
         finally:
             fleet_status.USER_CONFIG_PATH = original_user_path
             fleet_status.REPO_DEFAULT_CONFIG = original_repo_path
         self.assertEqual([host["id"] for host in hosts], ["mriczo", "swac", "macstudio"])
         self.assertEqual(precedence, ["mriczo", "SWAC", "Mac Studio"])
+
+    def test_discovery_wins_over_repo_default(self):
+        original_user_path = fleet_status.USER_CONFIG_PATH
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                missing = Path(directory) / "hosts.json"
+                fleet_status.USER_CONFIG_PATH = missing
+                hosts, _ = fleet_status.load_hosts(
+                    None, [], discover=lambda url: [{"id": "found", "label": "found", "baseUrl": "http://found"}])
+        finally:
+            fleet_status.USER_CONFIG_PATH = original_user_path
+        self.assertEqual([host["id"] for host in hosts], ["found"])
+
+
+class DiscoverTests(unittest.TestCase):
+    def _snapshot(self, peers):
+        return {"devices": [], "executionSlots": [], "runtimes": [],
+                "federation": {"enabled": True, "peers": peers}}
+
+    def test_discover_returns_seed_plus_peers(self):
+        hosts = fleet_status.discover_hosts(
+            "http://seed:18886", fetch_snapshot=lambda url: self._snapshot([
+                {"hostId": "swac", "url": "http://swac:18886"},
+                {"hostId": "macstudio", "url": "http://macstudio:18886"}]))
+        self.assertEqual(len(hosts), 3)
+        self.assertEqual(hosts[0]["baseUrl"], "http://seed:18886")
+        self.assertEqual([host["id"] for host in hosts[1:]], ["swac", "macstudio"])
+
+    def test_discover_deduplicates_self(self):
+        hosts = fleet_status.discover_hosts(
+            "http://mriczo:18886", fetch_snapshot=lambda url: self._snapshot([
+                {"hostId": "mriczo", "url": "http://mriczo:18886"},
+                {"hostId": "swac", "url": "http://swac:18886"}]))
+        self.assertEqual(len(hosts), 2)
+
+    def test_discover_returns_none_on_error_or_no_peers(self):
+        def boom(url):
+            raise RuntimeError("unreachable")
+        self.assertIsNone(fleet_status.discover_hosts("http://seed:18886", fetch_snapshot=boom))
+        self.assertIsNone(fleet_status.discover_hosts(
+            "http://seed:18886", fetch_snapshot=lambda url: self._snapshot([])))
+
+    def test_normalize_snapshot_keeps_peers(self):
+        snapshot = fleet_status.normalize_snapshot(
+            self._snapshot([{"hostId": "swac", "url": "http://swac:18886"}]))
+        self.assertEqual(snapshot["peers"], [{"hostId": "swac", "url": "http://swac:18886"}])
 
     def test_user_config_overrides_repo_default(self):
         with tempfile.TemporaryDirectory() as directory:

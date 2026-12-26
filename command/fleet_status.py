@@ -6,9 +6,10 @@ Usage:
 
 Hosts come from --host flags, else from a JSON config file, in this
 order: --config PATH, then ~/.config/gpu-housekeeper/hosts.json, then
-the fleet shipped in this repo (command/hosts.json), then the local
-Housekeeper only (GPU_HOUSEKEEPER_URL or http://127.0.0.1:18886). The
-config file is either a list of {"id", "label", "baseUrl"} objects or a
+auto-discovery from the local seed (its /snapshot federation.peers),
+then the fleet shipped in this repo (command/hosts.json), then the
+local Housekeeper only (GPU_HOUSEKEEPER_URL or http://127.0.0.1:18886).
+The config file is either a list of {"id", "label", "baseUrl"} objects or a
 {"hosts": ..., "precedence": [...]} wrapper. A "precedence" list is
 printed as the routing-precedence line; without it that line is omitted.
 
@@ -141,8 +142,14 @@ def normalize_snapshot(payload):
     devices = payload.get("devices") if isinstance(payload.get("devices"), list) else []
     slots = payload.get("executionSlots") if isinstance(payload.get("executionSlots"), list) else []
     runtimes = payload.get("runtimes") if isinstance(payload.get("runtimes"), list) else []
+    federation = payload.get("federation") if is_record(payload.get("federation")) else {}
+    peers = federation.get("peers") if isinstance(federation.get("peers"), list) else []
     return {
         "tokenUsage24h": normalize_token_usage_24h(payload.get("tokenUsage24h")),
+        "peers": [
+            {"hostId": text_or_none(peer.get("hostId")), "url": text_or_none(peer.get("url"))}
+            for peer in peers if is_record(peer) and peer.get("hostId") and peer.get("url")
+        ],
         "devices": [
             {
                 "deviceId": text_or_none(device.get("deviceId")) or "unknown",
@@ -564,7 +571,33 @@ def _parse_hosts_config(data):
     raise ValueError("hosts config must be a list or an object")
 
 
-def load_hosts(config_path, host_flags):
+def discover_hosts(seed_base_url, fetch_snapshot=None):
+    """Discover the fleet from the seed host's /snapshot federation.peers.
+
+    Returns the seed plus its configured peers, deduplicated by id and
+    URL, or None when the seed is unreachable or reports no peers. The
+    registry is meshed, so one hop from any host yields the whole fleet.
+    """
+    fetch = fetch_snapshot or get_json
+    try:
+        snapshot = normalize_snapshot(fetch(f"{seed_base_url.rstrip('/')}/snapshot"))
+    except Exception:
+        return None
+    seed_id = platform.node().lower()
+    hosts = [{"id": seed_id, "label": seed_id, "baseUrl": seed_base_url.rstrip("/")} ]
+    seen = {seed_id.lower(), seed_base_url.rstrip("/").lower()}
+    for peer in snapshot["peers"]:
+        host_id = str(peer["hostId"])
+        url = str(peer["url"]).rstrip("/")
+        if host_id.lower() in seen or url.lower() in seen:
+            continue
+        seen.add(host_id.lower())
+        seen.add(url.lower())
+        hosts.append({"id": host_id, "label": host_id, "baseUrl": url})
+    return hosts if len(hosts) > 1 else None
+
+
+def load_hosts(config_path, host_flags, discover=None):
     if host_flags:
         hosts = []
         for flag in host_flags:
@@ -573,14 +606,20 @@ def load_hosts(config_path, host_flags):
             host_id, base_url = flag.split("=", 1)
             hosts.append({"id": host_id, "label": host_id, "baseUrl": base_url.rstrip("/")})
         return hosts, None
-    # Precedence: --config, then the user's own config, then the fleet
-    # shipped in this repo (command/hosts.json), then the local host only.
-    for path in ([Path(config_path)] if config_path else []) + [USER_CONFIG_PATH, REPO_DEFAULT_CONFIG]:
+    # Precedence: explicit --config / user config, then auto-discovery
+    # from the local seed, then the fleet shipped in this repo, then the
+    # local host only.
+    for path in ([Path(config_path)] if config_path else []) + [USER_CONFIG_PATH]:
         if path.is_file():
             return _parse_hosts_config(json.loads(path.read_text()))
-    base_url = (os.environ.get("GPU_HOUSEKEEPER_URL") or "http://127.0.0.1:18886").rstrip("/")
+    seed_url = (os.environ.get("GPU_HOUSEKEEPER_URL") or "http://127.0.0.1:18886").rstrip("/")
+    discovered = (discover or discover_hosts)(seed_url)
+    if discovered:
+        return discovered, None
+    if REPO_DEFAULT_CONFIG.is_file():
+        return _parse_hosts_config(json.loads(REPO_DEFAULT_CONFIG.read_text()))
     host_id = platform.node().lower()
-    return [{"id": host_id, "label": host_id, "baseUrl": base_url}], None
+    return [{"id": host_id, "label": host_id, "baseUrl": seed_url}], None
 
 
 def main(argv=None):
