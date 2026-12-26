@@ -12995,6 +12995,73 @@ def execute_codex_overflow_job(
   raise RuntimeError(last_error)
 
 
+def _transcode_webp_data_url(url: str) -> str:
+  """Decode a WebP data URL and re-encode it as a PNG data URL via ffmpeg."""
+  marker = ";base64,"
+  payload = url.split(marker, 1)[1]
+  try:
+    raw = base64.b64decode(payload, validate=True)
+  except (binascii.Error, ValueError) as err:
+    raise RuntimeError(f"WebP image data is not valid base64: {normalize_text(err)}") from err
+  with tempfile.TemporaryDirectory(prefix="gpu-housekeeper-webp-") as tmp:
+    source = os.path.join(tmp, "input.webp")
+    target = os.path.join(tmp, "output.png")
+    with open(source, "wb") as handle:
+      handle.write(raw)
+    try:
+      subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-i", source, "-frames:v", "1", target],
+        check=True, timeout=30, capture_output=True,
+      )
+    except FileNotFoundError as err:
+      raise RuntimeError("WebP image transcoding requires ffmpeg, which is not installed") from err
+    except subprocess.TimeoutExpired as err:
+      raise RuntimeError("WebP image transcoding timed out") from err
+    except subprocess.CalledProcessError as err:
+      detail = normalize_text(err.stderr.decode("utf-8", "replace")) if err.stderr else ""
+      raise RuntimeError(f"WebP image transcoding failed: {detail or 'ffmpeg exited non-zero'}") from err
+    with open(target, "rb") as handle:
+      png = handle.read()
+  return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+
+def transcode_webp_images(request: Dict[str, Any]) -> Dict[str, Any]:
+  """Rewrite WebP data-URL images in a chat request to PNG.
+
+  The DSH attachment service encodes alpha images as WebP, but llama.cpp's
+  vision loader (stb_image) cannot decode WebP and answers with a cryptic
+  "Failed to load image or audio file" 400. ffmpeg is in the Housekeeper
+  image, so transcode here instead of depending on each runtime's decoder
+  (Glimmer's mtmd needs a modern ffmpeg; llamampere has none). Payloads
+  without WebP images are returned unchanged.
+  """
+  messages = request.get("messages")
+  if not isinstance(messages, list):
+    return request
+  changed = False
+  new_messages = []
+  for message in messages:
+    if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+      new_messages.append(message)
+      continue
+    new_content = []
+    for part in message["content"]:
+      if isinstance(part, dict) and part.get("type") == "image_url":
+        image_url = part.get("image_url")
+        if isinstance(image_url, dict) and isinstance(image_url.get("url"), str) \
+            and image_url["url"].startswith("data:image/webp") and ";base64," in image_url["url"]:
+          new_content.append({**part, "image_url": {**image_url, "url": _transcode_webp_data_url(image_url["url"])}})
+          changed = True
+          continue
+        if isinstance(image_url, str) and image_url.startswith("data:image/webp") and ";base64," in image_url:
+          new_content.append({**part, "image_url": _transcode_webp_data_url(image_url)})
+          changed = True
+          continue
+      new_content.append(part)
+    new_messages.append({**message, "content": new_content})
+  return {**request, "messages": new_messages} if changed else request
+
+
 def execute_llama_cpp_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
   job_spec = job.get("jobSpec")
   if not isinstance(job_spec, dict) or normalize_text(job_spec.get("kind")).lower() != "llama.cpp-chat":
@@ -13016,7 +13083,7 @@ def execute_llama_cpp_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[
   if status.get("status") != "running" or status.get("loaded") is not True:
     raise RuntimeError(status.get("message") or "llama.cpp model is not ready")
 
-  request = dict(payload)
+  request = transcode_webp_images(dict(payload))
   if status.get("model") in TURN_SCOPED_THINKING_MODELS:
     options = payload.get("chat_template_kwargs", {})
     if isinstance(options, dict) and "preserve_thinking" not in options:
@@ -13111,7 +13178,7 @@ def execute_glimmer_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[st
   if glimmer_job_requires_vision(job) and llama_cpp_vision_available(runtime_entry) is not True:
     raise RuntimeError("glimmer runtime does not advertise image support")
 
-  request = dict(payload)
+  request = transcode_webp_images(dict(payload))
   request["model"] = model
   request["stream"] = payload.get("stream") is True and callable(getattr(_JOB_CONTEXT, "on_chunk", None))
   timeout_sec = int(job_spec.get("timeoutSec") or os.environ.get("GLIMMER_RUNTIME_TIMEOUT_SEC", "1800"))
@@ -13182,7 +13249,7 @@ def execute_qwen4_fast_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict
   if status.get("status") != "running" or status.get("loaded") is not True:
     raise RuntimeError(status.get("message") or "qwen4_fast model is not ready")
 
-  request = dict(payload)
+  request = transcode_webp_images(dict(payload))
   request.pop("resourceRequest", None)
   request.pop("resource_request", None)
   request["model"] = model

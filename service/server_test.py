@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import pathlib
+import shutil
 import struct
 import tempfile
 import threading
@@ -4266,6 +4267,50 @@ class HousekeeperCapacityTests(unittest.TestCase):
     self.assertTrue(result["loaded"])
     self.assertEqual(urlopen.call_args.args[0].full_url, "http://127.0.0.1:8080/v1/status")
     run_docker.assert_not_called()
+
+
+class WebPTranscodeTests(unittest.TestCase):
+  def _request_with_image(self, url):
+    return {"messages": [
+      {"role": "user", "content": [
+        {"type": "text", "text": "What is this?"},
+        {"type": "image_url", "image_url": {"url": url, "detail": "auto"}},
+      ]},
+    ]}
+
+  def test_non_webp_payload_is_returned_unchanged_without_ffmpeg(self):
+    request = self._request_with_image("data:image/png;base64,aGVsbG8=")
+    with patch.object(server.subprocess, "run") as run:
+      result = server.transcode_webp_images(request)
+    self.assertIs(result, request)
+    run.assert_not_called()
+
+  def test_invalid_webp_base64_raises(self):
+    request = self._request_with_image("data:image/webp;base64,!!!not-base64!!!")
+    with self.assertRaises(RuntimeError):
+      server.transcode_webp_images(request)
+
+  @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not available")
+  def test_webp_data_url_is_rewritten_to_png(self):
+    import subprocess as _subprocess
+    with tempfile.TemporaryDirectory() as tmp:
+      source = os.path.join(tmp, "in.png")
+      webp = os.path.join(tmp, "in.webp")
+      _subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=4x4",
+         "-frames:v", "1", source], check=True, capture_output=True)
+      _subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-i", source, webp], check=True, capture_output=True)
+      with open(webp, "rb") as handle:
+        url = "data:image/webp;base64," + base64.b64encode(handle.read()).decode("ascii")
+    request = self._request_with_image(url)
+    result = server.transcode_webp_images(request)
+    new_url = result["messages"][0]["content"][1]["image_url"]["url"]
+    self.assertTrue(new_url.startswith("data:image/png;base64,"))
+    decoded = base64.b64decode(new_url.split(",", 1)[1])
+    self.assertTrue(decoded.startswith(b"\x89PNG\r\n\x1a\n"))
+    # The caller's payload is not mutated.
+    self.assertEqual(request["messages"][0]["content"][1]["image_url"]["url"], url)
 
 
 class HousekeeperLlamaCppTests(unittest.TestCase):
