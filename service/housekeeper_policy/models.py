@@ -158,8 +158,10 @@ def job_with_resolved_model(job: Dict[str, Any], model_name: str) -> Dict[str, A
 def is_logical_llm_pool_job(job: Dict[str, Any]) -> bool:
   """The exact `llm` alias requests capability-aware routing across chat runtimes."""
   # `llm_pool_job_for_runtime` rewrites runtimeName/profileName to the
-  # concrete destination; `llmPoolAlias` is the preserved origin marker
-  # that keeps the job an llm-pool job after the rewrite.
+  # concrete destination; `llmPoolAlias` and the immutable `poolOrigin`
+  # stamp keep the job an llm-pool job after the rewrite.
+  if normalize_text(job.get("poolOrigin")).lower() == "llm":
+    return True
   if normalize_text(job.get("llmPoolAlias")).lower() == "llm":
     return True
   if normalize_text(job.get("runtimeName")).lower() != "llm":
@@ -375,6 +377,8 @@ def is_logical_qwen4_pool_job(job: Dict[str, Any]) -> bool:
   # is runtime-independent, so Strata publishes it through `modelAliases` and
   # llama.cpp through its configured OpenAI model ID; only the exact alias name
   # selects the pool, never a `qwen4-<variant>` model ID.
+  if normalize_text(job.get("poolOrigin")).lower() == "qwen4":
+    return True
   names = [job.get("modelAlias"), job.get("modelRoutingName"), job.get("profileName")]
   job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
   payload = job_spec.get("payload") if isinstance(job_spec.get("payload"), dict) else {}

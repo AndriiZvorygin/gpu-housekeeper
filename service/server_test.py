@@ -7509,7 +7509,7 @@ class HousekeeperFederationTests(unittest.TestCase):
     payload = {
       "handleId": "codex-fallback-local",
       "runtimeName": "llama.cpp",
-      "profileName": "glimmer",
+      "profileName": "custom-model",
       "jobSpec": {"kind": "llama.cpp-chat", "payload": {
         "messages": [{"role": "user", "content": "Explain the quarterly results in detail."}],
         "max_tokens": 1024, "reasoning_effort": "high"}},
@@ -7569,7 +7569,7 @@ class HousekeeperFederationTests(unittest.TestCase):
     payload = {
       "handleId": "codex-fallback-peer",
       "runtimeName": "llama.cpp",
-      "profileName": "glimmer",
+      "profileName": "custom-model",
       "jobSpec": {"kind": "llama.cpp-chat", "payload": {
         "messages": [{"role": "user", "content": "Explain the quarterly results in detail."}],
         "max_tokens": 1024, "reasoning_effort": "high"}},
@@ -9592,6 +9592,25 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.assertEqual(server.job_pool_family(job), "llm")
     self.assertTrue(server.job_is_pool_chat_call(job))
 
+  def test_pool_origin_survives_external_rewrite(self):
+    # Even if profile/model markers are replaced by an external runtime,
+    # poolOrigin keeps the job in its original pool.
+    glimmer_overflow = {
+      "runtimeName": "commandcode", "profileName": "commandcode",
+      "poolOrigin": "glimmer",
+      "jobSpec": {"kind": "commandcode-chat", "payload": {"messages": []}},
+    }
+    self.assertEqual(server.job_pool_family(glimmer_overflow), "glimmer")
+    llm_on_glimmer = {
+      "runtimeName": "glimmer", "profileName": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "poolOrigin": "llm", "llmPoolAlias": "llm",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {"model": "meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K"}},
+    }
+    self.assertEqual(server.job_pool_family(llm_on_glimmer), "llm")
+    self.assertTrue(server.is_logical_llm_pool_job(llm_on_glimmer))
+    # overflow target follows origin, not destination runtime or profile
+    self.assertEqual(server.external_overflow_backend_for_job(glimmer_overflow), "commandcode")
+
   def test_forward_job_to_peer_carries_llm_pool_alias(self):
     captured = {}
 
@@ -9613,6 +9632,7 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
       result = server.forward_job_to_peer({"routing": {"originHostId": "macstudio"}}, job, route)
     self.assertTrue(result.get("accepted"), result)
     self.assertEqual(captured.get("llmPoolAlias"), "llm")
+    self.assertEqual(captured.get("poolOrigin"), "llm")
     self.assertEqual(captured.get("runtimeName"), "glimmer")
 
   def test_submit_job_accepts_rehome_return_to_visited_host(self):
@@ -11835,6 +11855,7 @@ class HousekeeperGlimmerRuntimeTests(unittest.TestCase):
       self.assertNotIn("poolRequirements", job["jobSpec"])
       self.assertNotIn("sessionAffinityId", job)
       self.assertEqual(job["llmPoolAlias"], "llm")
+      self.assertEqual(job["poolOrigin"], "llm")
     finally:
       server._PROFILES.clear()
       server._PROFILES.update(previous_profiles)

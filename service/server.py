@@ -1129,7 +1129,14 @@ def job_pool_family(job: Dict[str, Any]) -> str:
   exact model: any LLM runtime serving the same pool family is a valid
   destination, whatever the call landed on. Non-pool calls (Ollama,
   ComfyUI, already-external) return "".
+
+  ``poolOrigin`` is stamped once when the job is admitted and carried
+  through forwarding, rehome, and overflow, so a rewrite to another
+  runtime or external provider can never reassign the job's pool.
   """
+  origin = normalize_text(job.get("poolOrigin")).lower()
+  if origin in {"glimmer", "qwen4", "llm"}:
+    return origin
   if normalize_text(job.get("runtimeName")).lower() == "llm" or is_logical_llm_pool_job(job):
     return "llm"
   job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
@@ -5003,16 +5010,14 @@ def external_overflow_backend(effort: str) -> Optional[str]:
 def external_overflow_backend_for_job(job: Dict[str, Any]) -> Optional[str]:
   """Remote backend for a queued job.
 
-  llm-pool jobs always follow the effort partition (high -> Codex Luna
-  xhigh, xhigh -> CommandCode DeepSeek high), even when the pool placed
-  them on the glimmer runtime. Glimmer-runtime jobs that did NOT come
-  from the llm pool (glimmer-direct requests, including those with no
-  explicit effort) overflow to CommandCode DeepSeek. Other jobs keep the
-  effort partition.
+  Pool origin is immutable (``poolOrigin``/job_pool_family), never
+  inferred from the destination runtime or overwritten by a rewrite.
+  llm-pool jobs follow the effort partition (high -> Codex Luna xhigh,
+  xhigh -> CommandCode DeepSeek high). Glimmer-pool jobs (including
+  glimmer-direct requests with no explicit effort) overflow to
+  CommandCode DeepSeek. Other pools keep the effort partition.
   """
-  if is_logical_llm_pool_job(job):
-    return external_overflow_backend(job_reasoning_effort(job))
-  if normalize_text(job.get("runtimeName")).lower() == "glimmer":
+  if job_pool_family(job) == "glimmer":
     return "commandcode"
   return external_overflow_backend(job_reasoning_effort(job))
 
@@ -6108,6 +6113,8 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
     # Carry the pool origin so the peer still sees an llm-pool job after
     # the envelope is rewritten to the destination runtime.
     **({"llmPoolAlias": "llm"} if normalize_text(forwarded_job.get("llmPoolAlias")).lower() == "llm" else {}),
+    **({"poolOrigin": pool_origin} if (pool_origin := normalize_text(
+      forwarded_job.get("poolOrigin") or job.get("poolOrigin")) or job_pool_family(job)) else {}),
     # Carry the first-arrival stamp so the peer's wait-time standards
     # measure total queue time across hops, not time on the peer alone.
     "firstSubmittedAt": normalize_text(job.get("firstSubmittedAt")) or normalize_text(job.get("submittedAt")),
@@ -6660,6 +6667,13 @@ def submit_job(
       "reason": "local candidate"
     }
   }
+
+  pool_origin = normalize_text(payload.get("poolOrigin")).lower()
+  if pool_origin not in {"glimmer", "qwen4", "llm"}:
+    pool_origin = job_pool_family(job)
+  if pool_origin:
+    # Immutable admission-time pool identity; all later rewrites copy it.
+    job["poolOrigin"] = pool_origin
 
   # Preserve the inbound path separately from the mutable placement report.
   if isinstance(payload.get("routing"), dict):
