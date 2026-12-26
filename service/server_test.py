@@ -1385,6 +1385,56 @@ class HousekeeperDurableQueueTests(unittest.TestCase):
     self.assertTrue(activity["lastActivityAt"])
     self.assertEqual(server._JOBS[job["remoteJobId"]]["status"], "success")
 
+  def test_execute_job_starts_external_jobs_for_usage_recording(self):
+    # External runtimes return before the GPU capacity loop, so execute_job
+    # must call on_capacity_ready itself; otherwise execution_started
+    # stays None and the call-observation recorder never runs for offloads.
+    started = []
+    job = {
+      "runtimeName": "commandcode", "profileName": "glimmer",
+      "jobSpec": {"kind": "commandcode-chat",
+                  "payload": {"model": "glimmer", "messages": []}},
+    }
+    with patch.object(server, "execute_commandcode_job",
+                      return_value={"commandcodeModel": "deepseek/deepseek-v4.1-flash"}), \
+         patch.object(server, "execute_codex_overflow_job",
+                      return_value={"codexModel": "gpt-6-luna"}):
+      server.execute_job(job, {}, on_capacity_ready=lambda: started.append("commandcode"))
+      server.execute_job({**job, "runtimeName": "codex-overflow"},
+                         {}, on_capacity_ready=lambda: started.append("codex-overflow"))
+    self.assertEqual(started, ["commandcode", "codex-overflow"])
+
+  def test_external_job_records_remote_model_usage(self):
+    job = {
+      "remoteJobId": "job-external-usage", "handleId": "handle-external-usage",
+      "runtimeName": "commandcode", "profileName": "glimmer",
+      "jobSpec": {"kind": "commandcode-chat", "payload": {
+        "model": "glimmer", "messages": [{"role": "user", "content": "hi"}],
+      }},
+      "deviceId": "commandcode", "status": "queued", "message": "queued",
+      "submittedAt": "now", "startedAt": "", "finishedAt": "",
+      "forwarded": False
+    }
+    server._JOBS[job["remoteJobId"]] = job
+    recorded = []
+    fake_result = {
+      "choices": [{"message": {"role": "assistant", "content": "pong"}}],
+      "usage": {"prompt_tokens": 1234, "completion_tokens": 56, "total_tokens": 1290},
+      "commandcodeModel": "deepseek/deepseek-v4.1-flash",
+    }
+    with patch.object(server, "execute_commandcode_job", return_value=fake_result), \
+         patch.object(server, "record_runtime_call",
+                      side_effect=lambda **kwargs: recorded.append(kwargs)), \
+         patch.object(server, "persist_durable_job"):
+      server.execute_registered_job(job["remoteJobId"], {})
+    self.assertEqual(server._JOBS[job["remoteJobId"]]["status"], "success")
+    self.assertEqual(len(recorded), 1)
+    self.assertEqual(recorded[0]["runtime_name"], "commandcode")
+    self.assertEqual(recorded[0]["model_name"], "deepseek/deepseek-v4.1-flash")
+    self.assertEqual(recorded[0]["prompt_tokens"], 1234)
+    self.assertEqual(recorded[0]["output_tokens"], 56)
+    self.assertEqual(recorded[0]["outcome"], "success")
+
 
 class StrataContextControlTests(unittest.TestCase):
   def registry(self):

@@ -13788,8 +13788,16 @@ def execute_job(
   runtime_name = normalize_text(job.get("runtimeName")).lower()
   job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
   if runtime_name == "commandcode":
+    # Start the execution clock (and mark the job running) like every
+    # other runtime: without it the call-observation recorder in
+    # execute_registered_job's finally block never runs for external
+    # offloads, so their tokens never reach tokenUsage24h.
+    if callable(on_capacity_ready):
+      on_capacity_ready()
     return execute_commandcode_job(job, runtime_registry, cancel_event=cancel_event)
   if runtime_name == "codex-overflow":
+    if callable(on_capacity_ready):
+      on_capacity_ready()
     return execute_codex_overflow_job(job, runtime_registry, cancel_event=cancel_event)
   if runtime_name == "ollama" and normalize_text(job_spec.get("kind")).lower() == "ollama-ensure-model":
     if callable(on_capacity_ready):
@@ -14734,10 +14742,16 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
         try:
           generation = ollama_generation_metrics(call_result) if call_identity["runtimeName"] == "ollama" else {}
           usage = chat_generation_metrics(call_result)
+          # External offloads answer under their remote model, not the
+          # origin alias ("glimmer"/"llm"): attribute usage to the model
+          # that actually ran so fleet history shows DeepSeek/Luna.
+          remote_model = normalize_text(
+            call_result.get("commandcodeModel") or call_result.get("codexModel")
+          ) if isinstance(call_result, dict) else ""
           record_runtime_call(
             host_id=execution_host_id,
             runtime_name=call_identity["runtimeName"],
-            model_name=call_identity["modelName"],
+            model_name=remote_model or call_identity["modelName"],
             job_kind=call_identity["jobKind"],
             execution_seconds=max(0.000001, time.monotonic() - execution_started),
             outcome=outcome,
