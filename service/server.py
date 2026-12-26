@@ -12652,13 +12652,25 @@ def _persist_refreshed_codex_tokens(new_tokens: Dict[str, str]) -> None:
     tokens.update({key: value for key, value in new_tokens.items() if value})
     current["tokens"] = tokens
     current["last_refresh"] = utc_now_iso()
+    payload = json.dumps(current, indent=2) + "\n"
     directory = os.path.dirname(path) or "."
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".auth-", suffix=".tmp")
     try:
       with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(current, handle, indent=2)
-        handle.write("\n")
-      os.replace(tmp_path, path)
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+      try:
+        os.replace(tmp_path, path)
+      except OSError:
+        # The auth file is often a single-file bind mount (compose mounts
+        # ~/.codex/auth.json directly), where rename over the mount point
+        # fails with EBUSY and refreshed tokens would never persist. Fall
+        # back to writing in place through the mount.
+        with open(path, "w", encoding="utf-8") as handle:
+          handle.write(payload)
+          handle.flush()
+          os.fsync(handle.fileno())
     except Exception:
       try:
         os.unlink(tmp_path)

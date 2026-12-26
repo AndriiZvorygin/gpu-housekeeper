@@ -12770,6 +12770,21 @@ class CodexOverflowTests(unittest.TestCase):
       with self.assertRaises(RuntimeError):
         server.execute_codex_overflow_job(self.job, {})
 
+  def test_persist_refreshed_tokens_falls_back_to_in_place_write_on_bind_mount(self):
+    # The compose Codex mount is a single file; rename over the mount point
+    # fails with EBUSY, so refreshed tokens must still land in the file.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+      path = pathlib.Path(tmp) / "auth.json"
+      path.write_text(json.dumps({"tokens": {"access_token": "old", "refresh_token": "rt"}}))
+      with patch.object(server, "codex_overflow_config", return_value={"authFile": str(path)}), \
+           patch.object(server.os, "replace", side_effect=OSError(16, "Device or resource busy")):
+        server._persist_refreshed_codex_tokens({"access_token": "new", "refresh_token": "rt2"})
+      written = json.loads(path.read_text())
+      self.assertEqual(written["tokens"]["access_token"], "new")
+      self.assertEqual(written["tokens"]["refresh_token"], "rt2")
+      self.assertIn("last_refresh", written)
+
   def test_try_overflow_forwards_to_codex_capable_peer_without_local_auth(self):
     flagged = {**self.job, "externalOverflow": True}
     server._JOBS[self.job["remoteJobId"]] = flagged
