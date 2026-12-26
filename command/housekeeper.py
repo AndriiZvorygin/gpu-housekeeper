@@ -9,8 +9,7 @@ Usage:
 Mutations (restart/deploy/model) always target the local Housekeeper at
 GPU_HOUSEKEEPER_URL (default http://127.0.0.1:18886) and require an idle,
 ready service. `status` queries the local host plus any --host peers.
-This replaces the fleet-specific Node client for day-to-day operation;
-the full multi-host status report stays in the parent Pyash checkout.
+The full multi-host fleet report is command/fleet_status.py.
 """
 import json
 import os

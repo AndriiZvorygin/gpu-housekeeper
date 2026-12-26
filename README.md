@@ -234,6 +234,28 @@ unauthenticated: keep the service on loopback or a trusted private /
 overlay network and restrict inbound access with the host firewall. Do not
 publish it to the public internet.
 
+### 5. Check fleet status
+
+`command/fleet_status.py` is a stdlib-only client that reports the whole
+fleet — health, queue, devices, runtime residency and 24h usage — from
+`/health`, `/queue` and `/snapshot` on each host:
+
+```bash
+python3 command/fleet_status.py \
+  --host mriczo=http://mriczo:18886 \
+  --host swac=http://swac:18886
+```
+
+Hosts also come from a JSON config file (`--config PATH`, default
+`~/.config/gpu-housekeeper/hosts.json`): either a list of
+`{"id", "label", "baseUrl"}` objects or a `{"hosts": {id: url}, "precedence": [...]}` wrapper.
+Without flags or config it reports only the local Housekeeper
+(`GPU_HOUSEKEEPER_URL`, default `http://127.0.0.1:18886`). `--json` prints
+the normalized report; exit code is 1 when any host reports an error.
+
+For local runtime lifecycle operations (restart, deploy, model
+disable/load/verify), use `command/housekeeper.py` instead.
+
 ### Oversized conversations are compacted locally
 
 When an estimated prompt plus output exceeds the destination's context
