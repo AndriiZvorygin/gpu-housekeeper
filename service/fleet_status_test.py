@@ -152,9 +152,48 @@ class LoadHostsTests(unittest.TestCase):
             self.assertEqual(hosts, [{"id": "swac", "label": "swac", "baseUrl": "http://swac:18886"}])
 
     def test_missing_config_falls_back_to_local(self):
-        hosts, precedence = fleet_status.load_hosts("/nonexistent/hosts.json", [])
+        original_user_path = fleet_status.USER_CONFIG_PATH
+        original_repo_path = fleet_status.REPO_DEFAULT_CONFIG
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                missing = Path(directory) / "hosts.json"
+                fleet_status.USER_CONFIG_PATH = missing
+                fleet_status.REPO_DEFAULT_CONFIG = missing
+                hosts, precedence = fleet_status.load_hosts("/nonexistent/hosts.json", [])
+        finally:
+            fleet_status.USER_CONFIG_PATH = original_user_path
+            fleet_status.REPO_DEFAULT_CONFIG = original_repo_path
         self.assertEqual(len(hosts), 1)
         self.assertIsNone(precedence)
+
+    def test_repo_default_config_is_used_when_no_user_config(self):
+        original_user_path = fleet_status.USER_CONFIG_PATH
+        original_repo_path = fleet_status.REPO_DEFAULT_CONFIG
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                missing = Path(directory) / "hosts.json"
+                fleet_status.USER_CONFIG_PATH = missing
+                fleet_status.REPO_DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "command" / "hosts.json"
+                hosts, precedence = fleet_status.load_hosts(None, [])
+        finally:
+            fleet_status.USER_CONFIG_PATH = original_user_path
+            fleet_status.REPO_DEFAULT_CONFIG = original_repo_path
+        self.assertEqual([host["id"] for host in hosts], ["mriczo", "swac", "macstudio"])
+        self.assertEqual(precedence, ["mriczo", "SWAC", "Mac Studio"])
+
+    def test_user_config_overrides_repo_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            user_path = Path(directory) / "hosts.json"
+            user_path.write_text(json.dumps({"hosts": [{"id": "only", "label": "only", "baseUrl": "http://only"}]}))
+            original_user_path = fleet_status.USER_CONFIG_PATH
+            original_repo_path = fleet_status.REPO_DEFAULT_CONFIG
+            try:
+                fleet_status.USER_CONFIG_PATH = user_path
+                hosts, _ = fleet_status.load_hosts(None, [])
+            finally:
+                fleet_status.USER_CONFIG_PATH = original_user_path
+                fleet_status.REPO_DEFAULT_CONFIG = original_repo_path
+        self.assertEqual([host["id"] for host in hosts], ["only"])
 
 
 if __name__ == "__main__":

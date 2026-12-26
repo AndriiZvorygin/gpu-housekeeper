@@ -1,0 +1,8 @@
+{
+  "hosts": [
+    {"id": "mriczo", "label": "mriczo", "baseUrl": "http://mriczo:18886"},
+    {"id": "swac", "label": "SWAC", "baseUrl": "http://swac:18886"},
+    {"id": "macstudio", "label": "Mac Studio", "baseUrl": "http://macstudio:18886"}
+  ],
+  "precedence": ["mriczo", "SWAC", "Mac Studio"]
+}

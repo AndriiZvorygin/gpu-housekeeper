@@ -4,12 +4,13 @@
 Usage:
   python3 command/fleet_status.py [--host id=http://...] [--config PATH] [--json]
 
-Hosts come from --host flags, else from a JSON config file (default
-~/.config/gpu-housekeeper/hosts.json, or --config PATH), else the local
+Hosts come from --host flags, else from a JSON config file, in this
+order: --config PATH, then ~/.config/gpu-housekeeper/hosts.json, then
+the fleet shipped in this repo (command/hosts.json), then the local
 Housekeeper only (GPU_HOUSEKEEPER_URL or http://127.0.0.1:18886). The
 config file is either a list of {"id", "label", "baseUrl"} objects or a
-plain {id: url} mapping. A "precedence" list in the config is printed
-as the routing-precedence line; without it that line is omitted.
+{"hosts": ..., "precedence": [...]} wrapper. A "precedence" list is
+printed as the routing-precedence line; without it that line is omitted.
 
 This is the standalone, reproducible fleet report: it reads only the
 /health, /queue and /snapshot endpoints of each host, and exits 1 when
@@ -29,7 +30,8 @@ from pathlib import Path
 
 REQUEST_TIMEOUT_SECONDS = 5.0
 ENDPOINTS = ("health", "queue", "snapshot")
-DEFAULT_CONFIG_PATH = Path(os.path.expanduser("~/.config/gpu-housekeeper/hosts.json"))
+USER_CONFIG_PATH = Path(os.path.expanduser("~/.config/gpu-housekeeper/hosts.json"))
+REPO_DEFAULT_CONFIG = Path(__file__).resolve().parent / "hosts.json"
 
 
 def is_record(value):
@@ -542,6 +544,26 @@ def render_status(result, precedence=None, now=None):
     return "\n".join(lines)
 
 
+def _parse_hosts_config(data):
+    """Parse a hosts config: a list of objects, or a {"hosts": ..., "precedence": [...]} wrapper."""
+    if isinstance(data, list):
+        hosts = [{"id": item["id"], "label": item.get("label") or item["id"],
+                  "baseUrl": item["baseUrl"].rstrip("/")} for item in data]
+        return hosts, None
+    if isinstance(data, dict):
+        hosts_spec = data.get("hosts")
+        if isinstance(hosts_spec, list):
+            hosts = [{"id": item["id"], "label": item.get("label") or item["id"],
+                      "baseUrl": item["baseUrl"].rstrip("/")} for item in hosts_spec]
+        elif isinstance(hosts_spec, dict):
+            hosts = [{"id": host_id, "label": host_id, "baseUrl": url.rstrip("/")}
+                     for host_id, url in hosts_spec.items()]
+        else:
+            hosts = []
+        return hosts, data.get("precedence")
+    raise ValueError("hosts config must be a list or an object")
+
+
 def load_hosts(config_path, host_flags):
     if host_flags:
         hosts = []
@@ -551,24 +573,11 @@ def load_hosts(config_path, host_flags):
             host_id, base_url = flag.split("=", 1)
             hosts.append({"id": host_id, "label": host_id, "baseUrl": base_url.rstrip("/")})
         return hosts, None
-    path = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
-    if path.is_file():
-        data = json.loads(path.read_text())
-        if isinstance(data, list):
-            hosts = [{"id": item["id"], "label": item.get("label") or item["id"],
-                      "baseUrl": item["baseUrl"].rstrip("/")} for item in data]
-            return hosts, data.get("precedence") if isinstance(data, dict) else None
-        if isinstance(data, dict):
-            hosts_spec = data.get("hosts")
-            if isinstance(hosts_spec, list):
-                hosts = [{"id": item["id"], "label": item.get("label") or item["id"],
-                          "baseUrl": item["baseUrl"].rstrip("/")} for item in hosts_spec]
-            elif isinstance(hosts_spec, dict):
-                hosts = [{"id": host_id, "label": host_id, "baseUrl": url.rstrip("/")}
-                         for host_id, url in hosts_spec.items()]
-            else:
-                hosts = []
-            return hosts, data.get("precedence")
+    # Precedence: --config, then the user's own config, then the fleet
+    # shipped in this repo (command/hosts.json), then the local host only.
+    for path in ([Path(config_path)] if config_path else []) + [USER_CONFIG_PATH, REPO_DEFAULT_CONFIG]:
+        if path.is_file():
+            return _parse_hosts_config(json.loads(path.read_text()))
     base_url = (os.environ.get("GPU_HOUSEKEEPER_URL") or "http://127.0.0.1:18886").rstrip("/")
     host_id = platform.node().lower()
     return [{"id": host_id, "label": host_id, "baseUrl": base_url}], None
