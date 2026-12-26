@@ -7467,7 +7467,7 @@ class HousekeeperFederationTests(unittest.TestCase):
       "profileName": "glimmer",
       "jobSpec": {"kind": "llama.cpp-chat", "payload": {
         "messages": [{"role": "user", "content": "Explain the quarterly results in detail."}],
-        "max_tokens": 1024, "reasoning_effort": "xhigh"}},
+        "max_tokens": 1024, "reasoning_effort": "high"}},
     }
     first_route = {
       "selected": {"hostId": "macstudio", "url": "http://macstudio:18886", "available": True,
@@ -7489,6 +7489,36 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertEqual(registered["runtimeName"], "codex-overflow")
     self.assertEqual(registered["deviceId"], "codex-overflow")
     self.assertEqual(registered["jobSpec"]["kind"], "codex-overflow-chat")
+
+  def test_peer_http_rejection_falls_back_to_commandcode_for_xhigh(self):
+    payload = {
+      "handleId": "commandcode-fallback-xhigh",
+      "runtimeName": "llama.cpp",
+      "profileName": "glimmer",
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+        "messages": [{"role": "user", "content": "Explain the quarterly results in detail."}],
+        "max_tokens": 1024, "reasoning_effort": "xhigh"}},
+    }
+    first_route = {
+      "selected": {"hostId": "macstudio", "url": "http://macstudio:18886", "available": True,
+                   "immediate": True, "deviceId": "apple0", "runtimeName": "llama.cpp"},
+      "candidates": [], "forwarded": True, "selectionPolicy": "session-affinity",
+    }
+    no_route = {"selected": None, "candidates": [], "forwarded": False,
+                "reason": "no executable local or peer GPU target"}
+    rejection = server.PeerRequestError("peer request failed 503: no fit", status_code=503, retryable=True)
+    with patch.object(server, "select_route", side_effect=[first_route, no_route]), \
+         patch.object(server, "forward_job_to_peer", side_effect=rejection), \
+         patch.object(server, "commandcode_enabled", return_value=True), \
+         patch.object(server, "dispatch_paused", return_value=False), \
+         patch.object(server, "persist_durable_job"):
+      result = server.submit_job(payload, {"llama.cpp": {}}, "mriczo")
+    self.assertTrue(result["accepted"])
+    self.assertEqual(result["route"]["selectionPolicy"], "commandcode-fallback")
+    registered = next(iter(server._JOBS.values()))
+    self.assertEqual(registered["runtimeName"], "commandcode")
+    self.assertEqual(registered["jobSpec"]["kind"], "commandcode-chat")
+    self.assertEqual(registered.get("externalOverflowBackend"), "commandcode")
 
   def test_peer_http_rejection_falls_back_to_codex_peer(self):
     payload = {
@@ -7526,7 +7556,9 @@ class HousekeeperFederationTests(unittest.TestCase):
 
   def test_failure_eligibility_keeps_safety_gates(self):
     low = {"jobSpec": {"payload": {"messages": [{"role": "user", "content": "Summarize this."}]}}}
-    high = {"jobSpec": {"payload": {"messages": [{"role": "user", "content": "Explain the results in detail."}]}}}
+    high = {"runtimeName": "llama.cpp", "jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "Explain the results in detail."}],
+      "reasoning_effort": "high"}}}
     xhigh = {"runtimeName": "llama.cpp", "jobSpec": {"payload": {
       "messages": [{"role": "user", "content": "Explain the results in detail."}],
       "reasoning_effort": "xhigh"}}}
@@ -7535,11 +7567,20 @@ class HousekeeperFederationTests(unittest.TestCase):
       self.assertTrue(server.commandcode_failure_eligible(low))
       self.assertFalse(server.commandcode_failure_eligible(high))
       self.assertFalse(server.commandcode_failure_eligible({**low, "targetHostId": "swac"}))
-      self.assertTrue(server.codex_failure_eligible(xhigh))
-      self.assertFalse(server.codex_failure_eligible({**xhigh, "jobSpec": {"payload": {
+      # Effort partitions: high -> Codex, xhigh -> CommandCode effort models.
+      self.assertTrue(server.codex_failure_eligible(high))
+      self.assertFalse(server.codex_failure_eligible(xhigh))
+      self.assertTrue(server.commandcode_effort_failure_eligible(xhigh))
+      self.assertFalse(server.commandcode_effort_failure_eligible(high))
+      self.assertFalse(server.codex_failure_eligible({**high, "jobSpec": {"payload": {
         "messages": [{"role": "user", "content": "Explain the results in detail."}],
         "reasoning_effort": "low"}}}))
-      self.assertFalse(server.codex_failure_eligible({**xhigh, "targetHostId": "swac"}))
+      self.assertFalse(server.codex_failure_eligible({**high, "targetHostId": "swac"}))
+      self.assertFalse(server.commandcode_effort_failure_eligible({**xhigh, "targetHostId": "swac"}))
+      self.assertFalse(server.commandcode_effort_failure_eligible({**xhigh, "jobSpec": {"payload": {
+        "messages": [{"role": "user", "content": [
+          {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}],
+        "reasoning_effort": "xhigh"}}}))
 
   def test_no_peer_configuration_preserves_local_submission(self):
     server.configured_peers = lambda: {}
@@ -12486,6 +12527,34 @@ class CommandCodeOverflowTests(unittest.TestCase):
     self.assertEqual(recent["model"], result["commandcodeModel"])
     self.assertEqual(recent["status"], "success")
 
+  def test_executor_uses_effort_models_for_effort_overflow(self):
+    class Resp:
+      def __enter__(self): return self
+      def __exit__(self, *a): return False
+      def read(self):
+        return json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
+
+    table = {
+      "commandcodeOverflow": {
+        "models": ["free-a", "free-b"], "efforts": ["xhigh"],
+        "effortModels": ["deepseek/deepseek-v4.1-flash"], "threshold": 3},
+    }
+    bodies = []
+    def fake_urlopen(req, timeout=None):
+      bodies.append(json.loads(req.data))
+      return Resp()
+
+    job = {**self.job, "runtimeName": "commandcode",
+           "jobSpec": {**self.job["jobSpec"], "kind": "commandcode-chat"}}
+    with patch.object(server, "routing_config", return_value=table), \
+         patch.object(server, "urlopen", side_effect=fake_urlopen):
+      effort_job = {**job, "externalOverflowBackend": "commandcode"}
+      result = server.execute_commandcode_job(effort_job, {})
+      self.assertEqual(result["commandcodeModel"], "deepseek/deepseek-v4.1-flash")
+      self.assertNotIn("reasoning_effort", bodies[-1])
+      result = server.execute_commandcode_job(job, {})
+      self.assertEqual(result["commandcodeModel"], "free-a")
+
   def test_executor_requires_key(self):
     with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMMANDCODE_API_KEY": ""}, clear=False):
       with self.assertRaises(RuntimeError):
@@ -12541,7 +12610,7 @@ class CodexOverflowTests(unittest.TestCase):
       "modelRoutingName": "llm", "submittedEpoch": time.time() - 130,
       "jobSpec": {"kind": "llm-chat", "payload": {
         "model": "llm", "messages": [{"role": "user", "content": "Explain this"}],
-        "reasoning_effort": "xhigh", "max_tokens": 64}},
+        "reasoning_effort": "high", "max_tokens": 64}},
     }
 
   def tearDown(self):
@@ -12661,6 +12730,61 @@ class CodexOverflowTests(unittest.TestCase):
     self.assertNotIn("externalOverflow", job)
     event = server._JOB_REHOME_EVENTS.get(self.job["remoteJobId"])
     self.assertTrue(event is None or not event.is_set())
+
+  def test_external_overflow_backend_partitions_efforts(self):
+    table = {
+      "externalOverflowEfforts": ["high", "xhigh", "medium"],
+      "codexOverflow": {"model": "gpt-6-luna", "effort": "xhigh", "efforts": ["high"]},
+      "commandcodeOverflow": {
+        "models": [], "efforts": ["xhigh"],
+        "effortModels": ["deepseek/deepseek-v4.1-flash"], "threshold": 3},
+    }
+    with patch.object(server, "routing_config", return_value=table):
+      self.assertEqual(server.external_overflow_backend("high"), "codex")
+      self.assertEqual(server.external_overflow_backend("xhigh"), "commandcode")
+      # In the master gate but in neither partition: historical Codex target.
+      self.assertEqual(server.external_overflow_backend("medium"), "codex")
+      self.assertIsNone(server.external_overflow_backend("low"))
+      self.assertTrue(server.external_overflow_eligible_effort("xhigh"))
+      self.assertFalse(server.external_overflow_eligible_effort("low"))
+
+  def _xhigh_job(self, job_id="xhigh-overflow-1"):
+    return {
+      "remoteJobId": job_id, "status": "queued", "runtimeName": "llm",
+      "submittedEpoch": time.time() - 130,
+      "jobSpec": {"kind": "llm-chat", "payload": {
+        "model": "llm", "messages": [{"role": "user", "content": "Explain this"}],
+        "reasoning_effort": "xhigh", "max_tokens": 64}},
+    }
+
+  def test_try_overflow_rewrites_xhigh_to_commandcode(self):
+    server._JOBS["xhigh-overflow-1"] = {**self._xhigh_job(), "externalOverflow": True}
+    re_dispatched = []
+    with patch.object(server, "commandcode_enabled", return_value=True), \
+         patch.object(server, "execute_registered_job",
+                      side_effect=lambda job_id, _registry: re_dispatched.append(job_id)), \
+         patch.object(server, "persist_durable_job"):
+      taken = server.try_external_overflow_job("xhigh-overflow-1", {})
+    self.assertTrue(taken)
+    self.assertEqual(re_dispatched, ["xhigh-overflow-1"])
+    job = server._JOBS["xhigh-overflow-1"]
+    self.assertEqual(job["runtimeName"], "commandcode")
+    self.assertEqual(job["jobSpec"]["kind"], "commandcode-chat")
+    self.assertEqual(job.get("externalOverflowBackend"), "commandcode")
+    self.assertTrue(job["externalOverflowed"])
+    self.assertNotIn("externalOverflow", job)
+
+  def test_try_overflow_xhigh_leaves_job_queued_when_commandcode_disabled(self):
+    server._JOBS["xhigh-overflow-2"] = {**self._xhigh_job("xhigh-overflow-2"), "externalOverflow": True}
+    with patch.object(server, "commandcode_enabled", return_value=False), \
+         patch.object(server, "execute_registered_job") as execute:
+      taken = server.try_external_overflow_job("xhigh-overflow-2", {})
+    self.assertFalse(taken)
+    execute.assert_not_called()
+    job = server._JOBS["xhigh-overflow-2"]
+    self.assertEqual(job["status"], "queued")
+    self.assertEqual(job["runtimeName"], "llm")
+    self.assertNotIn("externalOverflowed", job)
 
   def test_try_overflow_rejects_unflagged_or_running_job(self):
     server._JOBS["plain"] = {**self.job, "remoteJobId": "plain"}

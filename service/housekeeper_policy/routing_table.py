@@ -106,6 +106,9 @@ def build_routing_table(fields: Dict[str, Any], fallbacks: Dict[str, Any]) -> Di
     codex_effort = (_text(fields.get("codex overflow effort")) or _text(fallback("codexOverflowEffort"))).lower()
     commandcode_models = _list_field(
         fields, "commandcode overflow models", list(fallback("commandcodeOverflowModels") or []))
+    commandcode_effort_models = _list_field(
+        fields, "commandcode overflow effort models",
+        list(fallback("commandcodeOverflowEffortModels") or []))
     return {
         "routePriority": _integer(
             fields.get("route priority"), int(fallback("routePriority", 0) or 0),
@@ -129,9 +132,20 @@ def build_routing_table(fields: Dict[str, Any], fallbacks: Dict[str, Any]) -> Di
         "externalOverflowEfforts": _list_field(
             fields, "external overflow efforts",
             list(fallback("externalOverflowEfforts") or [])),
-        "codexOverflow": {"model": codex_model, "effort": codex_effort},
+        "codexOverflow": {
+            "model": codex_model,
+            "effort": codex_effort,
+            "efforts": _list_field(
+                fields, "codex overflow efforts",
+                list(fallback("codexOverflowEfforts") or [])),
+        },
         "commandcodeOverflow": {
             "models": commandcode_models or list(fallback("commandcodeOverflowModels") or []),
+            "efforts": _list_field(
+                fields, "commandcode overflow efforts",
+                list(fallback("commandcodeOverflowEfforts") or [])),
+            "effortModels": commandcode_effort_models
+                or list(fallback("commandcodeOverflowEffortModels") or []),
             "threshold": _integer(
                 fields.get("commandcode overflow threshold"),
                 int(fallback("commandcodeOverflowThreshold", 3) or 3), minimum=1),

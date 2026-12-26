@@ -483,7 +483,10 @@ class RoutingTableTests(unittest.TestCase):
     "externalOverflowEfforts": ["high", "xhigh"],
     "codexOverflowModel": "gpt-6-luna",
     "codexOverflowEffort": "xhigh",
+    "codexOverflowEfforts": ["high"],
     "commandcodeOverflowModels": ["default-model"],
+    "commandcodeOverflowEfforts": ["xhigh"],
+    "commandcodeOverflowEffortModels": ["deepseek/deepseek-v4.1-flash"],
     "commandcodeOverflowThreshold": 3,
   }
 
@@ -494,9 +497,26 @@ class RoutingTableTests(unittest.TestCase):
     table = self.build({})
     self.assertEqual(table["queueWaitSeconds"], 30.0)
     self.assertEqual(table["externalOverflowWaitSeconds"], 120.0)
-    self.assertEqual(table["codexOverflow"], {"model": "gpt-6-luna", "effort": "xhigh"})
-    self.assertEqual(table["commandcodeOverflow"], {"models": ["default-model"], "threshold": 3})
+    self.assertEqual(table["codexOverflow"], {"model": "gpt-6-luna", "effort": "xhigh", "efforts": ["high"]})
+    self.assertEqual(table["commandcodeOverflow"], {
+      "models": ["default-model"], "efforts": ["xhigh"],
+      "effortModels": ["deepseek/deepseek-v4.1-flash"], "threshold": 3})
     self.assertIsNone(table["poolRuntimes"])
+
+  def test_overflow_effort_partitions_and_effort_models(self):
+    table = self.build({
+      "codex overflow efforts": '["high", "xhigh"]',
+      "commandcode overflow efforts": '["medium"]',
+      "commandcode overflow effort models": '["deepseek/deepseek-v4.1-flash-fast"]',
+    })
+    self.assertEqual(table["codexOverflow"]["efforts"], ["high", "xhigh"])
+    self.assertEqual(table["commandcodeOverflow"]["efforts"], ["medium"])
+    self.assertEqual(table["commandcodeOverflow"]["effortModels"], ["deepseek/deepseek-v4.1-flash-fast"])
+
+  def test_empty_effort_partition_is_honored_not_fallback(self):
+    table = self.build({"codex overflow efforts": "[]", "commandcode overflow efforts": "[]"})
+    self.assertEqual(table["codexOverflow"]["efforts"], [])
+    self.assertEqual(table["commandcodeOverflow"]["efforts"], [])
 
   def test_table_wins_over_fallbacks(self):
     table = self.build({

@@ -1188,10 +1188,19 @@ def routing_config() -> Dict[str, Any]:
     "externalOverflowEfforts": ["high", "xhigh"],
     "codexOverflowModel": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_MODEL")) or DEFAULT_CODEX_MODEL,
     "codexOverflowEffort": normalize_text(os.environ.get("GPU_HOUSEKEEPER_CODEX_EFFORT")).lower() or DEFAULT_CODEX_EFFORT,
+    "codexOverflowEfforts": routing_table_policy.parse_text_list(
+        os.environ.get("GPU_HOUSEKEEPER_CODEX_OVERFLOW_EFFORTS")) or ["high"],
     "commandcodeOverflowModels": [
       item.strip() for item in normalize_text(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_MODELS")).split(",")
       if item.strip()
     ] or list(COMMANDCODE_DEFAULT_MODELS),
+    "commandcodeOverflowEfforts": routing_table_policy.parse_text_list(
+        os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_OVERFLOW_EFFORTS")) or ["xhigh"],
+    "commandcodeOverflowEffortModels": [
+      item.strip() for item in normalize_text(
+          os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_EFFORT_MODELS")).split(",")
+      if item.strip()
+    ] or list(DEFAULT_COMMANDCODE_EFFORT_MODELS),
     "commandcodeOverflowThreshold": commandcode_overflow_threshold_env(),
   })
   if mtime is not None:
@@ -4958,11 +4967,12 @@ def latency_guideline_preflight_rehome(remote_job_id: str, job: Dict[str, Any]) 
   return pending and try_rehome_job(remote_job_id, job)
 
 
-# External overflow sweeper: llm-pool chat jobs at high/xhigh reasoning effort
-# that stay queued past the guideline (default 120s) go to the Codex backend
-# instead of waiting for a GPU. The sweep flags the job and sets its rehome
+# External overflow sweeper: llm-pool chat jobs at an overflow effort that
+# stay queued past the guideline (default 120s) go to a remote backend
+# instead of waiting for a GPU (default: high -> Codex, xhigh ->
+# CommandCode DeepSeek). The sweep flags the job and sets its rehome
 # event; the worker's RehomeRequestedError handler rewrites it to the
-# codex-overflow runtime and re-dispatches through the non-GPU gate path.
+# backend's runtime and re-dispatches through the non-GPU gate path.
 # Low/medium-effort jobs stay local (or CommandCode at submission); a
 # targetHostId pin always wins.
 def external_overflow_eligible_runtime(runtime_name: str) -> bool:
@@ -4971,6 +4981,23 @@ def external_overflow_eligible_runtime(runtime_name: str) -> bool:
 
 def external_overflow_eligible_effort(effort: str) -> bool:
   return normalize_text(effort).lower() in routing_config()["externalOverflowEfforts"]
+
+
+def external_overflow_backend(effort: str) -> Optional[str]:
+  """Remote backend for an effort: "codex", "commandcode", or None.
+
+  The routing table partitions overflow efforts per backend (default:
+  high -> Codex, xhigh -> CommandCode). An effort admitted by the master
+  ``externalOverflowEfforts`` gate but listed in neither partition keeps
+  the historical Codex target. Codex wins when an effort is listed in
+  both partitions.
+  """
+  effort = normalize_text(effort).lower()
+  if effort in routing_config()["codexOverflow"].get("efforts", []):
+    return "codex"
+  if effort in routing_config()["commandcodeOverflow"].get("efforts", []):
+    return "commandcode"
+  return "codex" if effort in routing_config()["externalOverflowEfforts"] else None
 
 
 def job_reasoning_effort(job: Dict[str, Any]) -> str:
@@ -5020,7 +5047,7 @@ def external_overflow_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
         # Codex overflow is text-only here. Image turns remain on a vision-capable
         # Glimmer/Qwen4 route instead of silently losing their attachment.
         continue
-      if not external_overflow_eligible_effort(job_reasoning_effort(job)):
+      if external_overflow_backend(job_reasoning_effort(job)) is None:
         continue
       event = _JOB_REHOME_EVENTS.get(remote_job_id)
       if event is not None and event.is_set():
@@ -5055,15 +5082,17 @@ def request_external_overflow(job: Dict[str, Any]) -> bool:
 
 
 def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Dict[str, Any]]) -> bool:
-  """Overflow a flagged queued job to the Codex backend.
+  """Overflow a flagged queued job to its effort's remote backend.
 
-  When this host holds the Codex credentials the job is rewritten to the
-  codex-overflow runtime and re-dispatched through the non-GPU gate path;
-  otherwise the job is forwarded to a peer advertising Codex overflow
-  capacity, so credentials stay only on the host that owns them. Returns
-  True when the job was taken over; the caller (the worker's gate handler)
-  then returns instead of waiting for GPU capacity. The job record stays
-  under the same remote id so in-flight clients keep waiting on it.
+  Codex targets: when this host holds the Codex credentials the job is
+  rewritten to the codex-overflow runtime and re-dispatched through the
+  non-GPU gate path; otherwise the job is forwarded to a peer advertising
+  Codex overflow capacity, so credentials stay only on the host that owns
+  them. CommandCode targets are rewritten to the commandcode runtime and
+  executed locally when this host is configured for it. Returns True when
+  the job was taken over; the caller (the worker's gate handler) then
+  returns instead of waiting for GPU capacity. The job record stays under
+  the same remote id so in-flight clients keep waiting on it.
   """
   with _LOCK:
     current = _JOBS.get(remote_job_id)
@@ -5081,7 +5110,37 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
     event = _JOB_REHOME_EVENTS.get(remote_job_id)
     if event is not None:
       event.clear()
+    backend = external_overflow_backend(job_reasoning_effort(current))
+    if backend == "commandcode":
+      if not commandcode_enabled():
+        print(
+          f"[gpu-housekeeper] CommandCode overflow not configured on this host "
+          f"for queued job {remote_job_id}; leaving it queued", flush=True
+        )
+        return False
+      current["externalOverflowed"] = True
+      current["externalOverflowBackend"] = "commandcode"
+      current["runtimeName"] = "commandcode"
+      current["deviceId"] = "commandcode"
+      spec = current.get("jobSpec") if isinstance(current.get("jobSpec"), dict) else {}
+      current["jobSpec"] = {**spec, "kind": "commandcode-chat"}
+      effort_models = commandcode_config()["effortModels"]
+      current["message"] = (
+        f"overflowed to CommandCode ({effort_models[0] if effort_models else 'commandcode'}) "
+        f"after exceeding the {external_overflow_queue_wait_seconds():.0f}s queue-wait guideline"
+      )
+      try:
+        persist_durable_job(current)
+      except Exception as persist_error:
+        print(f"[gpu-housekeeper] could not persist overflowed job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
+      print(
+        f"[gpu-housekeeper] overflowed queued job {remote_job_id} to CommandCode "
+        f"(external overflow)", flush=True
+      )
+      execute_registered_job(remote_job_id, runtime_registry)
+      return True
     local_auth = codex_auth_available()
+    codex_config = codex_overflow_config()
     if local_auth:
       current["externalOverflowed"] = True
       current["runtimeName"] = "codex-overflow"
@@ -5089,7 +5148,7 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
       spec = current.get("jobSpec") if isinstance(current.get("jobSpec"), dict) else {}
       current["jobSpec"] = {**spec, "kind": "codex-overflow-chat"}
       current["message"] = (
-        f"overflowed to Codex (gpt-6-luna xhigh) after exceeding the "
+        f"overflowed to Codex ({codex_config['model']} {codex_config['effort']}) after exceeding the "
         f"{external_overflow_queue_wait_seconds():.0f}s queue-wait guideline"
       )
       try:
@@ -5099,8 +5158,8 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
     job = dict(current)
   if local_auth:
     print(
-      f"[gpu-housekeeper] overflowed queued job {remote_job_id} to Codex gpt-6-luna xhigh "
-      f"(external overflow)", flush=True
+      f"[gpu-housekeeper] overflowed queued job {remote_job_id} to Codex "
+      f"{codex_config['model']} {codex_config['effort']} (external overflow)", flush=True
     )
     execute_registered_job(remote_job_id, runtime_registry)
     return True
@@ -5132,7 +5191,8 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
       if tracked is not None:
         tracked.pop("externalOverflow", None)
         tracked["message"] = (
-          f"overflowed to Codex (gpt-6-luna xhigh) via {normalize_text(target.get('hostId'))} "
+          f"overflowed to Codex ({codex_config['model']} {codex_config['effort']}) "
+          f"via {normalize_text(target.get('hostId'))} "
           f"after exceeding the {external_overflow_queue_wait_seconds():.0f}s queue-wait guideline"
         )
         try:
@@ -5140,7 +5200,8 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
         except Exception as persist_error:
           print(f"[gpu-housekeeper] could not persist forwarded overflow job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
     print(
-      f"[gpu-housekeeper] overflowed queued job {remote_job_id} to Codex gpt-6-luna xhigh "
+      f"[gpu-housekeeper] overflowed queued job {remote_job_id} to Codex "
+      f"{codex_config['model']} {codex_config['effort']} "
       f"via {normalize_text(target.get('hostId'))} (external overflow)", flush=True
     )
     return True
@@ -6801,7 +6862,8 @@ def submit_job(
     if not selected:
       # Every GPU option failed. Fall back to an external provider before
       # failing the turn; the helpers keep their safety gates (low-tier
-      # text only for CommandCode, high/xhigh effort only for Codex).
+      # text only for free CommandCode, effort-routed text only for the
+      # Codex / effort-CommandCode backends).
       if commandcode_failure_eligible(job):
         route = convert_job_to_external(job, "commandcode")
         runtime_name = "commandcode"
@@ -6837,6 +6899,12 @@ def submit_job(
             if result.get("accepted"):
               return result
             last_forward_error = normalize_text(result.get("error")) or "codex overflow peer rejected job"
+      elif commandcode_effort_failure_eligible(job):
+        job["externalOverflowBackend"] = "commandcode"
+        route = convert_job_to_external(job, "commandcode")
+        runtime_name = "commandcode"
+        profile_name = "commandcode"
+        selected = route["selected"]
       if not selected:
         route_elapsed_ms = round((time.monotonic() - route_started) * 1000, 3)
         record_housekeeper_latency("route", route_elapsed_ms)
@@ -12397,6 +12465,12 @@ COMMANDCODE_DEFAULT_MODELS = (
   "stealth/crux-alpha:free",
 )
 
+# Effort-based overflow (e.g. llm xhigh past the queue-wait guideline) goes
+# to a paid CommandCode model instead of the free low-tier list.
+DEFAULT_COMMANDCODE_EFFORT_MODELS = (
+  "deepseek/deepseek-v4.1-flash",
+)
+
 # Highest reasoningEfforts in CommandCode's model catalog. Flint has no
 # selectable effort; omit the field for it and for unrecognized models.
 COMMANDCODE_MAX_EFFORT = {
@@ -12415,6 +12489,8 @@ def commandcode_config() -> Dict[str, Any]:
       or "https://api.commandcode.ai/provider/v1",
     "apiKey": normalize_text(os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_API_KEY")),
     "models": overflow["models"],
+    "effortModels": overflow.get("effortModels") or [],
+    "efforts": overflow.get("efforts") or [],
     "threshold": overflow["threshold"],
   }
 
@@ -12485,7 +12561,31 @@ def codex_failure_eligible(job: Dict[str, Any]) -> bool:
   spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
   if not isinstance(spec.get("payload"), dict) or not isinstance(spec["payload"].get("messages"), list):
     return False
-  return external_overflow_eligible_effort(job_reasoning_effort(job))
+  return external_overflow_backend(job_reasoning_effort(job)) == "codex"
+
+
+def commandcode_effort_failure_eligible(job: Dict[str, Any]) -> bool:
+  """Last-resort CommandCode eligibility for effort-routed overflow.
+
+  Mirrors codex_failure_eligible's safety gates (text-only chat payload,
+  no host pin, not compaction-protected, dispatch live) but targets the
+  effort model list (e.g. DeepSeek) instead of the free low-tier list.
+  """
+  if compaction.protected(job):
+    return False
+  if dispatch_paused():
+    return False
+  if normalize_text(job.get("targetHostId")).lower():
+    return False
+  if not external_overflow_eligible_runtime(job.get("runtimeName")) \
+      and not is_logical_llm_pool_job(job):
+    return False
+  spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  if not isinstance(spec.get("payload"), dict) or not isinstance(spec["payload"].get("messages"), list):
+    return False
+  if _payload_contains_image(spec.get("payload")):
+    return False
+  return external_overflow_backend(job_reasoning_effort(job)) == "commandcode"
 
 
 def convert_job_to_external(job: Dict[str, Any], runtime_name: str) -> Dict[str, Any]:
@@ -12529,7 +12629,11 @@ def execute_commandcode_job(
   session_id = normalize_text(job.get("sessionAffinityId")) or str(uuid.uuid4())
   errors = []
   started = time.monotonic()
-  for model in config["models"]:
+  # Effort-based overflow (e.g. xhigh past the queue-wait guideline) uses
+  # the paid effort model list; submission-time low-tier overflow uses
+  # the free list.
+  models = config["effortModels"] if job.get("externalOverflowBackend") == "commandcode" else config["models"]
+  for model in models:
     if cancel_event is not None and cancel_event.is_set():
       raise CancelledJobError("job cancelled before commandcode execution")
     attempt = {**request, "model": model}
