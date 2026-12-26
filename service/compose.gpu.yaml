@@ -62,7 +62,11 @@ services:
     container_name: glimmer
     profiles: [managed-runtimes]
     build:
-      context: ../../glimmer
+      # The Glimmer runtime image is defined in the Pyash superproject
+      # (container/glimmer). The default resolves only when this repo is
+      # checked out inside Pyash; standalone checkouts point
+      # GPU_HOUSEKEEPER_GLIMMER_CONTEXT at a clone of that directory.
+      context: ${GPU_HOUSEKEEPER_GLIMMER_CONTEXT:-../../glimmer}
     image: liberit/glimmer:cuda12.8-sm86-7e9975545
     command:
       - --model

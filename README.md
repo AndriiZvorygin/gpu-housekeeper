@@ -187,6 +187,30 @@ To let the Housekeeper fetch models instead, opt in explicitly: set
 `GPU_HOUSEKEEPER_MODEL_ALLOWLIST` (for example `qwen3.5:9b`), then
 submit an `ollama-ensure-model` job. It pulls only allowlisted tags.
 
+### Managed runtime images (Glimmer / Qwen4)
+
+Only the Housekeeper service image is published (see "Prebuilt image"
+above). The managed model runtimes are built or staged locally:
+
+- **Glimmer** — the `glimmer` service builds
+  [`container/glimmer`](https://github.com/AndriiZvorygin/pyash/tree/dev/container/glimmer)
+  from the Pyash superproject: a llama.cpp build pinned at the revision
+  that first shipped Muse Glimmer 1.5 (text + vision), on CUDA 12.8 /
+  Ubuntu 22.04. The default build context (`../../glimmer`) resolves
+  only when this repo is checked out inside Pyash; for a standalone
+  checkout, set `GPU_HOUSEKEEPER_GLIMMER_CONTEXT` to a clone of that
+  directory. The image is never published to a registry — build it
+  locally with `command/begin.sh` or `docker compose --profile
+  managed-runtimes up --build glimmer`.
+- **Qwen4 (llamampere)** — there is no Qwen4 container. The
+  `llamampere-qwen4` service runs the Housekeeper image with an upstream
+  llamampere release directory bind-mounted read-only at
+  `/opt/llamampere`. Extract a llamampere server release (for example
+  `llamampere-v0.9.0.5-linux-x86_64-cuda12-server`), point
+  `GPU_HOUSEKEEPER_LLAMACPP_RUNTIME_DIR` at the extracted directory, and
+  use `service/compose.swac.yaml` as a worked example for the model
+  flags and VRAM floor.
+
 ### 4. Submit a job
 
 ```bash
