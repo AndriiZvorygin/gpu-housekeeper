@@ -2167,6 +2167,9 @@ def queue_view() -> Dict[str, Any]:
   local_queued = local_counts["queuedCount"]
   with _LOCK:
     dispatch_paused = state._DISPATCH_PAUSED
+    cutoff = time.time() - _RECENT_OFFLOAD_TTL_SECONDS
+    while _RECENT_OFFLOADS and _RECENT_OFFLOADS[0].get("finishedEpoch", time.time()) < cutoff:
+      _RECENT_OFFLOADS.pop(0)
     recent_offloads = list(reversed(_RECENT_OFFLOADS[-5:]))
   return {
     "queueDepth": queue_depth(),
@@ -2184,35 +2187,36 @@ def queue_view() -> Dict[str, Any]:
   }
 
 
-# Completed CommandCode overflow jobs, newest last, capped. Active ones are
+# Completed external overflow jobs, oldest first, capped. Active ones are
 # already visible via minimal_jobs(); this keeps finished offloads visible
-# to `housekeeper status` for a while after they complete.
+# to `housekeeper status` for a while after they complete, then expires
+# them so a quiet host does not show stale successes forever.
 _RECENT_OFFLOADS: List[Dict[str, Any]] = []
+_RECENT_OFFLOAD_TTL_SECONDS = 900  # 15 minutes
+
+
+def _record_recent_offload(job: Dict[str, Any], model: Optional[str], status: str,
+                           provider: Optional[str] = None) -> None:
+  with _LOCK:
+    _RECENT_OFFLOADS.append({
+      **({"provider": provider} if provider else {}),
+      "jobId": normalize_text(job.get("remoteJobId")),
+      "model": model or "",
+      "status": status,
+      "seconds": job.get("executionSeconds"),
+      "startedAt": normalize_text(job.get("startedAt")),
+      "finishedAt": job.get("finishedAt") or utc_now_iso(),
+      "finishedEpoch": time.time(),
+    })
+    del _RECENT_OFFLOADS[:-10]
 
 
 def record_commandcode_offload(job: Dict[str, Any], model: Optional[str], status: str) -> None:
-  with _LOCK:
-    _RECENT_OFFLOADS.append({
-      "jobId": normalize_text(job.get("remoteJobId")),
-      "model": model or "",
-      "status": status,
-      "seconds": job.get("executionSeconds"),
-      "finishedAt": job.get("finishedAt") or utc_now_iso(),
-    })
-    del _RECENT_OFFLOADS[:-10]
+  _record_recent_offload(job, model, status)
 
 
 def record_codex_offload(job: Dict[str, Any], model: Optional[str], status: str) -> None:
-  with _LOCK:
-    _RECENT_OFFLOADS.append({
-      "provider": "codex",
-      "jobId": normalize_text(job.get("remoteJobId")),
-      "model": model or "",
-      "status": status,
-      "seconds": job.get("executionSeconds"),
-      "finishedAt": job.get("finishedAt") or utc_now_iso(),
-    })
-    del _RECENT_OFFLOADS[:-10]
+  _record_recent_offload(job, model, status, provider="codex")
 
 
 def set_dispatch_paused(paused: bool) -> Dict[str, Any]:

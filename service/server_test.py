@@ -12491,6 +12491,26 @@ class CommandCodeOverflowTests(unittest.TestCase):
       with self.assertRaises(RuntimeError):
         server.execute_commandcode_job(self.job, {})
 
+  def test_recent_offload_records_started_and_finished_at(self):
+    server.record_commandcode_offload(
+      {"remoteJobId": "job-x", "startedAt": "2026-12-25T20:00:00Z",
+       "finishedAt": "2026-12-25T20:00:02Z", "executionSeconds": 1.5},
+      "reflection/beam-contributor:free", "success")
+    recent = server.queue_view()["recentOffloads"][0]
+    self.assertEqual(recent["startedAt"], "2026-12-25T20:00:00Z")
+    self.assertEqual(recent["finishedAt"], "2026-12-25T20:00:02Z")
+
+  def test_recent_offloads_expire_after_ttl(self):
+    now = time.time()
+    server._RECENT_OFFLOADS.append({
+      "jobId": "job-stale", "model": "", "status": "success", "seconds": 1.0,
+      "finishedAt": server.utc_now_iso(), "finishedEpoch": now - 3600})
+    server._RECENT_OFFLOADS.append({
+      "jobId": "job-fresh", "model": "", "status": "success", "seconds": 1.0,
+      "finishedAt": server.utc_now_iso(), "finishedEpoch": now})
+    ids = [entry["jobId"] for entry in server.queue_view()["recentOffloads"]]
+    self.assertEqual(ids, ["job-fresh"])
+
 
 def codex_sse_response(response: dict) -> str:
   """A Codex responses SSE stream ending in response.completed."""
