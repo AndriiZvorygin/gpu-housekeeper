@@ -12805,12 +12805,24 @@ class CodexOverflowTests(unittest.TestCase):
   def test_try_overflow_rewrites_xhigh_to_commandcode(self):
     server._JOBS["xhigh-overflow-1"] = {**self._xhigh_job(), "externalOverflow": True}
     re_dispatched = []
+    lock_free_at_dispatch = []
+
+    def fake_execute(job_id, _registry):
+      # try_external_overflow_job must not hold _LOCK while dispatching:
+      # execute_registered_job acquires it immediately, and a non-reentrant
+      # Lock would deadlock the whole Housekeeper.
+      acquired = server._LOCK.acquire(timeout=1)
+      lock_free_at_dispatch.append(acquired)
+      if acquired:
+        server._LOCK.release()
+      re_dispatched.append(job_id)
+
     with patch.object(server, "commandcode_enabled", return_value=True), \
-         patch.object(server, "execute_registered_job",
-                      side_effect=lambda job_id, _registry: re_dispatched.append(job_id)), \
+         patch.object(server, "execute_registered_job", side_effect=fake_execute), \
          patch.object(server, "persist_durable_job"):
       taken = server.try_external_overflow_job("xhigh-overflow-1", {})
     self.assertTrue(taken)
+    self.assertEqual(lock_free_at_dispatch, [True])
     self.assertEqual(re_dispatched, ["xhigh-overflow-1"])
     job = server._JOBS["xhigh-overflow-1"]
     self.assertEqual(job["runtimeName"], "commandcode")

@@ -5111,7 +5111,8 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
     if event is not None:
       event.clear()
     backend = external_overflow_backend(job_reasoning_effort(current))
-    if backend == "commandcode":
+    local_commandcode = backend == "commandcode"
+    if local_commandcode:
       if not commandcode_enabled():
         print(
           f"[gpu-housekeeper] CommandCode overflow not configured on this host "
@@ -5133,13 +5134,10 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
         persist_durable_job(current)
       except Exception as persist_error:
         print(f"[gpu-housekeeper] could not persist overflowed job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
-      print(
-        f"[gpu-housekeeper] overflowed queued job {remote_job_id} to CommandCode "
-        f"(external overflow)", flush=True
-      )
-      execute_registered_job(remote_job_id, runtime_registry)
-      return True
-    local_auth = codex_auth_available()
+      job = dict(current)
+    local_auth = False
+    if not local_commandcode:
+      local_auth = codex_auth_available()
     codex_config = codex_overflow_config()
     if local_auth:
       current["externalOverflowed"] = True
@@ -5156,6 +5154,13 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
       except Exception as persist_error:
         print(f"[gpu-housekeeper] could not persist overflowed job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
     job = dict(current)
+  if local_commandcode:
+    print(
+      f"[gpu-housekeeper] overflowed queued job {remote_job_id} to CommandCode "
+      f"(external overflow)", flush=True
+    )
+    execute_registered_job(remote_job_id, runtime_registry)
+    return True
   if local_auth:
     print(
       f"[gpu-housekeeper] overflowed queued job {remote_job_id} to Codex "
