@@ -12596,7 +12596,8 @@ class CommandCodeOverflowTests(unittest.TestCase):
       effort_job = {**job, "externalOverflowBackend": "commandcode"}
       result = server.execute_commandcode_job(effort_job, {})
       self.assertEqual(result["commandcodeModel"], "deepseek/deepseek-v4.1-flash")
-      self.assertNotIn("reasoning_effort", bodies[-1])
+      # Effort-routed DeepSeek asks CommandCode for high reasoning effort.
+      self.assertEqual(bodies[-1].get("reasoning_effort"), "high")
       result = server.execute_commandcode_job(job, {})
       self.assertEqual(result["commandcodeModel"], "free-a")
 
@@ -12702,7 +12703,7 @@ class CodexOverflowTests(unittest.TestCase):
     ids = {item["remoteJobId"] for item in server.external_overflow_eligible_jobs()}
     self.assertEqual(ids, {job["remoteJobId"]})
 
-  def test_eligibility_keeps_low_and_image_glimmer_jobs_local(self):
+  def test_eligibility_overflows_glimmer_jobs_but_keeps_images_local(self):
     low = {
       **self.job,
       "remoteJobId": "glimmer-low",
@@ -12710,6 +12711,13 @@ class CodexOverflowTests(unittest.TestCase):
       "jobSpec": {"kind": "glimmer-chat", "payload": {
         "messages": [{"role": "user", "content": "Explain this"}],
         "chat_template_kwargs": {"reasoning_effort": "low"}}},
+    }
+    no_effort = {
+      **self.job,
+      "remoteJobId": "glimmer-plain",
+      "runtimeName": "glimmer",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {
+        "messages": [{"role": "user", "content": "Explain this"}]}},
     }
     image = {
       **self.job,
@@ -12721,9 +12729,13 @@ class CodexOverflowTests(unittest.TestCase):
         ]}],
         "chat_template_kwargs": {"reasoning_effort": "xhigh"}}},
     }
-    server._JOBS.update({low["remoteJobId"]: low, image["remoteJobId"]: image})
+    server._JOBS.update({
+      low["remoteJobId"]: low, no_effort["remoteJobId"]: no_effort,
+      image["remoteJobId"]: image})
     ids = {item["remoteJobId"] for item in server.external_overflow_eligible_jobs()}
-    self.assertNotIn(low["remoteJobId"], ids)
+    # Glimmer-routed jobs overflow to CommandCode regardless of effort.
+    self.assertIn(low["remoteJobId"], ids)
+    self.assertIn(no_effort["remoteJobId"], ids)
     self.assertNotIn(image["remoteJobId"], ids)
 
   def test_codex_executor_preserves_nested_glimmer_effort(self):
@@ -12801,6 +12813,33 @@ class CodexOverflowTests(unittest.TestCase):
         "model": "llm", "messages": [{"role": "user", "content": "Explain this"}],
         "reasoning_effort": "xhigh", "max_tokens": 64}},
     }
+
+  def test_glimmer_direct_job_overflows_to_commandcode_without_effort(self):
+    job = {
+      "remoteJobId": "glimmer-direct-1", "status": "queued",
+      "runtimeName": "glimmer", "profileName": "glimmer",
+      "submittedEpoch": time.time() - 130,
+      "jobSpec": {"kind": "glimmer-chat", "payload": {
+        "messages": [{"role": "user", "content": "Explain this"}]}},
+    }
+    self.assertEqual(server.external_overflow_backend_for_job(job), "commandcode")
+    server._JOBS[job["remoteJobId"]] = job
+    eligible = [item["remoteJobId"] for item in server.external_overflow_eligible_jobs()]
+    self.assertIn(job["remoteJobId"], eligible)
+
+    server._JOBS[job["remoteJobId"]] = {**job, "externalOverflow": True}
+    dispatched = []
+    with patch.object(server, "commandcode_enabled", return_value=True), \
+         patch.object(server, "execute_registered_job",
+                      side_effect=lambda job_id, _registry: dispatched.append(job_id)), \
+         patch.object(server, "persist_durable_job"):
+      taken = server.try_external_overflow_job(job["remoteJobId"], {})
+    self.assertTrue(taken)
+    self.assertEqual(dispatched, [job["remoteJobId"]])
+    rewritten = server._JOBS[job["remoteJobId"]]
+    self.assertEqual(rewritten["runtimeName"], "commandcode")
+    self.assertEqual(rewritten["jobSpec"]["kind"], "commandcode-chat")
+    self.assertEqual(rewritten.get("externalOverflowBackend"), "commandcode")
 
   def test_try_overflow_rewrites_xhigh_to_commandcode(self):
     server._JOBS["xhigh-overflow-1"] = {**self._xhigh_job(), "externalOverflow": True}

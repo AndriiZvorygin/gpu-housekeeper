@@ -5000,6 +5000,19 @@ def external_overflow_backend(effort: str) -> Optional[str]:
   return "codex" if effort in routing_config()["externalOverflowEfforts"] else None
 
 
+def external_overflow_backend_for_job(job: Dict[str, Any]) -> Optional[str]:
+  """Remote backend for a queued job: glimmer-runtime jobs go CommandCode.
+
+  Every job running on the glimmer runtime (including glimmer-direct
+  requests with no explicit effort) overflows to CommandCode DeepSeek
+  once it exceeds the queue-wait guideline. Other jobs keep the effort
+  partition (llm high -> Codex, llm xhigh -> CommandCode DeepSeek).
+  """
+  if normalize_text(job.get("runtimeName")).lower() == "glimmer":
+    return "commandcode"
+  return external_overflow_backend(job_reasoning_effort(job))
+
+
 def job_reasoning_effort(job: Dict[str, Any]) -> str:
   spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
   payload = spec.get("payload") if isinstance(spec.get("payload"), dict) else {}
@@ -5047,7 +5060,7 @@ def external_overflow_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
         # Codex overflow is text-only here. Image turns remain on a vision-capable
         # Glimmer/Qwen4 route instead of silently losing their attachment.
         continue
-      if external_overflow_backend(job_reasoning_effort(job)) is None:
+      if external_overflow_backend_for_job(job) is None:
         continue
       event = _JOB_REHOME_EVENTS.get(remote_job_id)
       if event is not None and event.is_set():
@@ -5110,7 +5123,7 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
     event = _JOB_REHOME_EVENTS.get(remote_job_id)
     if event is not None:
       event.clear()
-    backend = external_overflow_backend(job_reasoning_effort(current))
+    backend = external_overflow_backend_for_job(current)
     local_commandcode = backend == "commandcode"
     if local_commandcode:
       if not commandcode_enabled():
@@ -12483,6 +12496,8 @@ COMMANDCODE_MAX_EFFORT = {
   "recursive/flint-v1.1:free": None,
   "stealth/crux-alpha:free": "high",
   "stealth/glyph-cluster:free": "xhigh",
+  # Effort-routed overflow target: queued glimmer/xhigh jobs land here.
+  "deepseek/deepseek-v4.1-flash": "high",
 }
 
 
@@ -12566,7 +12581,7 @@ def codex_failure_eligible(job: Dict[str, Any]) -> bool:
   spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
   if not isinstance(spec.get("payload"), dict) or not isinstance(spec["payload"].get("messages"), list):
     return False
-  return external_overflow_backend(job_reasoning_effort(job)) == "codex"
+  return external_overflow_backend_for_job(job) == "codex"
 
 
 def commandcode_effort_failure_eligible(job: Dict[str, Any]) -> bool:
@@ -12590,7 +12605,7 @@ def commandcode_effort_failure_eligible(job: Dict[str, Any]) -> bool:
     return False
   if _payload_contains_image(spec.get("payload")):
     return False
-  return external_overflow_backend(job_reasoning_effort(job)) == "commandcode"
+  return commandcode_enabled() and external_overflow_backend_for_job(job) == "commandcode"
 
 
 def convert_job_to_external(job: Dict[str, Any], runtime_name: str) -> Dict[str, Any]:
