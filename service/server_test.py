@@ -12814,6 +12814,28 @@ class CodexOverflowTests(unittest.TestCase):
         "reasoning_effort": "xhigh", "max_tokens": 64}},
     }
 
+  def test_llm_pool_effort_split_wins_over_glimmer_placement(self):
+    def llm_job(effort):
+      return {
+        "remoteJobId": f"llm-{effort}", "llmPoolAlias": "llm",
+        "runtimeName": "glimmer", "profileName": "glimmer",
+        "jobSpec": {"kind": "glimmer-chat", "payload": {
+          "messages": [{"role": "user", "content": "Explain this"}],
+          "chat_template_kwargs": {"reasoning_effort": effort}}},
+      }
+    # llm pool high -> Codex Luna xhigh, even when the pool placed it on glimmer.
+    self.assertEqual(server.external_overflow_backend_for_job(llm_job("high")), "codex")
+    # llm pool xhigh -> CommandCode DeepSeek high.
+    self.assertEqual(server.external_overflow_backend_for_job(llm_job("xhigh")), "commandcode")
+    # glimmer-direct high (no llm pool origin) -> CommandCode DeepSeek.
+    glimmer_high = {
+      "runtimeName": "glimmer", "profileName": "glimmer",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {
+        "messages": [{"role": "user", "content": "Explain this"}],
+        "chat_template_kwargs": {"reasoning_effort": "high"}}},
+    }
+    self.assertEqual(server.external_overflow_backend_for_job(glimmer_high), "commandcode")
+
   def test_glimmer_direct_job_overflows_to_commandcode_without_effort(self):
     job = {
       "remoteJobId": "glimmer-direct-1", "status": "queued",

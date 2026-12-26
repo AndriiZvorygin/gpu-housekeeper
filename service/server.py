@@ -5001,13 +5001,17 @@ def external_overflow_backend(effort: str) -> Optional[str]:
 
 
 def external_overflow_backend_for_job(job: Dict[str, Any]) -> Optional[str]:
-  """Remote backend for a queued job: glimmer-runtime jobs go CommandCode.
+  """Remote backend for a queued job.
 
-  Every job running on the glimmer runtime (including glimmer-direct
-  requests with no explicit effort) overflows to CommandCode DeepSeek
-  once it exceeds the queue-wait guideline. Other jobs keep the effort
-  partition (llm high -> Codex, llm xhigh -> CommandCode DeepSeek).
+  llm-pool jobs always follow the effort partition (high -> Codex Luna
+  xhigh, xhigh -> CommandCode DeepSeek high), even when the pool placed
+  them on the glimmer runtime. Glimmer-runtime jobs that did NOT come
+  from the llm pool (glimmer-direct requests, including those with no
+  explicit effort) overflow to CommandCode DeepSeek. Other jobs keep the
+  effort partition.
   """
+  if is_logical_llm_pool_job(job):
+    return external_overflow_backend(job_reasoning_effort(job))
   if normalize_text(job.get("runtimeName")).lower() == "glimmer":
     return "commandcode"
   return external_overflow_backend(job_reasoning_effort(job))
