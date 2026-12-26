@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2c3d"/>
+      <stop offset="1" stop-color="#0c1420"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd27a"/>
+      <stop offset="1" stop-color="#e8952b"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.52" r="0.42">
+      <stop offset="0" stop-color="#ffbe5c" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#ffbe5c" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Rounded app-icon background -->
+  <rect width="1024" height="1024" rx="180" fill="url(#bg)"/>
+
+  <!-- Warm glow behind the house -->
+  <circle cx="512" cy="540" r="360" fill="url(#glow)"/>
+
+  <!-- House body: single chunky silhouette -->
+  <path d="M512 190 L850 470 L850 470
+           L788 470 L788 838 Q788 862 764 862
+           L260 862 Q236 862 236 838 L236 470 L174 470 Z"
+        fill="#e8eef5"/>
+
+  <!-- Roof band (slightly darker, flat) -->
+  <path d="M512 190 L850 470 L174 470 Z" fill="#c9d5e1"/>
+
+  <!-- Chimney -->
+  <rect x="668" y="262" width="60" height="120" fill="#c9d5e1"/>
+  <rect x="654" y="248" width="88" height="24" rx="6" fill="#dce6ef"/>
+
+  <!-- Door -->
+  <path d="M484 862 L484 712 Q484 686 510 686 L514 686 Q540 686 540 712 L540 862 Z" fill="#8fa1b5"/>
+
+  <!-- GPU chip window: amber square with dark core -->
+  <rect x="340" y="512" width="344" height="248" rx="16" fill="url(#amber)"/>
+  <rect x="374" y="546" width="276" height="180" rx="10" fill="#0c1420"/>
+  <rect x="402" y="574" width="220" height="124" rx="8" fill="url(#amber)"/>
+
+  <!-- Chip pins: left and right of the window, like a GPU card edge -->
+  <g fill="#c9d5e1">
+    <rect x="292" y="540" width="52" height="24" rx="5"/>
+    <rect x="292" y="588" width="52" height="24" rx="5"/>
+    <rect x="292" y="636" width="52" height="24" rx="5"/>
+    <rect x="292" y="684" width="52" height="24" rx="5"/>
+    <rect x="292" y="732" width="52" height="24" rx="5"/>
+    <rect x="680" y="540" width="52" height="24" rx="5"/>
+    <rect x="680" y="588" width="52" height="24" rx="5"/>
+    <rect x="680" y="636" width="52" height="24" rx="5"/>
+    <rect x="680" y="684" width="52" height="24" rx="5"/>
+    <rect x="680" y="732" width="52" height="24" rx="5"/>
+  </g>
+
+  <!-- Top pins above the window -->
+  <g fill="#c9d5e1">
+    <rect x="398" y="470" width="24" height="46" rx="5"/>
+    <rect x="452" y="470" width="24" height="46" rx="5"/>
+    <rect x="506" y="470" width="24" height="46" rx="5"/>
+    <rect x="560" y="470" width="24" height="46" rx="5"/>
+    <rect x="614" y="470" width="24" height="46" rx="5"/>
+  </g>
+</svg>

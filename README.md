@@ -1,3 +1,5 @@
+![GPU Housekeeper](icon.png)
+
 # GPU Housekeeper
 
 **One GPU or many. Let your AI applications share them.**
