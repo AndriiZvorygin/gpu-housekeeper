@@ -69,20 +69,23 @@ services:
       context: ${GPU_HOUSEKEEPER_GLIMMER_CONTEXT:-../../glimmer}
     image: liberit/glimmer:cuda12.8-sm86-7e9975545
     command:
+      # Uncensored (AtomicChat abliterated) build. The BF16 vision projector
+      # stays on CPU (--mmproj-device none) so the Q4_K_M model plus the
+      # 524288-token KV cache fit the 24 GiB GPU; text inference is unaffected.
       - --model
-      - /models/glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+      - /models/glimmer/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf
       - --mmproj
-      - /models/glimmer/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
+      - /models/glimmer/mmproj-Muse-Glimmer-1.5-30B-Uncensored-BF16.gguf
+      - --mmproj-device
+      - none
       - --model-draft
-      - /models/glimmer/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+      - /models/glimmer/dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf
       - --spec-type
       - draft-dflash2
       - --spec-draft-n-max
       - "15"
-      - --lora
-      - /models/glimmer/glimmer-uncensored-lora.gguf
       - --alias
-      - meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K
+      - meta-models/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M
       - --host
       # Dual-stack bind so the published port answers on IPv4 and IPv6.
       - "::"
