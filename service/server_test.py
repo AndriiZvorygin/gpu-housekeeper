@@ -4538,6 +4538,34 @@ class HousekeeperLlamaCppTests(unittest.TestCase):
     self.assertEqual(result, answer)
     self.assertTrue(profile_after["loaded"])
 
+  def test_llama_cpp_chat_retries_no_tool_peg_native_failure_once(self):
+    runtime_entry = {
+      "runtimeName": "llama.cpp", "runtimeMode": "llama.cpp-openai",
+      "runtimeUrl": "http://127.0.0.1:8082", "gpuExpected": True
+    }
+    registry = {"llama.cpp": runtime_entry}
+    job = {
+      "runtimeName": "llama.cpp", "profileName": "qwen3.8:9b",
+      "jobSpec": {
+        "kind": "llama.cpp-chat",
+        "payload": {
+          "model": "qwen3.8:9b",
+          "messages": [{"role": "user", "content": "Summarize this."}]
+        }
+      }
+    }
+    peg_error = RuntimeError(
+      'llama.cpp API request failed (500): {"error":{"code":500,"message":'
+      '"The model produced output that does not match the expected peg-native format"}}')
+    ok = {"choices": [{"message": {"role": "assistant", "content": "summary"}}]}
+    with patch.object(server, "ensure_runtime_ready"), \
+         patch.object(server, "parse_runtime_status", return_value={"status": "running", "loaded": True}), \
+         patch.object(server, "request_llama_cpp_json", side_effect=[peg_error, ok]) as request:
+      result = server.execute_llama_cpp_job(job, registry)
+    self.assertEqual(result, ok)
+    self.assertEqual(request.call_count, 2)
+    self.assertEqual(request.call_args_list[1].args[1].get("reasoning_effort"), "none")
+
   def test_llama_cpp_chat_returns_recoverable_message_on_truncated_tool_call(self):
     runtime_entry = {
       "runtimeName": "llama.cpp", "runtimeMode": "llama.cpp-openai",

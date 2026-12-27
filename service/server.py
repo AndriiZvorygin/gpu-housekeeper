@@ -2162,6 +2162,8 @@ def minimal_jobs() -> List[Dict[str, Any]]:
       "handleId": job.get("handleId"),
       "runtimeName": job.get("runtimeName"),
       "profileName": job.get("profileName"),
+      "phase": job.get("phase") or "",
+      "resolvedModel": job.get("resolvedModel") or (job.get("route") or {}).get("resolvedModel") or "",
       "priority": job_priority(job),
       "deviceId": job.get("deviceId") or "",
       "status": job.get("status"),
@@ -7077,6 +7079,22 @@ def publish_job_chunk(remote_job_id: str, chunk: Dict[str, Any]) -> None:
       event.set()
 
 
+def set_job_phase(remote_job_id: str, phase: str) -> None:
+  """Record a job's lifecycle phase (preloading/inferring/streaming).
+
+  Only advances forward: a stale writer (e.g. a late chunk after the
+  terminal state) must not resurrect an older phase over a newer one.
+  """
+  with _LOCK:
+    current = _JOBS.get(remote_job_id)
+    if not current or current.get("status") in {"success", "fail", "cancelled"}:
+      return
+    if current.get("phase") == phase:
+      return
+    current["phase"] = phase
+    current["phaseAt"] = utc_now_iso()
+
+
 def finalize_forwarded_job(remote_job_id: str, message: str, error: Optional[Dict[str, Any]] = None) -> None:
   """Move an unrecoverable proxy to a terminal state so clients stop waiting on it."""
   with _LOCK:
@@ -7417,6 +7435,9 @@ def job_status(remote_job_id: str, *, refresh: bool = True) -> Optional[Dict[str
     "profileName": job.get("profileName") or "",
     "priority": job_priority(job),
     "status": job.get("status") or "queued",
+    "phase": job.get("phase") or "",
+    "phaseAt": job.get("phaseAt") or "",
+    "resolvedModel": job.get("resolvedModel") or (job.get("route") or {}).get("resolvedModel") or "",
     "message": job.get("message") or "",
     "result": job.get("result"),
     "error": job.get("error"),
@@ -13148,8 +13169,14 @@ def execute_llama_cpp_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[
     except RuntimeError as first:
       # HTTP rejection precedes any streamed deltas. Never replay a partial
       # stream. Keep the original tools and budget; free reasoning tokens.
-      if not (request.get("tools") and str(first).startswith("llama.cpp API request failed (500):")
-              and parse_error in str(first) and request.get("reasoning_effort") != "none"):
+      # A no-tools request whose output tripped the peg-native chat parser
+      # (e.g. a compaction summary echoing tool syntax) gets one retry with
+      # reasoning freed; tool-using requests keep their original tools.
+      retry = str(first).startswith("llama.cpp API request failed (500):") \
+        and request.get("reasoning_effort") != "none" \
+        and ((request.get("tools") and parse_error in str(first))
+             or (not request.get("tools") and "peg-native" in str(first)))
+      if not retry:
         raise
       result = complete(dict(request, reasoning_effort="none"))
   except RuntimeError as err:
@@ -13789,6 +13816,11 @@ def execute_job(
     if pause_event is not None and pause_event.is_set():
       raise RuntimePausedError("runtime dispatch paused for maintenance")
 
+  def _mark_inferring() -> None:
+    remote_job_id = normalize_text(job.get("remoteJobId"))
+    if remote_job_id:
+      set_job_phase(remote_job_id, "inferring")
+
   check_runtime_pause()
   if cancel_event is not None and cancel_event.is_set():
     raise CancelledJobError("job cancelled before execution")
@@ -13801,14 +13833,17 @@ def execute_job(
     # offloads, so their tokens never reach tokenUsage24h.
     if callable(on_capacity_ready):
       on_capacity_ready()
+    _mark_inferring()
     return execute_commandcode_job(job, runtime_registry, cancel_event=cancel_event)
   if runtime_name == "codex-overflow":
     if callable(on_capacity_ready):
       on_capacity_ready()
+    _mark_inferring()
     return execute_codex_overflow_job(job, runtime_registry, cancel_event=cancel_event)
   if runtime_name == "ollama" and normalize_text(job_spec.get("kind")).lower() == "ollama-ensure-model":
     if callable(on_capacity_ready):
       on_capacity_ready()
+    _mark_inferring()
     return execute_ollama_ensure_model(job, runtime_registry)
   strata_status_cache = getattr(_JOB_CONTEXT, "strata_status_cache", None)
   while True:
@@ -13839,6 +13874,7 @@ def execute_job(
   check_runtime_pause()
   if callable(on_capacity_ready):
     on_capacity_ready()
+  _mark_inferring()
   if runtime_name == "ollama":
     return execute_ollama_job(job, runtime_registry, cancel_event=cancel_event)
   if runtime_name == "strata":
@@ -14459,7 +14495,11 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
 
   _JOB_CONTEXT.cancel_event = cancel_event
   _JOB_CONTEXT.strata_status_cache = {}
-  _JOB_CONTEXT.on_chunk = lambda chunk: publish_job_chunk(remote_job_id, chunk)
+  def _on_chunk(chunk):
+    set_job_phase(remote_job_id, "streaming")
+    publish_job_chunk(remote_job_id, chunk)
+
+  _JOB_CONTEXT.on_chunk = _on_chunk
 
   try:
     while True:
@@ -14655,6 +14695,8 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
           raise RuntimeError(f"job disappeared before GPU execution: {remote_job_id}")
         current["status"] = "running"
         current["message"] = "running"
+        current["phase"] = "preloading"
+        current["phaseAt"] = utc_now_iso()
         current["startedAt"] = utc_now_iso()
         current["startedEpoch"] = time.time()
         try:
