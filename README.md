@@ -234,7 +234,47 @@ unauthenticated: keep the service on loopback or a trusted private /
 overlay network and restrict inbound access with the host firewall. Do not
 publish it to the public internet.
 
-### 5. Check fleet status
+### 5. Any host is the fleet's front door
+
+Every host accepts every job kind; the Housekeeper that receives a
+request forwards it to whichever host can run it soonest (idle-first,
+then VRAM-fit, then queue depth). You never need to know which machine
+has a model resident or a ComfyUI graph installed. For example, a
+ComfyUI image job submitted to a host without ComfyUI:
+
+```bash
+curl -s http://host-without-comfyui:18886/submit \
+  -H "Content-Type: application/json" \
+  -d @examples/submit-comfyui-draw.json
+```
+
+```json
+{
+  "handleId": "img-1",
+  "runtimeName": "comfyui",
+  "profileName": "comfyui-draw",
+  "jobSpec": {
+    "kind": "comfyui-draw",
+    "prompt": {
+      "positive": "a red kite against a clear sky",
+      "width": 768,
+      "height": 432,
+      "steps": 8,
+      "seed": 42
+    }
+  }
+}
+```
+
+The response carries the `remoteJobId`; poll `GET /job/<remoteJobId>`
+(or `/job/<remoteJobId>/wait?timeoutMs=…`) for status, and the queue
+view shows `executionHostId` — the machine that actually ran it, which
+may differ from the one you submitted to. Chat works the same way:
+`POST /v1/chat/completions` with `model: "llm"` is admitted on an idle
+host anywhere in the fleet. See
+[docs/agent-guide.md](docs/agent-guide.md) for the full contract.
+
+### 6. Check fleet status
 
 `command/fleet_status.py` is a stdlib-only client that reports the whole
 fleet — health, queue, devices, runtime residency and 24h usage — from
