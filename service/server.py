@@ -3546,6 +3546,25 @@ def local_route_state(job: Dict[str, Any], runtime_registry: Dict[str, Dict[str,
         "deviceId": explicit_execution_device_id(job),
         "reason": normalize_text(status.get("message")) or "native ComfyUI has no verified Apple Metal/MPS device"
       }
+  # Default container runtimes (no special runtimeMode) are only routable
+  # when their container actually exists: a host whose registry lists
+  # comfyui but has no comfyui container must forward to a peer instead of
+  # queueing locally and failing at execution. parse_runtime_status
+  # reports "unknown" only when docker inspect fails (container absent);
+  # a stopped-but-existing container still reports "stopped".
+  if normalize_text(runtime_entry.get("containerName")) and not normalize_text(runtime_entry.get("runtimeMode")).lower():
+    try:
+      status = parse_runtime_status(runtime_entry)
+    except Exception as err:
+      status = {"status": "unknown", "message": normalize_text(err)}
+    if normalize_text(status.get("status")).lower() == "unknown":
+      return {
+        "hostId": host_id,
+        "available": False,
+        "immediate": False,
+        "deviceId": explicit_execution_device_id(job),
+        "reason": normalize_text(status.get("message")) or f"{runtime_name} container does not exist on this host"
+      }
   if runtime_name == "comfyui":
     missing_models = comfyui_missing_models(job)
     if missing_models:

@@ -3647,6 +3647,41 @@ class HousekeeperCapacityTests(unittest.TestCase):
     self.assertEqual(result["deviceId"], "gpu1")
     self.assertTrue(result["immediate"])
 
+  def test_local_route_declines_comfyui_when_container_is_absent(self):
+    server.parse_nvidia_smi = lambda: {
+      "available": True,
+      "devices": [{"deviceId": "gpu0", "vramTotalMb": 12288, "vramUsedMb": 0, "vramFreeMb": 12288}]
+    }
+    registry = {"comfyui": {"runtimeName": "comfyui", "containerName": "comfyui", "concurrencySafe": False}}
+    # parse_runtime_status reports "unknown" only when docker inspect fails,
+    # i.e. the container does not exist on this host.
+    server.parse_runtime_status = lambda _entry: {
+      "status": "unknown", "gpuExpected": True, "gpuObserved": None,
+      "message": "no such object: comfyui"
+    }
+    result = server.local_route_state(
+      {"runtimeName": "comfyui", "profileName": "comfyui-draw", "jobSpec": {}},
+      registry, "swac"
+    )
+    self.assertFalse(result["available"])
+    self.assertIn("no such object", result["reason"])
+
+  def test_local_route_accepts_comfyui_when_container_exists_but_stopped(self):
+    server.parse_nvidia_smi = lambda: {
+      "available": True,
+      "devices": [{"deviceId": "gpu0", "vramTotalMb": 12288, "vramUsedMb": 0, "vramFreeMb": 12288}]
+    }
+    registry = {"comfyui": {"runtimeName": "comfyui", "containerName": "comfyui", "concurrencySafe": False}}
+    server.parse_runtime_status = lambda _entry: {
+      "status": "stopped", "gpuExpected": True, "gpuObserved": None,
+      "message": "not running"
+    }
+    result = server.local_route_state(
+      {"runtimeName": "comfyui", "profileName": "comfyui-draw", "jobSpec": {}},
+      registry, "swac"
+    )
+    self.assertTrue(result["available"])
+
   def test_idle_comfyui_is_reclaimed_through_provider_hooks_without_stop(self):
     telemetry = iter([
       {
@@ -5142,6 +5177,9 @@ class HousekeeperKatagoTests(unittest.TestCase):
     self.orig_parse_runtime_status = server.parse_runtime_status
     self.orig_runtime_action = server.runtime_action
     self.orig_docker_exec_json_line = server.docker_exec_json_line
+    server.parse_runtime_status = lambda _entry: {
+      "status": "stopped", "gpuExpected": True, "gpuObserved": None
+    }
     server._PROFILES.clear()
     server._JOBS.clear()
 
