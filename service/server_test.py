@@ -72,6 +72,13 @@ class HousekeeperServerConfigTests(unittest.TestCase):
     self.assertIn("betelgeuse-glimmer", begin)
     self.assertIn("GPU_HOUSEKEEPER_BETELGEUSE_DIR", begin)
 
+  def test_compose_propagates_llamacpp_admission_context_length(self):
+    compose = (pathlib.Path(__file__).parents[1] / "service" / "compose.gpu.yaml").read_text()
+    self.assertIn(
+      "GPU_HOUSEKEEPER_LLAMACPP_CONTEXT_LENGTH=${GPU_HOUSEKEEPER_LLAMACPP_CONTEXT_LENGTH:-}",
+      compose
+    )
+
   def test_server_defaults_to_port_18886_and_allows_explicit_override(self):
     self.assertEqual(server.parse_server_args([]).port, 18886)
     self.assertEqual(server.parse_server_args(["--port", "8090"]).port, 8090)
@@ -4461,6 +4468,33 @@ class HousekeeperLlamaCppTests(unittest.TestCase):
     self.assertEqual(entry["runtimeReadyTimeoutSec"], 60)
     self.assertEqual(entry["defaultContextLength"], 262144)
     self.assertNotEqual(entry.get("actionDriver"), "native-process")
+
+  def test_llama_cpp_env_registers_admission_context_length(self):
+    with patch.dict(os.environ, {
+      "GPU_HOUSEKEEPER_RUNTIME_REGISTRY": "[]",
+      "GPU_HOUSEKEEPER_LLAMACPP_RUNTIME_URL": "http://llamampere-qwen4:8082",
+      "GPU_HOUSEKEEPER_LLAMACPP_CONTEXT_LENGTH": "65536",
+      "GPU_HOUSEKEEPER_LLAMACPP_DEFAULT_CONTEXT_LENGTH": ""
+    }, clear=False):
+      entry = server.load_runtime_registry()["llama.cpp"]
+    self.assertEqual(entry["defaultContextLength"], 65536)
+
+  def test_llama_cpp_json_registry_context_wins_over_env(self):
+    raw = json.dumps([{
+      "runtimeName": "llama.cpp",
+      "runtimeMode": "llama.cpp-openai",
+      "runtimeUrl": "http://llamampere-qwen4:8082",
+      "containerName": "llamampere-qwen4",
+      "defaultContextLength": 262144
+    }])
+    with patch.dict(os.environ, {
+      "GPU_HOUSEKEEPER_RUNTIME_REGISTRY": raw,
+      "GPU_HOUSEKEEPER_LLAMACPP_RUNTIME_URL": "http://llamampere-qwen4:8082",
+      "GPU_HOUSEKEEPER_LLAMACPP_CONTEXT_LENGTH": "65536",
+      "GPU_HOUSEKEEPER_LLAMACPP_DEFAULT_CONTEXT_LENGTH": "65536"
+    }, clear=False):
+      entry = server.load_runtime_registry()["llama.cpp"]
+    self.assertEqual(entry["defaultContextLength"], 262144)
 
   def test_llama_cpp_container_endpoint_uses_compose_network_directly(self):
     class FakeResponse:
@@ -9709,9 +9743,12 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     # A genuinely oversized prompt still blocks hard, even with grace.
     self.assertIn("too small", server.context_capacity_block(700000, 524288))
     self.assertIn("too small", server.context_capacity_block(100000, 32768))
-    # Zero/unknown capacity or estimate never blocks.
+    # Zero estimate never blocks. Unknown runtime capacity is not unlimited:
+    # a large prompt must not be admitted to a misconfigured runtime, while
+    # small prompts stay eligible.
     self.assertIsNone(server.context_capacity_block(0, 524288))
-    self.assertIsNone(server.context_capacity_block(524493, 0))
+    self.assertIsNone(server.context_capacity_block(8000, 0))
+    self.assertIn("context length is unknown", server.context_capacity_block(524493, 0))
 
   def test_wait_for_startup_ready_returns_true_when_ready(self):
     server.set_startup_status("ready", restored_jobs=0)
@@ -12270,6 +12307,24 @@ class ContextCapacityRoutingTests(unittest.TestCase):
                       return_value={"feasible": True, "decision": "fits"}):
       candidate = server.peer_route_candidate("swac", "http://swac:18886", job, snapshot_data=snapshot)
     self.assertTrue(candidate["available"])
+
+  def test_peer_candidate_rejects_large_prompt_when_context_is_unknown(self):
+    # A peer llama.cpp whose runtime was configured without a context length
+    # (contextLength 0) must not silently accept a huge agentic prompt.
+    job = {"runtimeName": "llama.cpp", "profileName": "qwen4", "jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "x" * 60000}], "max_tokens": 65536}}}
+    snapshot = {
+      "runtimes": [{
+        "runtimeName": "llama.cpp", "runtimeMode": "llama.cpp-openai",
+        "status": "stopped", "loaded": False, "canStart": True,
+        "openaiModelId": "jakeatx/Qwen4-35B-A3B-ATX-12GB-3.5bpw-GGUF",
+        "contextLength": 0, "defaultContextLength": 0,
+      }],
+      "gpuReservations": [], "queueDepth": 0,
+    }
+    candidate = server.peer_route_candidate("swac", "http://swac:18886", job, snapshot_data=snapshot)
+    self.assertFalse(candidate["available"])
+    self.assertIn("context length is unknown", candidate["reason"])
 
 
 class ContextCapacitySelectRouteTests(unittest.TestCase):

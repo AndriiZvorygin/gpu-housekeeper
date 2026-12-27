@@ -3369,6 +3369,12 @@ def estimated_prompt_tokens(job: Dict[str, Any], *, include_completion: bool = T
 # the turn; genuinely oversized prompts are still blocked hard.
 CONTEXT_ESTIMATOR_GRACE_FRACTION = 0.02
 CONTEXT_ESTIMATOR_GRACE_MIN_TOKENS = 512
+# A runtime that advertises no context length (capacity 0) must not be
+# treated as unlimited for large agentic prompts: a misconfigured small-card
+# llama.cpp would otherwise accept a 100k+ token request and fail at decode
+# time once its KV cache runs out of VRAM. Small prompts stay eligible so
+# short calls are not blocked by missing configuration.
+UNKNOWN_CONTEXT_LARGE_PROMPT_TOKENS = 16384
 
 
 def admission_context(runtime: Dict[str, Any]) -> int:
@@ -3393,7 +3399,14 @@ def context_capacity_grace(capacity: int) -> int:
 
 
 def context_capacity_block(estimate: int, capacity: int) -> Optional[str]:
-  if estimate <= 0 or capacity <= 0:
+  if estimate <= 0:
+    return None
+  if capacity <= 0:
+    if estimate > UNKNOWN_CONTEXT_LARGE_PROMPT_TOKENS:
+      return (
+        f"context length is unknown for an estimated ~{estimate:,}-token "
+        f"request; refusing a large prompt on an unverified runtime"
+      )
     return None
   if estimate > capacity + context_capacity_grace(capacity):
     return (
@@ -14131,6 +14144,25 @@ def load_runtime_registry() -> Dict[str, Dict[str, Any]]:
       os.environ.get("GPU_HOUSEKEEPER_LLAMACPP_KEEP_WARM", llama_cpp.get("keepWarm", False)),
       False
     )
+    if not max(0, int(llama_cpp.get("defaultContextLength") or 0)):
+      # JSON registry entries carry defaultContextLength explicitly; the
+      # env-configured llama.cpp path needs the same admission ceiling or the
+      # runtime advertises an unknown (0) context and cannot be judged for
+      # large prompts.
+      for context_env in (
+        "GPU_HOUSEKEEPER_LLAMACPP_CONTEXT_LENGTH",
+        "GPU_HOUSEKEEPER_LLAMACPP_DEFAULT_CONTEXT_LENGTH",
+      ):
+        raw_context = normalize_text(os.environ.get(context_env))
+        if not raw_context:
+          continue
+        try:
+          configured_context = max(0, min(1_000_000, int(raw_context)))
+        except (TypeError, ValueError):
+          continue
+        if configured_context > 0:
+          llama_cpp["defaultContextLength"] = configured_context
+          break
     llama_cpp["activityProbe"] = "llama.cpp-housekeeper"
     try:
       configured_floor = os.environ.get("GPU_HOUSEKEEPER_LLAMACPP_VRAM_REQUIRED_MB")
