@@ -79,6 +79,8 @@ services:
       - draft-dflash2
       - --spec-draft-n-max
       - "15"
+      - --lora
+      - /models/glimmer/glimmer-uncensored-lora.gguf
       - --alias
       - meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K
       - --host
