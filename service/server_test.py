@@ -1775,6 +1775,9 @@ class HousekeeperOllamaTests(unittest.TestCase):
       "available": True,
       "devices": [{"deviceId": "gpu0", "vramTotalMb": 24576, "vramUsedMb": 0, "vramFreeMb": 24576}]
     }
+    server.parse_runtime_status = lambda _entry: {
+      "status": "stopped", "gpuExpected": True, "gpuObserved": None
+    }
     server.ollama_model_catalog = lambda force=False: {
       "available": True,
       "models": [{"name": "qwen-test", "size": 1_000_000_000}],
@@ -4936,6 +4939,9 @@ class HousekeeperComfyuiTests(unittest.TestCase):
     server._JOBS.clear()
 
   def test_submit_accepts_comfyui_teaching_stage_jobs(self):
+    server.parse_runtime_status = lambda _entry: {
+      "status": "stopped", "gpuExpected": True, "gpuObserved": None
+    }
     prompt = {"1": {"inputs": {}}}
     for kind in ["comfyui-draw", "comfyui-say", "comfyui-hear", "comfyui-prompt"]:
       result = server.submit_job({
@@ -4955,6 +4961,9 @@ class HousekeeperComfyuiTests(unittest.TestCase):
     self.assertFalse(bad["accepted"])
 
   def test_submit_expands_simple_comfyui_spec_at_acceptance(self):
+    server.parse_runtime_status = lambda _entry: {
+      "status": "stopped", "gpuExpected": True, "gpuObserved": None
+    }
     with tempfile.TemporaryDirectory() as directory:
       path = pathlib.Path(directory) / "t2i.json"
       path.write_text(json.dumps({
@@ -5327,6 +5336,9 @@ class HousekeeperHuggingFaceTests(unittest.TestCase):
     server._JOBS.clear()
 
   def test_submit_accepts_only_huggingface_generation_payloads(self):
+    server.parse_runtime_status = lambda _entry: {
+      "status": "stopped", "gpuExpected": True, "gpuObserved": None
+    }
     accepted = server.submit_job({
       "handleId": "criterion-one",
       "runtimeName": "huggingface",
