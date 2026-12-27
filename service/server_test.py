@@ -9518,6 +9518,44 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.assertTrue(server._JOBS["stale-glimmer"]["forwarded"])
     self.assertEqual(server._LATENCY_GUIDELINE_STATS["rehomed"], 1)
 
+  def test_latency_guideline_eligibility_excludes_external_overflowed(self):
+    # Once a job has overflowed to a remote backend (CommandCode/Codex) it
+    # runs locally on the non-GPU gate path; rehoming it to a peer would
+    # strand it forwarded while the local record waits forever.
+    now = time.time()
+    server._JOBS.update({
+      "old-commandcode": {"remoteJobId": "old-commandcode", "status": "queued",
+                          "runtimeName": "commandcode", "profileName": "llm",
+                          "poolOrigin": "llm", "llmPoolAlias": "llm",
+                          "externalOverflowed": True,
+                          "jobSpec": {"kind": "commandcode-chat", "payload": {"messages": []}},
+                          "submittedEpoch": now - 3600, "forwarded": False},
+      "old-llm-pool": {"remoteJobId": "old-llm-pool", "status": "queued", "runtimeName": "llm",
+                        "jobSpec": {"kind": "llm-chat", "payload": {"messages": []}},
+                        "submittedEpoch": now - 120, "forwarded": False},
+    })
+    with patch.dict(os.environ, {"GPU_HOUSEKEEPER_MAX_QUEUE_WAIT_SEC": "60"}):
+      eligible_ids = {job["remoteJobId"] for job in server.latency_guideline_eligible_jobs(now)}
+    self.assertNotIn("old-commandcode", eligible_ids)
+    self.assertIn("old-llm-pool", eligible_ids)
+
+  def test_latency_guideline_preflight_skips_external_overflowed(self):
+    job = {
+      "remoteJobId": "overflowed-commandcode", "status": "queued",
+      "runtimeName": "commandcode", "profileName": "llm",
+      "poolOrigin": "llm", "externalOverflowed": True,
+      "submittedEpoch": time.time() - 3600,
+      "jobSpec": {"kind": "commandcode-chat", "payload": {"messages": []}},
+    }
+    server._JOBS["overflowed-commandcode"] = job
+    with patch.object(server, "latency_guideline_peer_target",
+                      side_effect=AssertionError("peer target must not be consulted")), \
+         patch.object(server, "forward_job_to_peer",
+                      side_effect=AssertionError("overflowed job must not be forwarded")):
+      result = server.latency_guideline_preflight_rehome("overflowed-commandcode", job)
+    self.assertFalse(result)
+    self.assertFalse(server._JOBS["overflowed-commandcode"].get("forwarded", False))
+
   def test_job_queue_wait_seconds_uses_first_arrival_not_local_receipt(self):
     now = time.time()
     job = {

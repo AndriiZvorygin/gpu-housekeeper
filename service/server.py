@@ -4726,6 +4726,10 @@ def latency_guideline_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
         continue
       if bool(job.get("forwarded", False)):
         continue
+      # Once overflowed to a remote backend, the job runs locally on the
+      # non-GPU gate path; rehoming it to a peer would strand it.
+      if bool(job.get("externalOverflowed", False)):
+        continue
       if not job_is_pool_chat_call(job):
         continue
       rehome_event = _JOB_REHOME_EVENTS.get(remote_job_id)
@@ -4859,7 +4863,7 @@ def request_latency_guideline_rehome(
     current = _JOBS.get(remote_job_id)
     if not current:
       return False
-    if normalize_text(current.get("status")).lower() != "queued" or bool(current.get("forwarded", False)):
+    if normalize_text(current.get("status")).lower() != "queued" or bool(current.get("forwarded", False)) or bool(current.get("externalOverflowed", False)):
       return False
     existing_event = _JOB_REHOME_EVENTS.get(remote_job_id)
     if existing_event is not None and existing_event.is_set():
@@ -4871,7 +4875,7 @@ def request_latency_guideline_rehome(
     current = _JOBS.get(remote_job_id)
     if not current:
       return False
-    if normalize_text(current.get("status")).lower() != "queued" or bool(current.get("forwarded", False)):
+    if normalize_text(current.get("status")).lower() != "queued" or bool(current.get("forwarded", False)) or bool(current.get("externalOverflowed", False)):
       return False
     event = _JOB_REHOME_EVENTS.get(remote_job_id)
     if event is not None and event.is_set():
@@ -4901,6 +4905,8 @@ def try_rehome_job(remote_job_id: str, initial: Dict[str, Any]) -> bool:
       return False
     if bool(current.get("forwarded", False)):
       return True
+    if bool(current.get("externalOverflowed", False)):
+      return False
     if normalize_text(current.get("status")).lower() != "queued":
       return False
   peer_url = normalize_text(target.get("url"))
@@ -4958,6 +4964,7 @@ def latency_guideline_preflight_rehome(remote_job_id: str, job: Dict[str, Any]) 
   if (
     normalize_text(job.get("status")).lower() != "queued"
     or bool(job.get("forwarded", False))
+    or bool(job.get("externalOverflowed", False))
     or not job_is_pool_chat_call(job)
     or job_queue_wait_seconds(job) <= max_queue_wait_seconds()
   ):
