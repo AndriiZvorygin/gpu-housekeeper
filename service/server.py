@@ -65,6 +65,7 @@ from housekeeper_policy.metrics import (
 )
 from housekeeper_policy.routing import (
   MIN_ROUTE_THROUGHPUT_SAMPLES,
+  llm_pool_tier,
   select_fastest_route_candidate,
   select_llm_pool_candidate
 )
@@ -80,6 +81,7 @@ from state import (
   _JOB_CANCEL_EVENTS,
   _JOB_CONTEXT,
   _JOB_REHOME_EVENTS,
+  _JOB_REHOME_FAILED_TARGETS,
   _JOB_REHOME_TARGETS,
   _JOB_STATUS_EVENTS,
   _JOBS,
@@ -191,6 +193,10 @@ DEFAULT_CAPACITY_POLL_SECONDS = 2
 # Strata model only takes ~30s to warm up elsewhere.
 DEFAULT_MAX_QUEUE_WAIT_SECONDS = 30.0
 DEFAULT_LATENCY_GUIDELINE_INTERVAL_SECONDS = 5.0
+# A failed peer rehome cools that host down so another idle peer can be
+# picked, and so a job with no idle local destination can reach external
+# overflow instead of retrying a rejecting peer every sweep interval.
+REHOME_FAILED_PEER_COOLDOWN_SECONDS = 30.0
 DEFAULT_PEER_TIMEOUT_MS = 5000
 DEFAULT_PEER_SUBMIT_RETRY_SECONDS = 300
 DEFAULT_PEER_FAILURE_LIMIT = 3
@@ -4796,6 +4802,14 @@ def rehome_allowed(job: Dict[str, Any], host: str) -> bool:
   )
 
 
+def _rehome_failed_targets(job: Dict[str, Any]) -> Dict[str, float]:
+  remote_job_id = normalize_text(job.get("remoteJobId"))
+  if not remote_job_id:
+    return {}
+  with _LOCK:
+    return dict(_JOB_REHOME_FAILED_TARGETS.get(remote_job_id) or {})
+
+
 def latency_guideline_peer_target(
   job: Dict[str, Any], *, wait_for_probe: bool = False
 ) -> Dict[str, Any]:
@@ -4810,20 +4824,44 @@ def latency_guideline_peer_target(
     # Probe every peer's chat-runtime members (glimmer, llama.cpp,
     # strata/Qwen4, ...) instead of only the runtime the job landed on,
     # or a glimmer-rewritten job can never rehome to an idle Qwen4 host.
+    local_host_id = normalize_text(state.HOST_ID).lower()
+    target_host_id = normalize_text(job.get("targetHostId")).lower()
+    discovery_target = "" if target_host_id == local_host_id else target_host_id
     try:
       candidates = llm_pool_route_candidates(
-        {"targetHostId": normalize_text(job.get("targetHostId"))},
+        {"targetHostId": discovery_target},
         job, state.RUNTIME_REGISTRY, state.HOST_ID,
       )
     except Exception:
       return {}
-    peer_candidates = [
-      candidate for candidate in candidates
-      if normalize_text(candidate.get("hostId")).lower() != normalize_text(state.HOST_ID).lower()
-      and candidate.get("available")
-      and rehome_allowed(job, candidate.get("hostId"))
-      and (candidate.get("immediate") or float(candidate.get("estimatedLoadSeconds") or 0) <= max_wait)
-    ]
+    failed_targets = _rehome_failed_targets(job)
+    now = time.monotonic()
+    peer_candidates = []
+    for candidate in candidates:
+      host_id = normalize_text(candidate.get("hostId")).lower()
+      if host_id == local_host_id or not candidate.get("available"):
+        continue
+      if not rehome_allowed(job, candidate.get("hostId")):
+        continue
+      # Ollama is never a generic llm-pool destination; selecting it here
+      # forwarded the job to a peer that then rejected it as a pool job.
+      if llm_pool_tier(candidate) >= 2:
+        continue
+      if float(failed_targets.get(host_id) or 0.0) > now:
+        continue
+      immediate = bool(candidate.get("immediate"))
+      load_seconds = candidate.get("estimatedLoadSeconds")
+      cold_start_fits = (
+        isinstance(load_seconds, (int, float))
+        and not isinstance(load_seconds, bool)
+        and float(load_seconds) <= max_wait
+      )
+      # A busy peer with no load estimate is not idle: it has an execution
+      # slot occupied and must not be picked over an idle host or block
+      # external overflow.
+      if not immediate and not cold_start_fits:
+        continue
+      peer_candidates.append(candidate)
     if not peer_candidates:
       return {}
     return min(peer_candidates, key=lambda candidate: (
@@ -4981,6 +5019,11 @@ def try_rehome_job(remote_job_id: str, initial: Dict[str, Any]) -> bool:
   with _LOCK:
     _LATENCY_GUIDELINE_STATS["failed"] += 1
     event.clear()
+    failed_host_id = normalize_text(target.get("hostId")).lower()
+    if failed_host_id:
+      _JOB_REHOME_FAILED_TARGETS.setdefault(remote_job_id, {})[failed_host_id] = (
+        time.monotonic() + max(0.0, REHOME_FAILED_PEER_COOLDOWN_SECONDS)
+      )
   print(
     f"[gpu-housekeeper] latency-guideline rehome failed for {remote_job_id}: {normalize_text(result.get('error'))}",
     flush=True
@@ -5016,7 +5059,7 @@ def latency_guideline_preflight_rehome(remote_job_id: str, job: Dict[str, Any]) 
 
 
 # External overflow sweeper: llm-pool chat jobs at an overflow effort that
-# stay queued past the guideline (default 120s) go to a remote backend
+# stay queued past the guideline (default 30s, same as peer rehome) go to a remote backend
 # instead of waiting for a GPU (default: high -> Codex, xhigh ->
 # CommandCode DeepSeek). The sweep flags the job and sets its rehome
 # event; the worker's RehomeRequestedError handler rewrites it to the
@@ -5320,9 +5363,24 @@ def prune_latency_guideline_state() -> None:
     terminal = {"success", "fail", "cancelled"}
     for job_id in list(_JOB_REHOME_EVENTS.keys()):
       job = _JOBS.get(job_id)
-      if job is None or bool(job.get("forwarded", False)) or normalize_text(job.get("status")).lower() in terminal:
+      if (
+        job is None
+        or bool(job.get("forwarded", False))
+        or bool(job.get("externalOverflowed", False))
+        or normalize_text(job.get("status")).lower() in terminal
+      ):
         _JOB_REHOME_EVENTS.pop(job_id, None)
         _JOB_REHOME_TARGETS.pop(job_id, None)
+        _JOB_REHOME_FAILED_TARGETS.pop(job_id, None)
+    for job_id in list(_JOB_REHOME_FAILED_TARGETS.keys()):
+      job = _JOBS.get(job_id)
+      if (
+        job is None
+        or bool(job.get("forwarded", False))
+        or bool(job.get("externalOverflowed", False))
+        or normalize_text(job.get("status")).lower() in terminal
+      ):
+        _JOB_REHOME_FAILED_TARGETS.pop(job_id, None)
 
 
 def latency_guideline_sweep_once() -> List[str]:
@@ -12782,7 +12840,10 @@ DEFAULT_CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 DEFAULT_CODEX_MODEL = "gpt-6-luna"
 DEFAULT_CODEX_EFFORT = "xhigh"
 DEFAULT_CODEX_SERVICE_TIER = ""
-DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS = 120.0
+# Match the peer-rehome queue-wait guideline: with no idle local destination
+# after 30s of queueing, a high/xhigh job should overflow to an external
+# provider instead of waiting for a GPU.
+DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS = 30.0
 
 
 def external_overflow_queue_wait_seconds() -> float:

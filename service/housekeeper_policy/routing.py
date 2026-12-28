@@ -65,7 +65,7 @@ def select_fastest_route_candidate(
   return next((item for item in equally_viable if item.get("hostId") == host_id), equally_viable[0]), "capacity-score"
 
 
-def _llm_pool_tier(item: Dict[str, Any]) -> int:
+def llm_pool_tier(item: Dict[str, Any]) -> int:
   """Rank pool destinations: Glimmer, then Qwen4 family. Ollama is not one."""
   runtime = normalize_runtime(item)
   if runtime == "glimmer":
@@ -97,7 +97,7 @@ def select_llm_pool_candidate(
   first and Qwen4 destinations as fallback; within a tier, the latency
   rules decide.
   """
-  available = [item for item in candidates if item.get("available") and _llm_pool_tier(item) < 2]
+  available = [item for item in candidates if item.get("available") and llm_pool_tier(item) < 2]
   if not available:
     return None, "llm-no-compatible-route"
   pool_base = available
@@ -122,8 +122,8 @@ def select_llm_pool_candidate(
   else:
     pool = pool_base
   priority_ordered = bool(immediate and any(int(item.get("routePriority") or 0) > 0 for item in immediate))
-  best_tier = min(_llm_pool_tier(item) for item in pool)
-  pool = [item for item in pool if _llm_pool_tier(item) == best_tier]
+  best_tier = min(llm_pool_tier(item) for item in pool)
+  pool = [item for item in pool if llm_pool_tier(item) == best_tier]
 
   def positive(value: Any) -> Any:
     return float(value) if isinstance(value, (int, float)) and value > 0 else None

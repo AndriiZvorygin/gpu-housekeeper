@@ -125,7 +125,7 @@ def build_routing_table(fields: Dict[str, Any], fallbacks: Dict[str, Any]) -> Di
             fallback("latencyGuidelineIntervalSeconds", 5.0), minimum=1.0),
         "externalOverflowWaitSeconds": _number(
             fields.get("external overflow wait seconds"),
-            fallback("externalOverflowWaitSeconds", 120.0), minimum=0.0),
+            fallback("externalOverflowWaitSeconds", 30.0), minimum=0.0),
         "externalOverflowRuntimes": _list_field(
             fields, "external overflow runtimes",
             list(fallback("externalOverflowRuntimes") or [])),

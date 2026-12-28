@@ -24,6 +24,10 @@ _JOBS: Dict[str, Dict[str, Any]] = {}
 _JOB_CANCEL_EVENTS: Dict[str, threading.Event] = {}
 _JOB_REHOME_EVENTS: Dict[str, threading.Event] = {}
 _JOB_REHOME_TARGETS: Dict[str, Dict[str, Any]] = {}
+# Host ids a latency-guideline rehome recently failed to forward to, mapped to
+# a monotonic expiry. Keeps the sweep from retrying a rejecting peer every
+# interval and lets a job with no other idle peer reach external overflow.
+_JOB_REHOME_FAILED_TARGETS: Dict[str, Dict[str, float]] = {}
 _LATENCY_GUIDELINE_STATS: Dict[str, int] = {"requested": 0, "rehomed": 0, "failed": 0}
 _JOB_STATUS_EVENTS: Dict[str, threading.Event] = {}
 # Forwarded proxies still awaiting a terminal peer status. Polling iterates this

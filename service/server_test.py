@@ -9423,6 +9423,7 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     server._JOBS.clear()
     server._JOB_REHOME_EVENTS.clear()
     server._JOB_REHOME_TARGETS.clear()
+    server._JOB_REHOME_FAILED_TARGETS.clear()
     for key in server._LATENCY_GUIDELINE_STATS:
       server._LATENCY_GUIDELINE_STATS[key] = 0
     server._residence_preferences_cache["key"] = None
@@ -9448,6 +9449,7 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
       os.environ["GPU_HOUSEKEEPER_MAX_QUEUE_WAIT_SEC"] = self.orig_max_wait
     server._JOBS.clear()
     server._JOB_REHOME_EVENTS.clear()
+    server._JOB_REHOME_FAILED_TARGETS.clear()
     server._JOB_REHOME_TARGETS.clear()
     server._residence_preferences_cache["key"] = None
     server._residence_preferences_cache["value"] = {}
@@ -9605,6 +9607,92 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.assertEqual(target["hostId"], "swac")
     self.assertTrue(observed_waits and all(
       wait is not None and wait > server._PEER_ROUTE_WAIT_SEC for wait in observed_waits))
+
+  def test_llm_pool_rehome_target_skips_ollama_and_busy_peers(self):
+    job = {
+      "remoteJobId": "llm-pool-rehome", "status": "queued", "runtimeName": "glimmer",
+      "profileName": "meta-models/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M",
+      "poolOrigin": "llm", "llmPoolAlias": "llm", "targetHostId": "mriczo",
+      "submittedEpoch": time.time() - 60,
+      "jobSpec": {"kind": "llm-chat", "payload": {
+        "model": "llm", "messages": [{"role": "user", "content": "hi"}]}},
+    }
+    candidates = [
+      {"hostId": "swac", "runtimeName": "llama.cpp", "available": False,
+       "reason": "context 131,072 too small for estimated prompt + output (~194,535 tokens)"},
+      {"hostId": "swac", "runtimeName": "ollama", "modelName": "qwen3.5:9b",
+       "available": True, "immediate": True, "queueDepth": 0, "score": 30,
+       "estimatedLoadSeconds": None},
+      {"hostId": "macstudio", "runtimeName": "llama.cpp",
+       "modelName": "ukisai/Swift-Qwen4-35B-A3B-GGUF", "url": "http://macstudio:18886",
+       "available": True, "immediate": False, "busy": True,
+       "reason": "peer execution slot occupied", "queueDepth": 1, "score": 30,
+       "estimatedLoadSeconds": None},
+    ]
+    seen_payloads = []
+
+    def candidates_for(payload, _job, _registry, _host):
+      seen_payloads.append(payload)
+      return candidates
+
+    with patch.object(server, "llm_pool_route_candidates", side_effect=candidates_for):
+      self.assertEqual(server.latency_guideline_peer_target(job), {})
+      candidates[2] = {**candidates[2], "immediate": True, "busy": False,
+                        "reason": "peer candidate"}
+      target = server.latency_guideline_peer_target(job)
+    self.assertEqual(target["hostId"], "macstudio")
+    self.assertEqual(target["runtimeName"], "llama.cpp")
+    # A self-pin to the receiving host must not hide idle peers.
+    self.assertTrue(seen_payloads and all(payload.get("targetHostId") == "" for payload in seen_payloads))
+
+  def test_failed_rehome_cools_down_peer_so_external_overflow_can_fire(self):
+    now = time.time()
+    remote_job_id = "llm-pool-overflow"
+    server._JOBS[remote_job_id] = {
+      "remoteJobId": remote_job_id, "status": "queued", "runtimeName": "glimmer",
+      "profileName": "meta-models/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M",
+      "poolOrigin": "llm", "llmPoolAlias": "llm", "handleId": "h-overflow",
+      "firstSubmittedEpoch": now - 31,
+      "jobSpec": {"kind": "llm-chat", "payload": {
+        "model": "llm", "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "xhigh", "max_tokens": 64}},
+    }
+    macstudio_candidate = {
+      "hostId": "macstudio", "url": "http://macstudio:18886", "runtimeName": "llama.cpp",
+      "modelName": "ukisai/Swift-Qwen4-35B-A3B-GGUF", "available": True, "immediate": True,
+      "queueDepth": 0, "score": 30, "estimatedLoadSeconds": 0,
+    }
+    swac_ollama = {
+      "hostId": "swac", "url": "http://swac:18886", "runtimeName": "ollama",
+      "modelName": "qwen3.5:9b", "available": True, "immediate": True,
+      "queueDepth": 0, "score": 30, "estimatedLoadSeconds": None,
+    }
+    env = {
+      "GPU_HOUSEKEEPER_MAX_QUEUE_WAIT_SEC": "30",
+      "GPU_HOUSEKEEPER_QUEUE_WAIT_EXTERNAL_OVERFLOW_SEC": "30",
+    }
+    with patch.dict(os.environ, env), \
+         patch.object(server, "llm_pool_route_candidates", return_value=[swac_ollama, macstudio_candidate]), \
+         patch.object(server, "forward_job_to_peer", return_value={"accepted": False, "error": "peer rejected"}):
+      self.assertEqual(server.latency_guideline_sweep_once(), [remote_job_id])
+      event = server._JOB_REHOME_EVENTS[remote_job_id]
+      self.assertTrue(event.is_set())
+      self.assertEqual(server._JOB_REHOME_TARGETS[remote_job_id]["hostId"], "macstudio")
+      # A pending peer rehome wins over external overflow.
+      self.assertEqual(server.external_overflow_sweep_once(), [])
+      self.assertFalse(server.try_rehome_job(remote_job_id, server._JOBS[remote_job_id]))
+      self.assertFalse(event.is_set())
+      # The rejecting peer is cooling down: next sweep picks no target, and
+      # the overflow sweep flags the job.
+      self.assertEqual(server.latency_guideline_sweep_once(), [])
+      self.assertEqual(server.external_overflow_sweep_once(), [remote_job_id])
+      self.assertTrue(event.is_set())
+      self.assertTrue(server._JOBS[remote_job_id].get("externalOverflow"))
+      self.assertEqual(set(server._JOB_REHOME_FAILED_TARGETS[remote_job_id]), {"macstudio"})
+
+  def test_external_overflow_queue_wait_defaults_to_thirty_seconds(self):
+    with patch.dict(os.environ, {"GPU_HOUSEKEEPER_QUEUE_WAIT_EXTERNAL_OVERFLOW_SEC": ""}):
+      self.assertEqual(server.external_overflow_queue_wait_seconds(), 30.0)
 
   def test_latency_guideline_preflight_rehomes_overdue_glimmer(self):
     job = {

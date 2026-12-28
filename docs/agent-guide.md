@@ -95,10 +95,11 @@ from receipt on the current host, so forwarding does not reset them.
   runtimes (Glimmer, llama.cpp, Qwen4, …); the rewritten runtime of
   the current holder does not limit where the job can go. Rehoming is
   not blocked by visit history.
-- **120 seconds** — queued `high`/`xhigh` chat jobs overflow to the
-  external Codex provider. The origin host's Codex credentials are
-  used directly when present, otherwise the job is forwarded to a
-  Codex-capable peer.
+- **30 seconds** — a queued `high`/`xhigh` chat job overflows to its
+  external provider (Codex for `high`, CommandCode for `xhigh`) when no
+  idle pool destination could take it. An active peer rehome wins over
+  overflow; the origin host's Codex credentials are used directly when
+  present, otherwise the job is forwarded to a Codex-capable peer.
 - A forwarded job whose peer goes unreachable is reclaimed into the
   origin's local queue after repeated failed polls, so it can rehome
   or overflow again instead of waiting on a down host.
