@@ -63,6 +63,9 @@ _SESSION_AFFINITY_TTL_SEC = 24 * 60 * 60
 _SESSION_AFFINITY_MAX_ENTRIES = 1024
 _PEER_ROUTE_CACHE_TTL_SEC = 1.0
 _PEER_ROUTE_WAIT_SEC = 0.075
+# ComfyUI peer routes need a snapshot + capacity preview round trip; 75ms
+# misses an idle peer behind the macstudio tunnel and strands the job locally.
+_COMFYUI_PEER_ROUTE_WAIT_SEC = 1.5
 # Give a cold Qwen4 peer probe time to finish its snapshot and capacity preview.
 _QWEN4_PEER_ROUTE_WAIT_SEC = 0.75
 _QWEN4_BUSY_PEER_ROUTE_WAIT_SEC = 0.75

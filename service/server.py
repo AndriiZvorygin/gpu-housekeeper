@@ -75,6 +75,7 @@ from housekeeper_policy.tiering import classify_job_tier
 import state
 from state import (
   _ACTIVE_FORWARDED_JOB_IDS,
+  _COMFYUI_PEER_ROUTE_WAIT_SEC,
   _COMFYUI_MODEL_CATALOG_CACHE,
   _EXECUTION_GATES,
   _EXECUTION_LOCK,
@@ -2628,11 +2629,12 @@ def peer_route_candidate_quick(
 ) -> Optional[Dict[str, Any]]:
   """Use recent peer capacity and bound first-probe latency for submission."""
   if wait_seconds is None:
-    wait_seconds = (
-      _QWEN4_PEER_ROUTE_WAIT_SEC
-      if is_logical_qwen4_pool_job(job)
-      else _PEER_ROUTE_WAIT_SEC
-    )
+    if normalize_text(job.get("runtimeName")).lower() == "comfyui":
+      wait_seconds = _COMFYUI_PEER_ROUTE_WAIT_SEC
+    elif is_logical_qwen4_pool_job(job):
+      wait_seconds = _QWEN4_PEER_ROUTE_WAIT_SEC
+    else:
+      wait_seconds = _PEER_ROUTE_WAIT_SEC
   signature = peer_route_cache_signature(job)
   endpoints = [normalize_text(item) for item in peer_urls.split("|") if normalize_text(item)]
   peer_url = endpoints[0] if endpoints else ""
@@ -5712,6 +5714,7 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
   visited = set(route_visited_hosts(payload))
   qwen4_pool_job = is_logical_qwen4_pool_job(job)
   glimmer_job = normalize_text(job.get("runtimeName")).lower() == "glimmer"
+  comfyui_job = normalize_text(job.get("runtimeName")).lower() == "comfyui"
   local = local_route_state(job, runtime_registry, host_id)
   affinity_id = normalize_text(job.get("sessionAffinityId"))
   affinity_host = session_affinity_owner(affinity_id)
@@ -5853,9 +5856,11 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
       )
       peer_wait_seconds = (
         _QWEN4_BUSY_PEER_ROUTE_WAIT_SEC
-        if probe_long_owner or ((qwen4_pool_job or glimmer_job) and not local.get("immediate"))
+        if probe_long_owner or ((qwen4_pool_job or glimmer_job or comfyui_job) and not local.get("immediate"))
         else None
       )
+      if comfyui_job and not local.get("immediate"):
+        peer_wait_seconds = _COMFYUI_PEER_ROUTE_WAIT_SEC
       candidate = (
         peer_route_candidate_quick(peer_host_id, peer_url, job)
         if peer_wait_seconds is None
@@ -5935,7 +5940,7 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
       "selectionPolicy": "session-affinity"
     }
 
-  if glimmer_job and route_probe_pending and not local.get("immediate"):
+  if (glimmer_job or comfyui_job) and route_probe_pending and not local.get("immediate"):
     # A peer's capacity is still being refreshed; queueing locally now
     # would strand the job behind a busy slot even if a peer is idle.
     # submit_job retries retryable routes within a bounded budget.

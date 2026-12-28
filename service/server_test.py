@@ -9623,6 +9623,62 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     self.assertTrue(observed_waits and all(
       wait is not None and wait > server._PEER_ROUTE_WAIT_SEC for wait in observed_waits))
 
+  def test_select_route_comfyui_autodiscovers_idle_peer_with_probe_budget(self):
+    observed_waits = []
+
+    def quick(host_id, urls, job, *, wait_seconds=None):
+      observed_waits.append(wait_seconds)
+      return {
+        "hostId": host_id, "url": urls.split("|")[0], "runtimeName": "comfyui",
+        "available": True, "immediate": True, "deviceId": "apple0",
+        "queueDepth": 0, "score": 30, "estimatedLoadSeconds": None
+      }
+
+    job = {
+      "runtimeName": "comfyui", "profileName": "qwen3-asr-timestamps-attn2",
+      "jobSpec": {"kind": "comfyui-hear", "prompt": {
+        "1": {"class_type": "Qwen3ASRLoader", "inputs": {"repo_id": "Qwen/Qwen3-ASR-1.7B"}}
+      }}
+    }
+    local = {
+      "hostId": "mriczo", "runtimeName": "comfyui", "available": True,
+      "immediate": False, "reason": "queued until GPU capacity is available"
+    }
+    with patch.object(server, "configured_peers", return_value={"macstudio": "http://macstudio:18886"}), \
+         patch.object(server, "local_route_state", return_value=local), \
+         patch.object(server, "local_capacity_wait_active", return_value=False), \
+         patch.object(server, "peer_route_candidate_quick", side_effect=quick):
+      route = server.select_route(
+        {"runtimeName": "comfyui", "profileName": "qwen3-asr-timestamps-attn2"},
+        job, {"comfyui": {}}, "mriczo"
+      )
+    self.assertTrue(route["forwarded"])
+    self.assertEqual(route["selected"]["hostId"], "macstudio")
+    self.assertTrue(observed_waits and observed_waits[0] == server._COMFYUI_PEER_ROUTE_WAIT_SEC)
+
+  def test_select_route_comfyui_defers_while_peer_probe_refreshes(self):
+    job = {
+      "runtimeName": "comfyui", "profileName": "qwen3-asr-timestamps-attn2",
+      "jobSpec": {"kind": "comfyui-hear", "prompt": {
+        "1": {"class_type": "Qwen3ASRLoader", "inputs": {"repo_id": "Qwen/Qwen3-ASR-1.7B"}}
+      }}
+    }
+    local = {
+      "hostId": "mriczo", "runtimeName": "comfyui", "available": True,
+      "immediate": False, "reason": "queued until GPU capacity is available"
+    }
+    with patch.object(server, "configured_peers", return_value={"macstudio": "http://macstudio:18886"}), \
+         patch.object(server, "local_route_state", return_value=local), \
+         patch.object(server, "local_capacity_wait_active", return_value=False), \
+         patch.object(server, "peer_route_candidate_quick", return_value=None):
+      route = server.select_route(
+        {"runtimeName": "comfyui", "profileName": "qwen3-asr-timestamps-attn2"},
+        job, {"comfyui": {}}, "mriczo"
+      )
+    self.assertIsNone(route["selected"])
+    self.assertTrue(route.get("retryable"))
+    self.assertEqual(route["selectionPolicy"], "peer-probe-pending")
+
   def test_llm_pool_rehome_target_skips_ollama_and_busy_peers(self):
     job = {
       "remoteJobId": "llm-pool-rehome", "status": "queued", "runtimeName": "glimmer",
