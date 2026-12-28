@@ -1163,6 +1163,11 @@ def job_is_pool_chat_call(job: Dict[str, Any]) -> bool:
   return rewritten
 
 
+def job_latency_rehome_eligible(job: Dict[str, Any]) -> bool:
+  """Queued chat-pool calls and ComfyUI jobs may hand off to an idle peer."""
+  return job_is_pool_chat_call(job) or normalize_text(job.get("runtimeName")).lower() == "comfyui"
+
+
 _ROUTING_TABLE_CACHE: Dict[str, Any] = {"path": None, "mtime": None, "table": None}
 _ROUTING_TABLE_WARNED: set = set()
 
@@ -4772,7 +4777,7 @@ def latency_guideline_eligible_jobs(now: Optional[float] = None) -> List[Dict[st
       # non-GPU gate path; rehoming it to a peer would strand it.
       if bool(job.get("externalOverflowed", False)):
         continue
-      if not job_is_pool_chat_call(job):
+      if not job_latency_rehome_eligible(job):
         continue
       rehome_event = _JOB_REHOME_EVENTS.get(remote_job_id)
       if rehome_event is not None and rehome_event.is_set():
@@ -5043,17 +5048,18 @@ def try_rehome_job(remote_job_id: str, initial: Dict[str, Any]) -> bool:
 
 
 def latency_guideline_preflight_rehome(remote_job_id: str, job: Dict[str, Any]) -> bool:
-  """Try an overdue queued chat-call handoff before its local execution gate.
+  """Try an overdue queued chat-call/ComfyUI handoff before its local execution gate.
 
   Keyed on the originating chat call, not the destination runtime, so a
   chat call that landed on llama.cpp rehomes the same way as one that
-  landed on strata or glimmer.
+  landed on strata or glimmer. ComfyUI jobs use the same handoff so model
+  workflows autodiscover an idle peer that has the required models.
   """
   if (
     normalize_text(job.get("status")).lower() != "queued"
     or bool(job.get("forwarded", False))
     or bool(job.get("externalOverflowed", False))
-    or not job_is_pool_chat_call(job)
+    or not job_latency_rehome_eligible(job)
     or job_queue_wait_seconds(job) <= max_queue_wait_seconds()
   ):
     return False

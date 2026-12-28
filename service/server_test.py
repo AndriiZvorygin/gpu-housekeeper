@@ -9573,9 +9573,11 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
       eligible_ids = {job["remoteJobId"] for job in server.latency_guideline_eligible_jobs(now)}
     self.assertEqual(eligible_ids, {"old-glimmer", "old-llm-pool"})
 
-  def test_latency_guideline_eligibility_keys_on_chat_call_not_runtime(self):
+  def test_latency_guideline_eligibility_keys_on_chat_call_and_comfyui_runtime(self):
     # The same originating chat call can land on different runtimes; rehome
-    # eligibility is keyed on the call kind, not the destination runtime.
+    # eligibility is keyed on the call kind. ComfyUI jobs also hand off to an
+    # idle peer that advertises the workflow models so ASR autodiscovers hosts
+    # instead of queueing behind a busy local GPU.
     now = time.time()
     server._JOBS.update({
       "old-llama-glimmer": {
@@ -9605,7 +9607,7 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     })
     with patch.dict(os.environ, {"GPU_HOUSEKEEPER_MAX_QUEUE_WAIT_SEC": "60"}):
       eligible_ids = {job["remoteJobId"] for job in server.latency_guideline_eligible_jobs(now)}
-    self.assertEqual(eligible_ids, {"old-llama-glimmer", "old-llama-qwen4"})
+    self.assertEqual(eligible_ids, {"old-llama-glimmer", "old-llama-qwen4", "old-comfyui"})
 
   def test_latency_guideline_peer_target_waits_longer_for_glimmer(self):
     observed_waits = []
@@ -10213,6 +10215,40 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
     peer_target.assert_called_once_with(job, wait_for_probe=True)
     self.assertTrue(server._JOBS["startup-stale"]["forwarded"])
     self.assertEqual(server._LATENCY_GUIDELINE_STATS["rehomed"], 1)
+
+  def test_latency_guideline_preflight_rehomes_overdue_comfyui_job(self):
+    job = {
+      "remoteJobId": "comfyui-stale", "status": "queued", "runtimeName": "comfyui",
+      "profileName": "qwen3-asr-timestamps-attn2", "handleId": "comfyui-handle",
+      "submittedEpoch": time.time() - 120,
+      "jobSpec": {"kind": "comfyui-hear", "prompt": {
+        "1": {"class_type": "Qwen3ASRLoader", "inputs": {"repo_id": "Qwen/Qwen3-ASR-1.7B"}}
+      }}
+    }
+    server._JOBS["comfyui-stale"] = job
+    event = threading.Event()
+    server._JOB_REHOME_EVENTS["comfyui-stale"] = event
+    target = {
+      "hostId": "macstudio", "url": "http://macstudio:18886",
+      "runtimeName": "comfyui", "available": True, "immediate": True
+    }
+
+    def fake_forward(_payload, forwarded_job, _route):
+      forwarded_job["status"] = "running"
+      forwarded_job["forwarded"] = True
+      forwarded_job["peerJobId"] = "peer-comfyui-job"
+      server._JOBS[forwarded_job["remoteJobId"]] = forwarded_job
+      return {"accepted": True, "remoteJobId": "peer-comfyui-job"}
+
+    with patch.object(server, "latency_guideline_peer_target", return_value=target) as peer_target, \
+         patch.object(server, "forward_job_to_peer", side_effect=fake_forward), \
+         patch.object(server, "persist_durable_job"):
+      result = server.latency_guideline_preflight_rehome("comfyui-stale", job)
+
+    self.assertTrue(result)
+    peer_target.assert_called_once_with(job, wait_for_probe=True)
+    self.assertTrue(server._JOBS["comfyui-stale"]["forwarded"])
+    self.assertEqual(server._JOBS["comfyui-stale"]["peerJobId"], "peer-comfyui-job")
 
   def test_execute_registered_job_runs_preflight_before_local_gate(self):
     remote_job_id = "preflight-before-gate"
