@@ -36,6 +36,9 @@ services:
       - --cpu-moe
       - --moe-cache
       - auto
+      # Keep the automatic prompt-cache tier in RAM only; never page hot
+      # KV/prompt checkpoints to the container writable layer on SSD.
+      - --no-cache-disk
       - --mmproj
       - /models/qwen4-swift/mmproj-Qwen4-35B-A3B-BF16.gguf
       - --no-mmproj-offload

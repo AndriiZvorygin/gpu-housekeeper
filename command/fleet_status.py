@@ -218,6 +218,9 @@ def normalize_queue(payload, host_id, runtimes):
             "sessionTag": text_or_none(job.get("sessionTag")) or "",
             "poolFamily": text_or_none(job.get("poolFamily")) or "",
             "submittedAt": text_or_none(job.get("submittedAt")) or "",
+            "firstSubmittedAt": (
+                text_or_none(job.get("firstSubmittedAt"))
+                or text_or_none(job.get("submittedAt")) or ""),
             "startedAt": text_or_none(job.get("startedAt")) or "",
             "snapshotRestore": (text_or_none(job["snapshotRestore"].get("outcome")) or ""
                                 if is_record(job.get("snapshotRestore")) else ""),
@@ -330,7 +333,8 @@ def format_local_clock(iso):
 
 
 def job_age_suffix(job, now):
-    stamp = (job["startedAt"] or job["submittedAt"]) if job["status"] == "running" else (job["submittedAt"] or job["startedAt"])
+    first_submitted = job.get("firstSubmittedAt") or job["submittedAt"]
+    stamp = (job["startedAt"] or first_submitted) if job["status"] == "running" else (first_submitted or job["startedAt"])
     if not stamp:
         return ""
     try:
@@ -375,7 +379,8 @@ def render_queue(host, lines, now):
                 and previous["sessionTag"] and job["sessionTag"]):
             hint = " · same session" if previous["sessionTag"] == job["sessionTag"] else " · session change"
         session = f" · session #{job['sessionTag']}" if job["sessionTag"] else ""
-        start = f" · start {format_local_clock(job['submittedAt'])}" if job["submittedAt"] else ""
+        start_stamp = job.get("firstSubmittedAt") or job["submittedAt"]
+        start = f" · start {format_local_clock(start_stamp)}" if start_stamp else ""
         pool = f" · pool {job['poolFamily']}" if job["poolFamily"] else " · direct"
         model = f"{job['runtimeName']} {job['model']}" if job["model"] else job["runtimeName"]
         restore = f" · restore {job['snapshotRestore']}" if job["snapshotRestore"] and job["snapshotRestore"] != "none" else ""

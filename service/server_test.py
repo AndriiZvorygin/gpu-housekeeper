@@ -1,5 +1,6 @@
 import importlib.util
 import base64
+import io
 import json
 import os
 import pathlib
@@ -78,6 +79,20 @@ class HousekeeperServerConfigTests(unittest.TestCase):
       "GPU_HOUSEKEEPER_LLAMACPP_CONTEXT_LENGTH=${GPU_HOUSEKEEPER_LLAMACPP_CONTEXT_LENGTH:-}",
       compose
     )
+
+  def test_compose_keeps_hot_prompt_cache_in_ram_not_ssd(self):
+    service = pathlib.Path(__file__).parents[1] / "service"
+    glimmer_compose = (service / "compose.gpu.yaml").read_text()
+    self.assertIn("--cache-ram", glimmer_compose)
+    self.assertNotIn("--cache-disk", glimmer_compose)
+    self.assertNotIn("--cache-disk-max-size", glimmer_compose)
+    self.assertNotIn("--cache-disk-min-tokens", glimmer_compose)
+    self.assertIn("--no-cache-disk", glimmer_compose)
+    # Betelgeuse keeps explicit slot snapshots for dormant/restart restore,
+    # not hot prompt-cache paging.
+    self.assertIn("--slot-save-path", glimmer_compose)
+    swac_compose = (service / "compose.swac.yaml").read_text()
+    self.assertIn("--no-cache-disk", swac_compose)
 
   def test_server_defaults_to_port_18886_and_allows_explicit_override(self):
     self.assertEqual(server.parse_server_args([]).port, 18886)
@@ -9690,9 +9705,9 @@ class HousekeeperResidenceAndLatencyGuidelineTests(unittest.TestCase):
       self.assertTrue(server._JOBS[remote_job_id].get("externalOverflow"))
       self.assertEqual(set(server._JOB_REHOME_FAILED_TARGETS[remote_job_id]), {"macstudio"})
 
-  def test_external_overflow_queue_wait_defaults_to_thirty_seconds(self):
+  def test_external_overflow_queue_wait_defaults_to_two_minutes(self):
     with patch.dict(os.environ, {"GPU_HOUSEKEEPER_QUEUE_WAIT_EXTERNAL_OVERFLOW_SEC": ""}):
-      self.assertEqual(server.external_overflow_queue_wait_seconds(), 30.0)
+      self.assertEqual(server.external_overflow_queue_wait_seconds(), 120.0)
 
   def test_latency_guideline_preflight_rehomes_overdue_glimmer(self):
     job = {
@@ -11860,6 +11875,7 @@ class HousekeeperGlimmerRuntimeTests(unittest.TestCase):
       server, "parse_runtime_status",
       return_value={"runtimeName": "glimmer", "status": "running"}
     ), patch.object(server, "openai_model_id", return_value=self.GLIMMER_MODEL), \
+         patch.object(server, "cached_launch_config", return_value={}), \
          patch.object(server, "llama_cpp_runtime_properties", return_value={"modalities": {"vision": False}}):
       glimmer = server.list_runtime_statuses(entries)[0]
     self.assertEqual(glimmer["contextLength"], 131072)
@@ -12367,6 +12383,80 @@ class ContextCapacityRoutingTests(unittest.TestCase):
          patch.object(server, "routing_estimate_snapshot", return_value={"loadingEstimates": {}, "loadingObservations": {}, "callEstimates": {}}):
       state = server.local_route_state(job, registry, "swac")
     self.assertTrue(state["available"])
+
+  def test_local_route_state_prefers_container_launch_context_over_stale_default(self):
+    job = {"runtimeName": "llama.cpp", "profileName": "qwen4", "jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "x" * 600000}], "max_tokens": 1024}}}
+    registry = {"llama.cpp": {
+      "runtimeName": "llama.cpp", "containerName": "llamampere-qwen4",
+      "runtimeMode": "llama.cpp-openai", "defaultContextLength": 131072
+    }}
+    with patch.object(server, "cached_launch_config", return_value={"contextLength": 262144}), \
+         patch.object(server, "llama_cpp_runtime_properties") as props, \
+         patch.object(server, "parse_nvidia_smi", return_value={"available": True, "devices": []}), \
+         patch.object(server, "routing_estimate_snapshot", return_value={
+           "loadingEstimates": {}, "loadingObservations": {}, "callEstimates": {} }):
+      state = server.local_route_state(job, registry, "swac")
+    self.assertTrue(state["available"], state)
+    props.assert_not_called()
+
+  def test_local_route_state_container_launch_context_wins_over_larger_default(self):
+    job = {"runtimeName": "llama.cpp", "profileName": "qwen4", "jobSpec": {"payload": {
+      "messages": [{"role": "user", "content": "x" * 600000}], "max_tokens": 1024}}}
+    registry = {"llama.cpp": {
+      "runtimeName": "llama.cpp", "containerName": "llamampere-qwen4",
+      "runtimeMode": "llama.cpp-openai", "defaultContextLength": 262144
+    }}
+    with patch.object(server, "cached_launch_config", return_value={"contextLength": 131072}):
+      state = server.local_route_state(job, registry, "swac")
+    self.assertFalse(state["available"])
+    self.assertIn("131,072", state["reason"])
+
+  def test_llama_context_capacity_reads_launch_then_props_then_default(self):
+    entry = {
+      "runtimeName": "llama.cpp", "containerName": "llamampere-qwen4",
+      "runtimeMode": "llama.cpp-openai", "defaultContextLength": 131072
+    }
+    with patch.object(server, "cached_launch_config", return_value={"contextLength": 262144}), \
+         patch.object(server, "llama_cpp_runtime_properties") as props:
+      self.assertEqual(server.llama_cpp_context_capacity(entry), 262144)
+      props.assert_not_called()
+    with patch.object(server, "cached_launch_config", return_value={}), \
+         patch.object(server, "llama_cpp_runtime_properties",
+                      return_value={"default_generation_settings": {"n_ctx": 196608}}):
+      self.assertEqual(server.llama_cpp_context_capacity(entry), 196608)
+    with patch.object(server, "cached_launch_config", return_value={}), \
+         patch.object(server, "llama_cpp_runtime_properties", return_value={}):
+      self.assertEqual(server.llama_cpp_context_capacity(entry), 131072)
+
+  def test_runtime_status_prefers_container_context_while_stopped_then_props_when_loaded(self):
+    for runtime_name in ("llama.cpp", "glimmer"):
+      entry = {
+        "runtimeName": runtime_name, "containerName": f"{runtime_name}-container",
+        "runtimeMode": "llama.cpp-openai", "defaultContextLength": 131072,
+        "openaiModelId": "owner/model"
+      }
+      with self.subTest(runtime=runtime_name), \
+           patch.object(server, "parse_runtime_status", return_value={
+             "runtimeName": runtime_name, "status": "stopped", "loaded": False,
+             "containerName": f"{runtime_name}-container", "message": "stopped" }), \
+           patch.object(server, "cached_launch_config", return_value={"contextLength": 262144}), \
+           patch.object(server, "llama_cpp_runtime_properties", return_value={}):
+        status = server.list_runtime_statuses({runtime_name: entry})[0]
+      self.assertEqual(status["contextLength"], 262144)
+      self.assertEqual(status["launchConfig"]["contextLength"], 262144)
+      with self.subTest(runtime=runtime_name, phase="loaded"), \
+           patch.object(server, "parse_runtime_status", return_value={
+             "runtimeName": runtime_name, "status": "running", "loaded": True,
+             "containerName": f"{runtime_name}-container", "message": "ready" }), \
+           patch.object(server, "cached_launch_config", return_value={"contextLength": 262144}), \
+           patch.object(server, "llama_cpp_runtime_properties", return_value={
+             "default_generation_settings": {"n_ctx": 196608},
+             "modalities": {"vision": True} }):
+        loaded = server.list_runtime_statuses({runtime_name: entry})[0]
+      self.assertEqual(loaded["contextLength"], 196608)
+      self.assertEqual(loaded["observedContextLength"], 196608)
+      self.assertIs(loaded["visionAvailable"], True)
 
   def test_peer_candidate_rejects_context_too_small(self):
     job = {"runtimeName": "glimmer", "profileName": "glimmer", "jobSpec": {"payload": {
@@ -12931,6 +13021,51 @@ class CommandCodeOverflowTests(unittest.TestCase):
       result = server.execute_commandcode_job(job, {})
       self.assertEqual(result["commandcodeModel"], "free-a")
 
+  def test_failure_failover_uses_effort_model_and_preserves_tools(self):
+    class Resp:
+      def __enter__(self): return self
+      def __exit__(self, *a): return False
+      def read(self):
+        return json.dumps({"choices": [{"message": {"content": "", "tool_calls": [
+          {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+        ]}}]}).encode()
+
+    table = {
+      "commandcodeOverflow": {
+        "models": ["free-a"], "efforts": ["xhigh"],
+        "effortModels": ["deepseek/deepseek-v4.1-flash"], "threshold": 3,
+      },
+    }
+    tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+    bodies = []
+
+    def fake_urlopen(req, timeout=None):
+      bodies.append(json.loads(req.data))
+      return Resp()
+
+    job = {
+      **self.job,
+      "runtimeName": "commandcode",
+      "failureFailoverBackend": "commandcode",
+      "jobSpec": {
+        "kind": "commandcode-chat",
+        "payload": {
+          **self.job["jobSpec"]["payload"],
+          "tools": tools,
+          "tool_choice": "auto",
+        },
+      },
+    }
+    with patch.object(server, "routing_config", return_value=table), \
+         patch.object(server, "urlopen", side_effect=fake_urlopen):
+      result = server.execute_commandcode_job(job, {})
+
+    self.assertEqual(result["commandcodeModel"], "deepseek/deepseek-v4.1-flash")
+    self.assertEqual(result["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "bash")
+    self.assertEqual(bodies[0]["model"], "deepseek/deepseek-v4.1-flash")
+    self.assertEqual(bodies[0]["tools"], tools)
+    self.assertEqual(bodies[0]["tool_choice"], "auto")
+
   def test_executor_requires_key(self):
     with patch.dict(os.environ, {"GPU_HOUSEKEEPER_COMMANDCODE_API_KEY": ""}, clear=False):
       with self.assertRaises(RuntimeError):
@@ -13012,10 +13147,65 @@ class CodexOverflowTests(unittest.TestCase):
     }
     server._JOBS.update(variants)
     ids = {job["remoteJobId"] for job in server.external_overflow_eligible_jobs()}
-    self.assertEqual(ids, {self.job["remoteJobId"]})
+    self.assertEqual(ids, {self.job["remoteJobId"], "low"})
     server._JOBS.pop(self.job["remoteJobId"], None)
     ids = {job["remoteJobId"] for job in server.external_overflow_eligible_jobs()}
-    self.assertEqual(ids, set())
+    self.assertEqual(ids, {"low"})
+
+  def test_llm_low_effort_overflows_to_commandcode_free_tier(self):
+    job = {
+      "remoteJobId": "llm-low-free-1", "status": "queued",
+      "runtimeName": "llama.cpp", "profileName": "qwen4",
+      "llmPoolAlias": "llm", "requestedReasoningEffort": "low",
+      "submittedEpoch": time.time() - 130,
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+        "model": "qwen4", "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "low", "tools": [{"type": "function"}]}},
+    }
+    server._JOBS[job["remoteJobId"]] = {**job, "externalOverflow": True}
+    dispatched = []
+    with patch.object(server, "commandcode_enabled", return_value=True), \
+         patch.object(server, "execute_registered_job",
+                      side_effect=lambda jid, reg: dispatched.append(jid)), \
+         patch.object(server, "persist_durable_job"):
+      taken = server.try_external_overflow_job(job["remoteJobId"], {})
+    self.assertTrue(taken)
+    self.assertEqual(dispatched, [job["remoteJobId"]])
+    stored = server._JOBS[job["remoteJobId"]]
+    self.assertEqual(stored["runtimeName"], "commandcode")
+    self.assertEqual(stored["jobSpec"]["kind"], "commandcode-chat")
+    self.assertNotIn("externalOverflowBackend", stored)
+    self.assertIn("free tier", stored["message"])
+
+  def test_llm_low_effort_peer_forward_does_not_force_effort_model(self):
+    job = {
+      "remoteJobId": "llm-low-peer-free", "status": "queued",
+      "runtimeName": "llama.cpp", "profileName": "qwen4",
+      "llmPoolAlias": "llm", "requestedReasoningEffort": "low",
+      "handleId": "llm-low-peer-handle", "submittedEpoch": time.time() - 130,
+      "externalOverflow": True,
+      "jobSpec": {"kind": "llama.cpp-chat", "payload": {
+        "model": "qwen4", "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "low", "tools": [{"type": "function"}]}},
+    }
+    server._JOBS[job["remoteJobId"]] = job
+    target = {"hostId": "mriczo", "url": "http://mriczo:18886",
+              "deviceId": "commandcode", "runtimeName": "commandcode",
+              "available": True, "immediate": True}
+    captured = {}
+    def fake_forward(_payload, forwarded_job, route):
+      captured.update(forwarded_job)
+      forwarded_job["forwarded"] = True
+      server._JOBS[forwarded_job["remoteJobId"]] = forwarded_job
+      return {"accepted": True}
+    with patch.object(server, "commandcode_enabled", return_value=False), \
+         patch.object(server, "commandcode_overflow_peer_target", return_value=target), \
+         patch.object(server, "forward_job_to_peer", side_effect=fake_forward), \
+         patch.object(server, "persist_durable_job"):
+      taken = server.try_external_overflow_job(job["remoteJobId"], {})
+    self.assertTrue(taken)
+    self.assertEqual(captured["runtimeName"], "commandcode")
+    self.assertNotIn("externalOverflowBackend", captured)
 
   def test_eligibility_reads_glimmer_chat_template_effort(self):
     job = {
@@ -13424,3 +13614,1116 @@ class CodexOverflowTests(unittest.TestCase):
       rejected = server.submit_job({**payload, "handleId": "forwarded-codex-2"}, {}, "macstudio")
     self.assertFalse(rejected["accepted"])
     self.assertIn("no Codex credentials", rejected["error"])
+
+
+class HousekeeperDsmlNormalizationTests(unittest.TestCase):
+  @staticmethod
+  def tools():
+    return [
+      {
+        "type": "function",
+        "function": {
+          "name": "bash",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "description": {"type": "string"},
+              "command": {"type": "string"},
+              "timeout_ms": {"type": "integer"},
+              "wait": {"type": "boolean"},
+            },
+          },
+        },
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "job_output",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "job_id": {"type": "string"},
+              "wait": {"type": "boolean"},
+              "timeout_ms": {"type": "integer"},
+            },
+          },
+        },
+      },
+    ]
+
+  @staticmethod
+  def bash_block(command="echo hi\n echo bye"):
+    return (
+      '<｜DSML｜ calls>\n'
+      '<｜DSML｜ invoke name="bash">\n'
+      '<｜DSML｜ parameter name="description" string="true">Run a check</｜DSML｜ parameter>\n'
+      f'<｜DSML｜ parameter name="command" string="true">{command}</｜DSML｜ parameter>\n'
+      '<｜DSML｜ parameter name="timeout_ms" string="false">180000.0</｜DSML｜ parameter>\n'
+      '<｜DSML｜ parameter name="wait" string="false">true</｜DSML｜ parameter>\n'
+      '</｜DSML｜ invoke>\n'
+      '</｜DSML｜ calls>'
+    )
+
+  @staticmethod
+  def two_call_block():
+    return (
+      '<｜DSML｜ calls>\n'
+      '<｜DSML｜ invoke name="job_output">\n'
+      '<｜DSML｜ parameter name="job_id" string="true">bash-123</｜DSML｜ parameter>\n'
+      '<｜DSML｜ parameter name="wait" string="false">true</｜DSML｜ parameter>\n'
+      '</｜DSML｜ invoke>\n'
+      '<｜DSML｜ invoke name="bash">\n'
+      '<｜DSML｜ parameter name="description" string="true">Follow up</｜DSML｜ parameter>\n'
+      '<｜DSML｜ parameter name="command" string="true">ls</｜DSML｜ parameter>\n'
+      '</｜DSML｜ invoke>\n'
+      '</｜DSML｜ calls>'
+    )
+
+  def test_normalizes_dsml_text_into_typed_bash_tool_call(self):
+    schemas = server.dsml_tool_schemas_from_tools(self.tools())
+    message = {"role": "assistant", "content": self.bash_block()}
+    self.assertTrue(server.normalize_dsml_message(message, schemas))
+    self.assertEqual(message["content"], "")
+    self.assertEqual(len(message["tool_calls"]), 1)
+    call = message["tool_calls"][0]
+    self.assertTrue(call["id"].startswith("call_"))
+    self.assertEqual(call["type"], "function")
+    self.assertEqual(call["function"]["name"], "bash")
+    arguments = json.loads(call["function"]["arguments"])
+    self.assertEqual(arguments, {
+      "description": "Run a check",
+      "command": "echo hi\n echo bye",
+      "timeout_ms": 180000,
+      "wait": True,
+    })
+    self.assertIs(arguments["wait"], True)
+    self.assertIsInstance(arguments["timeout_ms"], int)
+
+  def test_normalizes_dsml_after_prose_and_preserves_prose(self):
+    schemas = server.dsml_tool_schemas_from_tools(self.tools())
+    message = {
+      "role": "assistant",
+      "content": "Both accepted. Waiting\n\n" + self.bash_block(),
+    }
+    self.assertTrue(server.normalize_dsml_message(message, schemas))
+    self.assertEqual(message["content"], "Both accepted. Waiting")
+    self.assertEqual(len(message["tool_calls"]), 1)
+    self.assertNotIn("DSML", json.dumps(message["tool_calls"]))
+
+  def test_normalizes_multiple_invokes_and_keeps_existing_tool_calls(self):
+    schemas = server.dsml_tool_schemas_from_tools(self.tools())
+    existing = {
+      "id": "native-call",
+      "type": "function",
+      "function": {"name": "job_output", "arguments": "{\"job_id\":\"old\"}"},
+    }
+    message = {
+      "role": "assistant",
+      "content": self.two_call_block(),
+      "tool_calls": [existing],
+    }
+    self.assertTrue(server.normalize_dsml_message(message, schemas))
+    self.assertEqual(message["content"], "")
+    self.assertEqual(len(message["tool_calls"]), 3)
+    self.assertEqual(message["tool_calls"][0]["id"], "native-call")
+    restored = [
+      {
+        "name": call["function"]["name"],
+        "arguments": json.loads(call["function"]["arguments"]),
+      }
+      for call in message["tool_calls"][1:]
+    ]
+    self.assertEqual(restored, [
+      {"name": "job_output", "arguments": {"job_id": "bash-123", "wait": True}},
+      {"name": "bash", "arguments": {"description": "Follow up", "command": "ls"}},
+    ])
+
+  def test_unknown_dsml_tool_or_empty_schema_is_left_as_text(self):
+    schemas = server.dsml_tool_schemas_from_tools(self.tools())
+    unknown = (
+      '<｜DSML｜ calls>\n'
+      '<｜DSML｜ invoke name="not_offered">\n'
+      '<｜DSML｜ parameter name="x" string="true">1</｜DSML｜ parameter>\n'
+      '</｜DSML｜ invoke>\n'
+      '</｜DSML｜ calls>'
+    )
+    message = {"role": "assistant", "content": unknown}
+    self.assertFalse(server.normalize_dsml_message(message, schemas))
+    self.assertEqual(message["content"], unknown)
+    self.assertNotIn("tool_calls", message)
+    self.assertFalse(server.normalize_dsml_message({"content": self.bash_block()}, {}))
+
+  def test_final_response_normalization_uses_job_tools(self):
+    job = {
+      "jobSpec": {
+        "kind": "commandcode-chat",
+        "payload": {"tools": self.tools()},
+      }
+    }
+    result = {
+      "id": "chatcmpl-1",
+      "commandcodeModel": "deepseek/deepseek-v4.1-flash",
+      "choices": [{
+        "index": 0,
+        "message": {"role": "assistant", "content": self.bash_block()},
+        "finish_reason": "stop",
+      }],
+    }
+    normalized = server.normalize_chat_result_dsml(result, job)
+    self.assertIs(normalized, result)
+    self.assertEqual(result["commandcodeModel"], "deepseek/deepseek-v4.1-flash")
+    self.assertEqual(result["choices"][0]["message"]["content"], "")
+    self.assertEqual(result["choices"][0]["finish_reason"], "tool_calls")
+    self.assertEqual(result["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "bash")
+
+  def test_streaming_normalizer_streams_prose_and_emits_tool_call(self):
+    schemas = server.dsml_tool_schemas_from_tools(self.tools())
+    def event(delta, finish=None):
+      payload = {
+        "id": "chatcmpl-stream",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "glimmer",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+      }
+      return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+    block = self.bash_block()
+    lines = [
+      event({"reasoning_content": "thinking"}),
+      event({"content": "Both accepted. Waiting\n\n"}),
+      event({"content": "<"}),
+      event({"content": block[1:120]}),
+      event({"content": block[120:]}),
+      event({"content": "", "usage": {"prompt_tokens": 10, "completion_tokens": 2}}),
+      event({}, "stop"),
+      "data: [DONE]\n\n",
+    ]
+    chunks = []
+    result = server.openai_stream_response(
+      io.BytesIO("".join(lines).encode()), chunks.append, "llama.cpp", tool_schemas=schemas
+    )
+    message = result["choices"][0]["message"]
+    self.assertEqual(message["reasoning_content"], "thinking")
+    self.assertEqual(message["content"], "Both accepted. Waiting\n\n")
+    self.assertEqual(len(message["tool_calls"]), 1)
+    arguments = json.loads(message["tool_calls"][0]["function"]["arguments"])
+    self.assertEqual(arguments["command"], "echo hi\n echo bye")
+    self.assertEqual(result["choices"][0]["finish_reason"], "tool_calls")
+    self.assertNotIn("DSML", json.dumps(chunks))
+    streamed_content = "".join(
+      item.get("delta", {}).get("content", "")
+      for chunk in chunks
+      for item in chunk.get("choices", [])
+    )
+    self.assertEqual(streamed_content, message["content"])
+    tool_chunks = [
+      chunk for chunk in chunks
+      if any(item.get("delta", {}).get("tool_calls") for item in chunk.get("choices", []))
+    ]
+    self.assertEqual(len(tool_chunks), 1)
+
+  def test_streaming_normalizer_supports_multiple_tool_calls_and_flush(self):
+    schemas = server.dsml_tool_schemas_from_tools(self.tools())
+    def event(delta, finish=None):
+      return "data: " + json.dumps({
+        "id": "chatcmpl-stream",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "glimmer",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+      }, ensure_ascii=False) + "\n\n"
+    lines = [
+      event({"content": self.two_call_block()}),
+      event({}, "stop"),
+      "data: [DONE]\n\n",
+    ]
+    result = server.openai_stream_response(
+      io.BytesIO("".join(lines).encode()), lambda _chunk: None, "llama.cpp", tool_schemas=schemas
+    )
+    tool_calls = result["choices"][0]["message"]["tool_calls"]
+    self.assertEqual([call["function"]["name"] for call in tool_calls], ["job_output", "bash"])
+
+  def test_streaming_without_dsml_is_preserved(self):
+    schemas = server.dsml_tool_schemas_from_tools(self.tools())
+    def event(delta, finish=None):
+      return "data: " + json.dumps({
+        "id": "chatcmpl-plain",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "glimmer",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+      }, ensure_ascii=False) + "\n\n"
+    lines = [
+      event({"content": "normal answer"}),
+      event({}, "stop"),
+      "data: [DONE]\n\n",
+    ]
+    chunks = []
+    result = server.openai_stream_response(
+      io.BytesIO("".join(lines).encode()), chunks.append, "llama.cpp", tool_schemas=schemas
+    )
+    self.assertEqual(result["choices"][0]["message"]["content"], "normal answer")
+    self.assertEqual(result["choices"][0]["finish_reason"], "stop")
+    self.assertTrue(any(
+      item.get("delta", {}).get("content") == "normal answer"
+      for chunk in chunks for item in chunk.get("choices", [])
+    ))
+
+  def test_llama_cpp_request_normalizes_nonstream_and_stream_responses(self):
+    block = self.bash_block()
+    class Provider(server.BaseHTTPRequestHandler):
+      streaming = False
+
+      def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.send_response(200)
+        if self.streaming:
+          self.send_header("Content-Type", "text/event-stream")
+          self.end_headers()
+          chunks = [
+            {"choices": [{"index": 0, "delta": {"content": "prose\n\n<"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {"content": block[1:90]}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {"content": block[90:]}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+          ]
+          for chunk in chunks:
+            self.wfile.write((
+              "data: " + json.dumps({
+                "id": "chatcmpl-llama",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "glimmer",
+                **chunk,
+              }, ensure_ascii=False) + "\n\n"
+            ).encode())
+          self.wfile.write(b"data: [DONE]\n\n")
+          return
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({
+          "id": "chatcmpl-llama",
+          "object": "chat.completion",
+          "created": 1,
+          "model": "glimmer",
+          "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": block},
+            "finish_reason": "stop",
+          }],
+        }, ensure_ascii=False).encode())
+
+      def log_message(self, _format, *_args):
+        pass
+
+    with server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as provider:
+      thread = threading.Thread(target=provider.serve_forever, daemon=True)
+      thread.start()
+      try:
+        with patch.object(
+          server, "llama_cpp_runtime_url",
+          return_value=f"http://127.0.0.1:{provider.server_port}"
+        ):
+          result = server.request_llama_cpp_json(
+            "/v1/chat/completions",
+            {"model": "glimmer", "messages": [], "tools": self.tools(), "stream": False},
+            runtime_entry={"containerName": "glimmer"},
+          )
+          self.assertEqual(result["choices"][0]["message"]["content"], "")
+          self.assertEqual(result["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "bash")
+          self.assertEqual(result["choices"][0]["finish_reason"], "tool_calls")
+
+          Provider.streaming = True
+          chunks = []
+          previous_on_chunk = getattr(server._JOB_CONTEXT, "on_chunk", None)
+          server._JOB_CONTEXT.on_chunk = chunks.append
+          try:
+            streamed = server.request_llama_cpp_json(
+              "/v1/chat/completions",
+              {"model": "glimmer", "messages": [], "tools": self.tools(), "stream": True},
+              runtime_entry={"containerName": "glimmer"},
+            )
+          finally:
+            server._JOB_CONTEXT.on_chunk = previous_on_chunk
+          self.assertEqual(streamed["choices"][0]["message"]["content"], "prose\n\n")
+          self.assertEqual(streamed["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "bash")
+          self.assertEqual(streamed["choices"][0]["finish_reason"], "tool_calls")
+          self.assertEqual(len(chunks), 3)
+          self.assertFalse(any("DSML" in json.dumps(chunk) for chunk in chunks))
+      finally:
+        provider.shutdown()
+        thread.join(1)
+
+
+class ChatFailureRecoveryTests(unittest.TestCase):
+  def setUp(self):
+    self.jobs = dict(server._JOBS)
+    self.host_id = server.state.HOST_ID
+    server._JOBS.clear()
+    server._JOB_CHUNKS.clear()
+    server._JOB_PROGRESS.clear()
+    server._JOB_STATUS_EVENTS.clear()
+    server._JOB_CANCEL_EVENTS.clear()
+    server._JOB_REHOME_EVENTS.clear()
+    server._RUNNING_JOB_IDS.clear()
+    server._ACTIVE_FORWARDED_JOB_IDS.clear()
+    server._STARTED_JOB_IDS.clear()
+    server.state.HOST_ID = "mriczo"
+
+  def tearDown(self):
+    server._JOBS.clear()
+    server._JOBS.update(self.jobs)
+    server._JOB_CHUNKS.clear()
+    server._JOB_PROGRESS.clear()
+    server._JOB_STATUS_EVENTS.clear()
+    server._JOB_CANCEL_EVENTS.clear()
+    server._JOB_REHOME_EVENTS.clear()
+    server._RUNNING_JOB_IDS.clear()
+    server._ACTIVE_FORWARDED_JOB_IDS.clear()
+    server._STARTED_JOB_IDS.clear()
+    server.state.HOST_ID = self.host_id
+
+  def make_job(self, job_id, **overrides):
+    job = {
+      "remoteJobId": job_id,
+      "handleId": f"handle-{job_id}",
+      "runtimeName": "glimmer",
+      "profileName": "glimmer",
+      "jobSpec": {
+        "kind": "glimmer-chat",
+        "payload": {
+          "model": "glimmer",
+          "messages": [{"role": "user", "content": "hello"}],
+          "max_tokens": 64,
+          "stream": True,
+          "tools": [{"type": "function", "function": {
+            "name": "bash",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}
+          }}],
+        },
+      },
+      "deviceId": "gpu-recovery-test",
+      "status": "queued",
+      "message": "queued",
+      "executionHostId": "mriczo",
+      "forwarded": False,
+      "submittedAt": server.utc_now_iso(),
+      "submittedEpoch": time.time(),
+      "firstSubmittedAt": server.utc_now_iso(),
+      "firstSubmittedEpoch": time.time(),
+      "startedAt": "",
+      "startedEpoch": None,
+      "finishedAt": "",
+      "finishedEpoch": None,
+      "source": {"hostId": "mriczo"},
+      "route": {"forwarded": False},
+    }
+    job.update(overrides)
+    server._JOBS[job_id] = job
+    return job
+
+  def test_incomplete_stream_recovers_by_local_retry(self):
+    job = self.make_job("job-recover-local")
+    calls = []
+
+    def execute(_job, _registry, **callbacks):
+      calls.append(1)
+      if len(calls) == 1:
+        on_chunk = getattr(server._JOB_CONTEXT, "on_chunk", None)
+        if callable(on_chunk):
+          on_chunk({"choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": None}]})
+        raise RuntimeError("incomplete llama.cpp streaming response")
+      return {
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "recovered"},
+                     "finish_reason": "stop"}],
+        "model": "glimmer",
+      }
+
+    with patch.object(server, "execute_job", side_effect=execute), \
+         patch.object(server, "persist_durable_job"), \
+         patch.object(server, "record_queue_transition"), \
+         patch.object(server, "note_glimmer_job_outcome"):
+      server.execute_registered_job(job["remoteJobId"], {})
+
+    self.assertEqual(len(calls), 2)
+    self.assertEqual(server._JOBS[job["remoteJobId"]]["status"], "success")
+    self.assertEqual(server._JOBS[job["remoteJobId"]]["result"]["choices"][0]["message"]["content"], "recovered")
+    recovery = server._JOBS[job["remoteJobId"]]["failureRecovery"]
+    self.assertEqual(recovery["attempts"], 1)
+    self.assertEqual(recovery["localRetries"], 1)
+    self.assertEqual(recovery["lastError"], "incomplete llama.cpp streaming response")
+
+  def test_incomplete_stream_fails_over_to_peer_after_local_retry(self):
+    job = self.make_job("job-recover-peer")
+    calls = []
+    forwarded = []
+
+    def execute(_job, _registry, **callbacks):
+      calls.append(1)
+      raise RuntimeError("incomplete llama.cpp streaming response")
+
+    def fake_forward(payload, forwarded_job, route):
+      forwarded.append((payload, forwarded_job, route))
+      self.assertEqual(route["selectionPolicy"], "failure-failover")
+      recovery = forwarded_job["failureRecovery"]
+      self.assertIn("mriczo", recovery["failedHosts"])
+      forwarded_job["forwarded"] = True
+      forwarded_job["status"] = "running"
+      forwarded_job["peerUrl"] = "http://swac:18886"
+      forwarded_job["peerJobId"] = "job-peer"
+      forwarded_job["executionHostId"] = "swac"
+      server._JOBS[forwarded_job["remoteJobId"]] = forwarded_job
+      return {"accepted": True, "remoteJobId": "job-peer", "executionHostId": "swac"}
+
+    candidate = {"hostId": "swac", "url": "http://swac:18886", "runtimeName": "llama.cpp",
+                 "resolvedModel": "qwen4", "available": True, "immediate": True}
+    with patch.object(server, "execute_job", side_effect=execute), \
+         patch.object(server, "failure_recovery_peer_candidates", return_value=[candidate]), \
+         patch.object(server, "forward_job_to_peer", side_effect=fake_forward), \
+         patch.object(server, "persist_durable_job"), \
+         patch.object(server, "record_queue_transition"), \
+         patch.object(server, "note_glimmer_job_outcome"):
+      server.execute_registered_job(job["remoteJobId"], {})
+
+    self.assertEqual(len(calls), 2)
+    self.assertEqual(len(forwarded), 1)
+    current = server._JOBS[job["remoteJobId"]]
+    self.assertTrue(current["forwarded"])
+    self.assertEqual(current["peerJobId"], "job-peer")
+    self.assertEqual(current["executionHostId"], "swac")
+    self.assertIn("failed over to swac", current["message"])
+
+  def test_failed_chat_job_fails_over_to_commandcode_with_tools(self):
+    job = self.make_job("job-recover-external")
+    calls = []
+    external_calls = []
+
+    def execute(_job, _registry, **callbacks):
+      calls.append(1)
+      raise RuntimeError("incomplete llama.cpp streaming response")
+
+    def external(target_job, _registry, backend, cancel_event=None):
+      external_calls.append((backend, target_job["runtimeName"],
+                             target_job["jobSpec"]["kind"], target_job["failureFailoverBackend"]))
+      self.assertEqual(target_job["jobSpec"]["payload"]["tools"][0]["function"]["name"], "bash")
+      return {
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "external ok"},
+                     "finish_reason": "stop"}],
+        "commandcodeModel": "deepseek/deepseek-v4.1-flash",
+      }
+
+    with patch.object(server, "execute_job", side_effect=execute), \
+         patch.object(server, "forward_failed_chat_job", return_value=False), \
+         patch.object(server, "failure_recovery_external_backends", return_value=["commandcode"]), \
+         patch.object(server, "execute_failure_external_job", side_effect=external), \
+         patch.object(server, "persist_durable_job"), \
+         patch.object(server, "record_queue_transition"), \
+         patch.object(server, "note_glimmer_job_outcome"):
+      server.execute_registered_job(job["remoteJobId"], {})
+
+    self.assertEqual(len(calls), 2)
+    self.assertEqual(external_calls, [("commandcode", "commandcode", "commandcode-chat", "commandcode")])
+    current = server._JOBS[job["remoteJobId"]]
+    self.assertEqual(current["status"], "success")
+    self.assertEqual(current["failureFailoverBackend"], "commandcode")
+    self.assertEqual(current["result"]["choices"][0]["message"]["content"], "external ok")
+
+  def test_exhausted_recovery_marks_job_failed_with_original_error(self):
+    job = self.make_job("job-recover-exhausted")
+    calls = []
+
+    def execute(_job, _registry, **callbacks):
+      calls.append(1)
+      raise RuntimeError("incomplete llama.cpp streaming response")
+
+    with patch.object(server, "execute_job", side_effect=execute), \
+         patch.object(server, "forward_failed_chat_job", return_value=False), \
+         patch.object(server, "failure_recovery_external_backends", return_value=["commandcode"]), \
+         patch.object(server, "execute_failure_external_job",
+                      side_effect=RuntimeError("commandcode 503")), \
+         patch.object(server, "persist_durable_job"), \
+         patch.object(server, "record_queue_transition"), \
+         patch.object(server, "note_glimmer_job_outcome"):
+      server.execute_registered_job(job["remoteJobId"], {})
+
+    current = server._JOBS[job["remoteJobId"]]
+    self.assertEqual(len(calls), 2)
+    self.assertEqual(current["status"], "fail")
+    self.assertIn("incomplete llama.cpp streaming response", current["message"])
+    self.assertIn("failover exhausted (commandcode)", current["message"])
+    self.assertEqual(current["runtimeName"], "glimmer")
+    self.assertEqual(current["profileName"], "glimmer")
+    self.assertEqual(current["jobSpec"]["kind"], "glimmer-chat")
+    self.assertEqual(current["failureRecovery"]["attempts"], 3)
+    self.assertIn("commandcode", current["failureRecovery"]["failedBackends"])
+
+  def test_cancelled_chat_job_is_not_retried_or_failed_over(self):
+    job = self.make_job("job-recover-cancelled")
+    calls = []
+
+    def execute(_job, _registry, **callbacks):
+      calls.append(1)
+      raise server.CancelledJobError("job cancelled during execution")
+
+    with patch.object(server, "execute_job", side_effect=execute), \
+         patch.object(server, "forward_failed_chat_job") as forwarded, \
+         patch.object(server, "execute_failure_external_job") as external, \
+         patch.object(server, "persist_durable_job"), \
+         patch.object(server, "record_queue_transition"), \
+         patch.object(server, "note_glimmer_job_outcome"):
+      server.execute_registered_job(job["remoteJobId"], {})
+
+    self.assertEqual(len(calls), 1)
+    forwarded.assert_not_called()
+    external.assert_not_called()
+    self.assertEqual(server._JOBS[job["remoteJobId"]]["status"], "cancelled")
+
+  def test_forwarded_peer_failure_requeues_origin_job(self):
+    job = self.make_job(
+      "job-forwarded-recover",
+      forwarded=True,
+      status="running",
+      peerUrl="http://swac:18886",
+      peerJobId="job-peer-failed",
+      executionHostId="swac",
+      route={"forwarded": True, "selectionPolicy": "failure-failover"},
+      failureRecovery={
+        "attempts": 2,
+        "localRetries": 1,
+        "failedHosts": ["swac"],
+        "failedBackends": ["commandcode"],
+        "original": {
+          "runtimeName": "glimmer", "profileName": "glimmer",
+          "deviceId": "gpu-recovery-test", "jobSpec": None,
+        },
+      },
+    )
+    server._JOBS[job["remoteJobId"]] = job
+    remote = {
+      "status": "fail",
+      "message": "incomplete llama.cpp streaming response",
+      "error": {"message": "incomplete llama.cpp streaming response"},
+      "failureRecovery": {
+        "attempts": 2,
+        "localRetries": 1,
+        "failedHosts": ["swac"],
+        "failedBackends": ["commandcode"],
+        "lastError": "incomplete llama.cpp streaming response",
+      },
+    }
+    started = []
+    with patch.object(server, "peer_request_json", return_value=remote), \
+         patch.object(server, "peer_is_quarantined", return_value=False), \
+         patch.object(server, "expire_forwarded_job_if_stale", return_value=False), \
+         patch.object(server, "start_registered_job", side_effect=lambda jid, registry: started.append(jid)), \
+         patch.object(server, "persist_durable_job"):
+      server.refresh_forwarded_job(job["remoteJobId"])
+
+    current = server._JOBS[job["remoteJobId"]]
+    self.assertFalse(current["forwarded"])
+    self.assertEqual(current["status"], "queued")
+    self.assertEqual(current["peerJobId"], "")
+    self.assertEqual(current["failureRecovery"]["attempts"], 3)
+    self.assertEqual(started, [job["remoteJobId"]])
+
+  def test_forwarded_peer_failure_at_recovery_limit_finalizes_fail(self):
+    job = self.make_job(
+      "job-forwarded-exhausted",
+      forwarded=True,
+      status="running",
+      peerUrl="http://swac:18886",
+      peerJobId="job-peer-failed",
+      executionHostId="swac",
+      failureRecovery={"attempts": 6, "failedHosts": ["swac"], "failedBackends": []},
+    )
+    remote = {
+      "status": "fail",
+      "message": "incomplete llama.cpp streaming response",
+      "error": {"message": "incomplete llama.cpp streaming response"},
+      "failureRecovery": {"attempts": 6, "failedHosts": ["swac"], "failedBackends": []},
+    }
+    started = []
+    with patch.object(server, "peer_request_json", return_value=remote), \
+         patch.object(server, "peer_is_quarantined", return_value=False), \
+         patch.object(server, "expire_forwarded_job_if_stale", return_value=False), \
+         patch.object(server, "start_registered_job", side_effect=lambda jid, registry: started.append(jid)), \
+         patch.object(server, "persist_durable_job"):
+      server.refresh_forwarded_job(job["remoteJobId"])
+
+    current = server._JOBS[job["remoteJobId"]]
+    self.assertEqual(current["status"], "fail")
+    self.assertEqual(started, [])
+    self.assertIn("incomplete llama.cpp streaming response", current["message"])
+
+  def test_recovering_llm_origin_job_preserves_pool_contract(self):
+    job = self.make_job(
+      "job-forwarded-llm-recover",
+      runtimeName="llm",
+      profileName="llm",
+      forwarded=True,
+      status="running",
+      peerUrl="http://swac:18886",
+      peerJobId="job-peer-failed",
+      executionHostId="swac",
+      poolOrigin="llm",
+      jobSpec={"kind": "llm-chat", "payload": {
+        "model": "llm",
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": [{"type": "function", "function": {"name": "bash"}}],
+      }},
+      route={"forwarded": True, "selectionPolicy": "failure-failover"},
+      failureRecovery={
+        "attempts": 2, "localRetries": 1,
+        "failedHosts": ["swac", "mriczo"], "failedBackends": [],
+        "original": {"runtimeName": "llm", "profileName": "llm", "deviceId": "gpu0",
+                     "jobSpec": None},
+      },
+    )
+    remote = {
+      "status": "fail",
+      "message": "llama.cpp API request failed: server is shutting down",
+      "error": {"message": "llama.cpp API request failed: server is shutting down"},
+      "failureRecovery": {"attempts": 2, "localRetries": 1, "failedHosts": ["swac", "mriczo"]},
+    }
+    started = []
+    with patch.object(server, "peer_request_json", return_value=remote), \
+         patch.object(server, "peer_is_quarantined", return_value=False), \
+         patch.object(server, "expire_forwarded_job_if_stale", return_value=False), \
+         patch.object(server, "start_registered_job", side_effect=lambda jid, registry: started.append(jid)), \
+         patch.object(server, "persist_durable_job"):
+      server.refresh_forwarded_job(job["remoteJobId"])
+
+    current = server._JOBS[job["remoteJobId"]]
+    self.assertEqual(current["status"], "queued")
+    self.assertFalse(current["forwarded"])
+    self.assertEqual(current["runtimeName"], "llm")
+    self.assertEqual(current["profileName"], "llm")
+    self.assertEqual(current["jobSpec"]["kind"], "llm-chat")
+    self.assertEqual(current["jobSpec"]["payload"]["model"], "llm")
+    self.assertEqual(current["poolOrigin"], "llm")
+    self.assertEqual(current["route"], {})
+    self.assertEqual(started, [job["remoteJobId"]])
+
+  def test_recovering_logical_llm_job_executes_local_via_pool_route_without_rewriting_record(self):
+    job = self.make_job(
+      "job-logical-llm-local",
+      runtimeName="llm",
+      profileName="llm",
+      poolOrigin="llm",
+      failureRecovery={"attempts": 1, "localRetries": 1, "failedHosts": ["swac"], "failedBackends": []},
+      jobSpec={"kind": "llm-chat", "payload": {
+        "model": "llm",
+        "messages": [{"role": "user", "content": "hello"}],
+        "reasoning_effort": "high",
+        "tools": [{"type": "function", "function": {"name": "bash"}}],
+      }},
+    )
+    selected = {
+      "hostId": "mriczo", "runtimeName": "glimmer",
+      "resolvedModel": "meta-models/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M",
+      "modelName": "meta-models/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M",
+      "deviceId": "gpu-recovery-test", "available": True, "immediate": True,
+    }
+    seen = []
+
+    def execute(execution_job, _registry, **callbacks):
+      seen.append(execution_job)
+      return {
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                     "finish_reason": "stop"}],
+        "model": "meta-models/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M",
+      }
+
+    with patch.object(server, "select_recovery_pool_execution", return_value=selected), \
+         patch.object(server, "execute_job", side_effect=execute), \
+         patch.object(server, "persist_durable_job"), \
+         patch.object(server, "record_queue_transition"), \
+         patch.object(server, "note_glimmer_job_outcome"):
+      server.execute_registered_job(job["remoteJobId"], {})
+
+    self.assertEqual(len(seen), 1)
+    execution_job = seen[0]
+    self.assertEqual(execution_job["runtimeName"], "glimmer")
+    self.assertEqual(execution_job["jobSpec"]["kind"], "glimmer-chat")
+    self.assertEqual(execution_job["llmPoolAlias"], "llm")
+    self.assertEqual(
+      execution_job["profileName"],
+      "meta-models/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M",
+    )
+    current = server._JOBS[job["remoteJobId"]]
+    self.assertEqual(current["status"], "success")
+    self.assertEqual(current["runtimeName"], "llm")
+    self.assertEqual(current["profileName"], "llm")
+    self.assertEqual(current["jobSpec"]["kind"], "llm-chat")
+    self.assertEqual(current["jobSpec"]["payload"]["model"], "llm")
+
+  def test_recovering_logical_llm_job_forwards_to_peer_without_rewriting_origin_record(self):
+    job = self.make_job(
+      "job-logical-llm-peer",
+      runtimeName="llm",
+      profileName="llm",
+      poolOrigin="llm",
+      failureRecovery={"attempts": 2, "localRetries": 1, "failedHosts": ["swac"], "failedBackends": []},
+      jobSpec={"kind": "llm-chat", "payload": {
+        "model": "llm",
+        "messages": [{"role": "user", "content": "hello"}],
+        "reasoning_effort": "high",
+      }},
+    )
+    selected = {
+      "hostId": "macstudio", "runtimeName": "llama.cpp",
+      "resolvedModel": "ukisai/Swift-Qwen4-35B-A3B-GGUF",
+      "modelName": "ukisai/Swift-Qwen4-35B-A3B-GGUF",
+      "url": "http://macstudio:18886", "deviceId": "apple0",
+      "available": True, "immediate": True,
+    }
+    forwarded = []
+
+    def fake_forward(payload, forwarded_job, route):
+      forwarded.append((payload, forwarded_job, route))
+      forwarded_job["forwarded"] = True
+      forwarded_job["status"] = "running"
+      forwarded_job["peerUrl"] = "http://macstudio:18886"
+      forwarded_job["peerJobId"] = "job-peer-mac"
+      forwarded_job["executionHostId"] = "macstudio"
+      server._JOBS[forwarded_job["remoteJobId"]] = forwarded_job
+      return {"accepted": True, "remoteJobId": "job-peer-mac", "executionHostId": "macstudio"}
+
+    with patch.object(server, "select_recovery_pool_execution", return_value=selected), \
+         patch.object(server, "forward_job_to_peer", side_effect=fake_forward), \
+         patch.object(server, "execute_job") as execute, \
+         patch.object(server, "persist_durable_job"):
+      server.execute_registered_job(job["remoteJobId"], {})
+
+    execute.assert_not_called()
+    self.assertEqual(len(forwarded), 1)
+    self.assertEqual(forwarded[0][2]["selectionPolicy"], "failure-failover")
+    current = server._JOBS[job["remoteJobId"]]
+    self.assertTrue(current["forwarded"])
+    self.assertEqual(current["runtimeName"], "llm")
+    self.assertEqual(current["jobSpec"]["kind"], "llm-chat")
+    self.assertEqual(current["executionHostId"], "macstudio")
+
+  def test_select_recovery_pool_execution_excludes_failed_hosts(self):
+    job = self.make_job(
+      "job-select-pool-recovery",
+      runtimeName="llm", profileName="llm", poolOrigin="llm",
+      failureRecovery={"attempts": 1, "failedHosts": ["swac"], "failedBackends": []},
+      jobSpec={"kind": "llm-chat", "payload": {
+        "model": "llm", "messages": [{"role": "user", "content": "hello"}]}},
+    )
+    candidates = [
+      {"hostId": "swac", "runtimeName": "llama.cpp", "available": True, "immediate": True,
+       "queueDepth": 0, "score": 130, "routePriority": 200},
+      {"hostId": "mriczo", "runtimeName": "glimmer", "available": True, "immediate": True,
+       "queueDepth": 0, "score": 120, "routePriority": 300},
+      {"hostId": "macstudio", "runtimeName": "llama.cpp", "available": True, "immediate": True,
+       "queueDepth": 0, "score": 100, "routePriority": 50},
+    ]
+    with patch.object(server, "llm_pool_route_candidates", return_value=candidates):
+      selected = server.select_recovery_pool_execution(job, {}, "mriczo")
+    self.assertEqual(selected["hostId"], "mriczo")
+
+  def test_overdue_queued_job_forwards_to_commandcode_capable_peer(self):
+    job = self.make_job(
+      "job-peer-overflow",
+      runtimeName="llama.cpp",
+      profileName="qwen4",
+      poolOrigin="llm",
+      llmPoolAlias="llm",
+      status="queued",
+      firstSubmittedAt="2020-01-01T00:00:00Z",
+      firstSubmittedEpoch=1,
+      submittedAt="2020-01-01T00:00:00Z",
+      submittedEpoch=0,
+      externalOverflow=True,
+      jobSpec={"kind": "llama.cpp-chat", "payload": {
+        "model": "qwen4",
+        "messages": [{"role": "user", "content": "hello"}],
+        "reasoning_effort": "xhigh",
+        "tools": [{"type": "function", "function": {"name": "bash"}}],
+      }},
+    )
+    target = {
+      "hostId": "mriczo", "url": "http://mriczo:18886",
+      "deviceId": "commandcode", "runtimeName": "commandcode",
+      "available": True, "immediate": True,
+    }
+    forwarded = []
+
+    def fake_forward(payload, forwarded_job, route):
+      forwarded.append((payload, forwarded_job, route))
+      forwarded_job["forwarded"] = True
+      forwarded_job["status"] = "running"
+      server._JOBS[forwarded_job["remoteJobId"]] = forwarded_job
+      return {"accepted": True, "remoteJobId": forwarded_job["remoteJobId"],
+              "peerHostId": "mriczo"}
+
+    with patch.object(server, "commandcode_enabled", return_value=False), \
+         patch.object(server, "codex_auth_available", return_value=False), \
+         patch.object(server, "commandcode_overflow_peer_target", return_value=target) as pick, \
+         patch.object(server, "forward_job_to_peer", side_effect=fake_forward), \
+         patch.object(server, "persist_durable_job"):
+      taken = server.try_external_overflow_job(job["remoteJobId"], {})
+
+    self.assertTrue(taken)
+    pick.assert_called_once()
+    self.assertEqual(len(forwarded), 1)
+    _payload, forwarded_job, route = forwarded[0]
+    self.assertEqual(forwarded_job["runtimeName"], "commandcode")
+    self.assertEqual(forwarded_job["profileName"], "commandcode")
+    self.assertEqual(forwarded_job["externalOverflowBackend"], "commandcode")
+    self.assertEqual(forwarded_job["jobSpec"]["kind"], "commandcode-chat")
+    self.assertNotEqual(forwarded_job["handleId"], job["handleId"])
+    self.assertTrue(forwarded_job["handleId"].startswith(job["handleId"] + "-overflow-"))
+    self.assertEqual(route["selected"], target)
+    self.assertEqual(route["selectionPolicy"], "commandcode-overflow")
+    stored = server._JOBS[job["remoteJobId"]]
+    self.assertTrue(stored["forwarded"])
+    self.assertNotIn("externalOverflow", stored)
+
+  def test_commandcode_peer_target_uses_peer_snapshot_capability(self):
+    with patch.object(server, "configured_peers", return_value={
+      "swac": "http://swac:18886", "macstudio": "http://macstudio:18886",
+    }), patch.object(server, "peer_is_quarantined", return_value=False), \
+         patch.object(server, "peer_request_json", side_effect=[
+           {"commandcodeOverflow": False},
+           {"commandcodeOverflow": True},
+         ]):
+      target = server.commandcode_overflow_peer_target({})
+    self.assertEqual(target["hostId"], "macstudio")
+    self.assertEqual(target["deviceId"], "commandcode")
+    self.assertEqual(target["runtimeName"], "commandcode")
+
+  def test_submit_accepts_forwarded_commandcode_overflow_only_with_key(self):
+    payload = {
+      "handleId": "forwarded-commandcode-1",
+      "runtimeName": "commandcode",
+      "profileName": "commandcode",
+      "externalOverflowBackend": "commandcode",
+      "jobSpec": {"kind": "commandcode-chat", "payload": {
+        "messages": [{"role": "user", "content": "Explain this"}],
+        "max_tokens": 64,
+        "tools": [{"type": "function", "function": {"name": "bash"}}],
+      }},
+      "routing": {"originHostId": "swac", "forwardDepth": 1, "visitedHosts": ["swac"]},
+    }
+    with patch.object(server, "commandcode_enabled", return_value=True), \
+         patch.object(server, "persist_durable_job"):
+      result = server.submit_job(payload, {}, "mriczo")
+    self.assertTrue(result["accepted"])
+    self.assertFalse(result["forwarded"])
+    self.assertEqual(result["route"]["selectionPolicy"], "commandcode-overflow")
+    stored = server._JOBS[result["remoteJobId"]]
+    self.assertEqual(stored["runtimeName"], "commandcode")
+    self.assertEqual(stored["deviceId"], "commandcode")
+    self.assertEqual(stored["jobSpec"]["kind"], "commandcode-chat")
+    self.assertEqual(stored["externalOverflowBackend"], "commandcode")
+    self.assertTrue(stored["externalOverflowed"])
+    with patch.object(server, "commandcode_enabled", return_value=False), \
+         patch.object(server, "persist_durable_job"):
+      rejected = server.submit_job({**payload, "handleId": "forwarded-commandcode-2"}, {}, "mriczo")
+    self.assertFalse(rejected["accepted"])
+    self.assertIn("no CommandCode credentials", rejected["error"])
+
+  def test_submit_preserves_requested_llm_effort_through_glimmer_rewrite(self):
+    for requested, expected_backend in (("high", "codex"), ("xhigh", "commandcode")):
+      with self.subTest(requested=requested):
+        payload = {
+          "handleId": f"llm-effort-{requested}",
+          "runtimeName": "llm",
+          "profileName": "llm",
+          "jobSpec": {"kind": "llm-chat", "payload": {
+            "model": "llm",
+            "messages": [{"role": "user", "content": "hello"}],
+            "reasoning_effort": requested,
+          }},
+        }
+        selected = {
+          "hostId": "mriczo", "runtimeName": "glimmer",
+          "resolvedModel": "meta-models/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M",
+          "modelName": "meta-models/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M",
+          "deviceId": "gpu0", "available": True, "immediate": True, "score": 120,
+        }
+        with patch.object(server, "select_route", return_value={
+          "selected": selected, "candidates": [selected], "forwarded": False,
+          "selectionPolicy": "llm-least-loaded",
+        }), patch.object(server, "persist_durable_job"), \
+             patch.object(server, "dispatch_paused", return_value=False):
+          result = server.submit_job(payload, {"glimmer": {}}, "mriczo")
+        self.assertTrue(result["accepted"])
+        stored = server._JOBS[result["remoteJobId"]]
+        self.assertEqual(stored["runtimeName"], "glimmer")
+        self.assertEqual(stored["jobSpec"]["kind"], "glimmer-chat")
+        self.assertEqual(stored["jobSpec"]["payload"]["chat_template_kwargs"]["reasoning_effort"], "xhigh")
+        self.assertEqual(stored["requestedReasoningEffort"], requested)
+        self.assertEqual(server.external_overflow_backend_for_job(stored), expected_backend)
+
+  def test_external_failover_prefers_codex_for_original_high_effort(self):
+    high_job = self.make_job(
+      "job-failover-high-effort",
+      poolOrigin="llm",
+      requestedReasoningEffort="high",
+      jobSpec={"kind": "glimmer-chat", "payload": {
+        "model": "meta-models/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M",
+        "messages": [{"role": "user", "content": "hello"}],
+        "chat_template_kwargs": {"reasoning_effort": "xhigh"},
+        "tools": [{"type": "function", "function": {"name": "bash"}}],
+      }},
+    )
+    xhigh_job = self.make_job(
+      "job-failover-xhigh-effort",
+      poolOrigin="llm",
+      requestedReasoningEffort="xhigh",
+      jobSpec={"kind": "glimmer-chat", "payload": {
+        "model": "meta-models/Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M",
+        "messages": [{"role": "user", "content": "hello"}],
+        "chat_template_kwargs": {"reasoning_effort": "xhigh"},
+        "tools": [{"type": "function", "function": {"name": "bash"}}],
+      }},
+    )
+    with patch.object(server, "dispatch_paused", return_value=False), \
+         patch.object(server, "commandcode_enabled", return_value=True), \
+         patch.object(server, "codex_auth_available", return_value=True):
+      self.assertEqual(
+        server.failure_recovery_external_backends(high_job, {})[:2],
+        ["codex-overflow", "commandcode"],
+      )
+      self.assertEqual(
+        server.failure_recovery_external_backends(xhigh_job, {})[:1],
+        ["commandcode"],
+      )
+
+  def test_forward_job_to_peer_rejects_replayed_forwarded_proxy(self):
+    job = self.make_job(
+      "job-cycle-forward",
+      runtimeName="llama.cpp",
+      profileName="model",
+      handleId="handle-cycle-forward",
+      forwarded=False,
+      status="queued",
+    )
+    route = {
+      "selected": {
+        "hostId": "mriczo", "url": "http://mriczo:18886",
+        "deviceId": "gpu0", "available": True, "immediate": True,
+      },
+      "selectionPolicy": "latency-guideline-rehome",
+    }
+    with patch.object(server, "peer_submit_request_json", return_value={
+      "accepted": True, "remoteJobId": "job-existing-proxy",
+      "replayed": True, "forwarded": True,
+    }), patch.object(server, "persist_durable_job"):
+      result = server.forward_job_to_peer({"routing": {}}, job, route)
+    self.assertFalse(result["accepted"])
+    self.assertIn("cycle", result["error"])
+    self.assertFalse(job.get("forwarded"))
+
+  def test_refresh_breaks_execution_side_forwarding_cycle_only(self):
+    mac_job = self.make_job(
+      "job-cycle-mac",
+      runtimeName="llama.cpp",
+      profileName="model",
+      forwarded=True,
+      status="queued",
+      peerUrl="http://mriczo:18886",
+      peerJobId="job-cycle-origin",
+      executionHostId="mriczo",
+      deviceId="gpu0",
+      routing={"originHostId": "mriczo", "visitedHosts": ["mriczo"]},
+      route={"forwarded": True, "executionHostId": "mriczo"},
+    )
+    server._JOBS["job-cycle-mac"] = mac_job
+    started = []
+    with patch.object(server.state, "HOST_ID", "macstudio"), \
+         patch.object(server, "peer_is_quarantined", return_value=False), \
+         patch.object(server, "peer_request_json", return_value={
+           "status": "queued", "runtimeName": "glimmer", "forwarded": True,
+           "executionHostId": "macstudio",
+         }), patch.object(server, "persist_durable_job"), \
+         patch.object(server, "start_registered_job",
+                      side_effect=lambda jid, registry: started.append(jid)):
+      server.refresh_forwarded_job("job-cycle-mac")
+    self.assertFalse(mac_job["forwarded"])
+    self.assertEqual(mac_job["status"], "queued")
+    self.assertEqual(mac_job["peerJobId"], "")
+    self.assertEqual(mac_job["peerUrl"], "")
+    self.assertEqual(mac_job["executionHostId"], "macstudio")
+    self.assertEqual(mac_job["deviceId"], "")
+    self.assertEqual(mac_job["route"], {})
+    self.assertEqual(started, ["job-cycle-mac"])
+
+    origin_job = self.make_job(
+      "job-cycle-origin",
+      runtimeName="glimmer",
+      profileName="model",
+      forwarded=True,
+      status="queued",
+      peerUrl="http://macstudio:18886",
+      peerJobId="job-cycle-mac",
+      executionHostId="macstudio",
+      deviceId="apple0",
+      routing={"originHostId": "mriczo", "visitedHosts": ["mriczo"]},
+      route={"forwarded": True, "executionHostId": "macstudio"},
+    )
+    server._JOBS["job-cycle-origin"] = origin_job
+    started.clear()
+    with patch.object(server.state, "HOST_ID", "mriczo"), \
+         patch.object(server, "peer_is_quarantined", return_value=False), \
+         patch.object(server, "peer_request_json", return_value={
+           "status": "queued", "runtimeName": "llama.cpp", "forwarded": True,
+           "executionHostId": "mriczo",
+         }), patch.object(server, "persist_durable_job"), \
+         patch.object(server, "start_registered_job",
+                      side_effect=lambda jid, registry: started.append(jid)):
+      server.refresh_forwarded_job("job-cycle-origin")
+    self.assertTrue(origin_job["forwarded"])
+    self.assertEqual(started, [])
+
+  def test_failure_peer_candidates_exclude_visited_and_source_hosts(self):
+    job = self.make_job(
+      "job-peer-candidates",
+      runtimeName="llama.cpp",
+      profileName="qwen4",
+      poolOrigin="llm",
+      llmPoolAlias="llm",
+      routing={"originHostId": "mriczo", "forwardDepth": 1, "visitedHosts": ["mriczo"]},
+      source={"hostId": "mriczo"},
+      jobSpec={"kind": "llama.cpp-chat", "payload": {
+        "model": "qwen4", "messages": [{"role": "user", "content": "hello"}]}},
+    )
+    candidates = [
+      {"hostId": "mriczo", "runtimeName": "glimmer", "available": True, "immediate": True, "queueDepth": 0, "score": 130},
+      {"hostId": "macstudio", "runtimeName": "llama.cpp", "available": True, "immediate": True, "queueDepth": 0, "score": 100},
+    ]
+    with patch.object(server, "llm_pool_route_candidates", return_value=candidates):
+      peers = server.failure_recovery_peer_candidates(job, {"glimmer": {}, "llama.cpp": {}}, "swac", ["swac"])
+    self.assertEqual([item["hostId"] for item in peers], ["macstudio"])
+
+  def test_recovering_job_still_follows_latency_rehome_without_failed_hosts(self):
+    job = self.make_job(
+      "job-recovering-latency",
+      runtimeName="glimmer",
+      submittedAt="2020-01-01T00:00:00Z",
+      firstSubmittedAt="2020-01-01T00:00:00Z",
+      submittedEpoch=0,
+      firstSubmittedEpoch=1,
+      failureRecovery={"attempts": 1, "failedHosts": ["swac"]},
+    )
+    job["firstSubmittedEpoch"] = 1
+    self.assertEqual(
+      [item["remoteJobId"] for item in server.latency_guideline_eligible_jobs()],
+      [job["remoteJobId"]],
+    )
+    calls = []
+
+    def candidate(peer_host_id, _peer_urls, _job, *, wait_seconds=None):
+      calls.append(peer_host_id)
+      return {"hostId": peer_host_id, "url": f"http://{peer_host_id}:18886",
+              "available": True, "immediate": True, "queueDepth": 0, "score": 50}
+
+    with patch.object(server, "configured_peers", return_value={
+      "swac": "http://swac:18886", "macstudio": "http://macstudio:18886",
+    }), patch.object(server, "peer_route_candidate_quick", side_effect=candidate):
+      target = server.latency_guideline_peer_target(job)
+    self.assertEqual(target["hostId"], "macstudio")
+    self.assertNotIn("swac", calls)

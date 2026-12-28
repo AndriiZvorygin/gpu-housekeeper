@@ -124,6 +124,20 @@ class RenderTests(unittest.TestCase):
         line = fleet_status.fleet_totals_line([host])
         self.assertEqual(line, "Fleet totals · queued: 0 · running: 0 · 1 host unavailable")
 
+    def test_queued_age_uses_first_submission_across_forwarding_hops(self):
+        now = fleet_status.datetime.fromisoformat("2026-12-26T12:01:30+00:00")
+        job = {
+            "status": "queued",
+            "submittedAt": "2026-12-26T12:00:30Z",
+            "firstSubmittedAt": "2026-12-26T12:00:00Z",
+            "startedAt": "",
+        }
+        self.assertEqual(fleet_status.job_age_suffix(job, now), " 1m30s")
+        payload = dict(QUEUE)
+        payload["jobs"] = [{**QUEUE["jobs"][0], **job}]
+        queue = fleet_status.normalize_queue(payload, "mriczo", SNAPSHOT["runtimes"])
+        self.assertEqual(queue["jobs"][0]["firstSubmittedAt"], "2026-12-26T12:00:00Z")
+
 
 class LoadHostsTests(unittest.TestCase):
     def test_flags_take_precedence(self):

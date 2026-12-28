@@ -23,6 +23,9 @@ services:
       - "262144"
       - --kv-tier
       - auto
+      # Keep prompt-cache tiers in RAM only; do not page hot KV/prompt
+      # checkpoints to the host SSD during normal operation.
+      - --no-cache-disk
       - --n-gpu-layers
       - all
       - --parallel
@@ -95,12 +98,6 @@ services:
       - "524288"
       - --cache-ram
       - "16384"
-      - --cache-disk
-      - /data/prompt-cache
-      - --cache-disk-max-size
-      - "32768"
-      - --cache-disk-min-tokens
-      - "8192"
       - --cache-type-k
       - q8_0
       - --cache-type-v

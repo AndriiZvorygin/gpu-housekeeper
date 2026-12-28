@@ -2174,6 +2174,7 @@ def minimal_jobs() -> List[Dict[str, Any]]:
       "deviceId": job.get("deviceId") or "",
       "status": job.get("status"),
       "submittedAt": job.get("submittedAt") or "",
+      "firstSubmittedAt": job.get("firstSubmittedAt") or job.get("submittedAt") or "",
       "startedAt": job.get("startedAt") or "",
       "executionHostId": job.get("executionHostId") or "",
       "sessionTag": normalize_session_display_tag(job.get("sessionDisplayTag")) or session_display_tag(job.get("sessionAffinityId")),
@@ -3476,11 +3477,10 @@ def local_route_state(job: Dict[str, Any], runtime_registry: Dict[str, Dict[str,
   runtime_entry = runtime_registry[runtime_name]
   if runtime_name in {"glimmer", "llama.cpp", "strata", "qwen4_fast"}:
     capacity = max(0, int(runtime_entry.get("defaultContextLength") or 0)) if isinstance(runtime_entry, dict) else 0
-    if not capacity and runtime_name in {"llama.cpp", "glimmer"}:
-      try:
-        capacity = max(0, int(llama_cpp_context_from_properties(llama_cpp_runtime_properties(runtime_entry)) or 0))
-      except Exception:
-        capacity = 0
+    if runtime_name in {"llama.cpp", "glimmer"}:
+      # The container's launched -c value is authoritative, including while
+      # the server is stopped or loading and /props is unavailable.
+      capacity = llama_cpp_context_capacity(runtime_entry) or capacity
     block = context_capacity_block(estimated_prompt_tokens(job), capacity)
     if block:
       return {
@@ -4818,6 +4818,11 @@ def latency_guideline_peer_target(
   because a Strata warmup only takes about 30 seconds. Pre-execution checks can
   wait for the first peer probe so an overdue job does not start locally first."""
   max_wait = max_queue_wait_seconds()
+  recovery_failed_hosts = {
+    normalize_text(item).lower()
+    for item in ((job.get("failureRecovery") or {}).get("failedHosts") or [])
+    if normalize_text(item)
+  } if isinstance(job.get("failureRecovery"), dict) else set()
   if is_logical_llm_pool_job(job):
     # An llm-pool call's origin intention is capability-aware routing
     # across chat runtimes; the rewritten runtimeName is irrelevant.
@@ -4847,6 +4852,8 @@ def latency_guideline_peer_target(
       # forwarded the job to a peer that then rejected it as a pool job.
       if llm_pool_tier(candidate) >= 2:
         continue
+      if host_id in recovery_failed_hosts:
+        continue
       if float(failed_targets.get(host_id) or 0.0) > now:
         continue
       immediate = bool(candidate.get("immediate"))
@@ -4874,6 +4881,8 @@ def latency_guideline_peer_target(
   best_rank: Optional[tuple] = None
   eligible_candidates: List[Dict[str, Any]] = []
   for peer_host_id, peer_urls in configured_peers().items():
+    if normalize_text(peer_host_id).lower() in recovery_failed_hosts:
+      continue
     if not rehome_allowed(job, peer_host_id):
       continue
     try:
@@ -5059,7 +5068,7 @@ def latency_guideline_preflight_rehome(remote_job_id: str, job: Dict[str, Any]) 
 
 
 # External overflow sweeper: llm-pool chat jobs at an overflow effort that
-# stay queued past the guideline (default 30s, same as peer rehome) go to a remote backend
+# stay queued past the external guideline (default 120s from first arrival) go to a remote backend
 # instead of waiting for a GPU (default: high -> Codex, xhigh ->
 # CommandCode DeepSeek). The sweep flags the job and sets its rehome
 # event; the worker's RehomeRequestedError handler rewrites it to the
@@ -5097,16 +5106,29 @@ def external_overflow_backend_for_job(job: Dict[str, Any]) -> Optional[str]:
   Pool origin is immutable (``poolOrigin``/job_pool_family), never
   inferred from the destination runtime or overwritten by a rewrite.
   llm-pool jobs follow the effort partition (high -> Codex Luna xhigh,
-  xhigh -> CommandCode DeepSeek high). Glimmer-pool jobs (including
-  glimmer-direct requests with no explicit effort) overflow to
-  CommandCode DeepSeek. Other pools keep the effort partition.
+  xhigh -> CommandCode DeepSeek high, low -> CommandCode free tier).
+  Glimmer-pool jobs (including glimmer-direct requests with no explicit
+  effort) overflow to CommandCode DeepSeek. Other pools keep the effort
+  partition.
   """
   if job_pool_family(job) == "glimmer":
+    return "commandcode"
+  if job_reasoning_effort(job) == "low":
     return "commandcode"
   return external_overflow_backend(job_reasoning_effort(job))
 
 
+def external_overflow_uses_effort_models(job: Dict[str, Any]) -> bool:
+  """Whether a CommandCode overflow should use its effort models (DeepSeek)."""
+  if job_pool_family(job) == "glimmer":
+    return True
+  return job_reasoning_effort(job) != "low"
+
+
 def job_reasoning_effort(job: Dict[str, Any]) -> str:
+  requested_effort = normalize_text(job.get("requestedReasoningEffort")).lower()
+  if requested_effort:
+    return requested_effort
   spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
   payload = spec.get("payload") if isinstance(spec.get("payload"), dict) else {}
   effort = payload.get("reasoning_effort") or payload.get("reasoningEffort")
@@ -5217,33 +5239,35 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
     if event is not None:
       event.clear()
     backend = external_overflow_backend_for_job(current)
-    local_commandcode = backend == "commandcode"
+    use_effort_models = external_overflow_uses_effort_models(current)
+    local_commandcode = backend == "commandcode" and commandcode_enabled()
     if local_commandcode:
-      if not commandcode_enabled():
-        print(
-          f"[gpu-housekeeper] CommandCode overflow not configured on this host "
-          f"for queued job {remote_job_id}; leaving it queued", flush=True
-        )
-        return False
       current["externalOverflowed"] = True
-      current["externalOverflowBackend"] = "commandcode"
+      if use_effort_models:
+        current["externalOverflowBackend"] = "commandcode"
+      else:
+        current.pop("externalOverflowBackend", None)
       current["runtimeName"] = "commandcode"
       current["deviceId"] = "commandcode"
       spec = current.get("jobSpec") if isinstance(current.get("jobSpec"), dict) else {}
       current["jobSpec"] = {**spec, "kind": "commandcode-chat"}
       effort_models = commandcode_config()["effortModels"]
-      current["message"] = (
-        f"overflowed to CommandCode ({effort_models[0] if effort_models else 'commandcode'}) "
-        f"after exceeding the {external_overflow_queue_wait_seconds():.0f}s queue-wait guideline"
-      )
+      if use_effort_models:
+        current["message"] = (
+          f"overflowed to CommandCode ({effort_models[0] if effort_models else 'commandcode'}) "
+          f"after exceeding the {external_overflow_queue_wait_seconds():.0f}s queue-wait guideline"
+        )
+      else:
+        current["message"] = (
+          f"overflowed to CommandCode free tier after exceeding the "
+          f"{external_overflow_queue_wait_seconds():.0f}s queue-wait guideline"
+        )
       try:
         persist_durable_job(current)
       except Exception as persist_error:
         print(f"[gpu-housekeeper] could not persist overflowed job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
       job = dict(current)
-    local_auth = False
-    if not local_commandcode:
-      local_auth = codex_auth_available()
+    local_auth = backend == "codex" and codex_auth_available()
     codex_config = codex_overflow_config()
     if local_auth:
       current["externalOverflowed"] = True
@@ -5274,36 +5298,74 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
     )
     execute_registered_job(remote_job_id, runtime_registry)
     return True
-  target = codex_overflow_peer_target(job)
-  if not target:
-    print(f"[gpu-housekeeper] no Codex-capable peer available for overflow job {remote_job_id}", flush=True)
+  if backend is None:
     return False
-  forwarded_job = {
-    **job,
-    "runtimeName": "codex-overflow",
-    "deviceId": "codex-overflow",
-    "profileName": codex_overflow_config()["model"],
-    "jobSpec": {
-      **(job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}),
-      "kind": "codex-overflow-chat",
-    },
-  }
+  target: Dict[str, Any] = {}
+  target_backend = ""
+  job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  job_payload = job_spec.get("payload") if isinstance(job_spec.get("payload"), dict) else {}
+  has_tools = isinstance(job_payload.get("tools"), list) and bool(job_payload.get("tools"))
+  if backend == "commandcode":
+    target = commandcode_overflow_peer_target(job)
+    target_backend = "commandcode"
+    if not target and not has_tools:
+      target = codex_overflow_peer_target(job)
+      target_backend = "codex-overflow"
+  else:
+    target = codex_overflow_peer_target(job)
+    target_backend = "codex-overflow"
+    if not target:
+      target = commandcode_overflow_peer_target(job)
+      target_backend = "commandcode"
+  if not target:
+    print(
+      f"[gpu-housekeeper] no external-provider-capable peer available for overflow job {remote_job_id}",
+      flush=True
+    )
+    return False
+  unique_handle = f"{normalize_text(job.get('handleId'))}-overflow-{uuid.uuid4().hex[:12]}"
+  if target_backend == "commandcode":
+    forwarded_job = {
+      **job,
+      "handleId": unique_handle,
+      "runtimeName": "commandcode",
+      "deviceId": "commandcode",
+      "profileName": "commandcode",
+      "jobSpec": {**job_spec, "kind": "commandcode-chat"},
+    }
+    if use_effort_models:
+      forwarded_job["externalOverflowBackend"] = "commandcode"
+    else:
+      forwarded_job.pop("externalOverflowBackend", None)
+    overflow_label = "CommandCode"
+  else:
+    forwarded_job = {
+      **job,
+      "handleId": unique_handle,
+      "runtimeName": "codex-overflow",
+      "deviceId": "codex-overflow",
+      "profileName": codex_overflow_config()["model"],
+      "jobSpec": {**job_spec, "kind": "codex-overflow-chat"},
+    }
+    overflow_label = "Codex"
   try:
+    selection_policy = (
+      "codex-overflow" if target_backend == "codex-overflow" else "commandcode-overflow"
+    )
     result = forward_job_to_peer(
       {"routing": job.get("routing") or {}},
       forwarded_job,
-      {"selected": target, "candidates": [target], "selectionPolicy": "codex-overflow"},
+      {"selected": target, "candidates": [target], "selectionPolicy": selection_policy},
     )
   except Exception as err:
-    result = {"accepted": False, "error": normalize_text(err) or "codex overflow forward failed"}
+    result = {"accepted": False, "error": normalize_text(err) or f"{overflow_label} overflow forward failed"}
   if result.get("accepted"):
     with _LOCK:
       tracked = _JOBS.get(remote_job_id)
       if tracked is not None:
         tracked.pop("externalOverflow", None)
         tracked["message"] = (
-          f"overflowed to Codex ({codex_config['model']} {codex_config['effort']}) "
-          f"via {normalize_text(target.get('hostId'))} "
+          f"overflowed to {overflow_label} via {normalize_text(target.get('hostId'))} "
           f"after exceeding the {external_overflow_queue_wait_seconds():.0f}s queue-wait guideline"
         )
         try:
@@ -5311,13 +5373,13 @@ def try_external_overflow_job(remote_job_id: str, runtime_registry: Dict[str, Di
         except Exception as persist_error:
           print(f"[gpu-housekeeper] could not persist forwarded overflow job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
     print(
-      f"[gpu-housekeeper] overflowed queued job {remote_job_id} to Codex "
-      f"{codex_config['model']} {codex_config['effort']} "
+      f"[gpu-housekeeper] overflowed queued job {remote_job_id} to {overflow_label} "
       f"via {normalize_text(target.get('hostId'))} (external overflow)", flush=True
     )
     return True
   print(
-    f"[gpu-housekeeper] Codex overflow forward failed for {remote_job_id}: {normalize_text(result.get('error'))}",
+    f"[gpu-housekeeper] {overflow_label} overflow forward failed for {remote_job_id}: "
+    f"{normalize_text(result.get('error'))}",
     flush=True,
   )
   return False
@@ -5343,6 +5405,30 @@ def codex_overflow_peer_target(job: Dict[str, Any]) -> Dict[str, Any]:
         "hostId": peer_host_id,
         "url": endpoints[0],
         "deviceId": "codex-overflow",
+        "available": True,
+        "immediate": True,
+      }
+  return {}
+
+
+def commandcode_overflow_peer_target(job: Dict[str, Any]) -> Dict[str, Any]:
+  """First peer advertising CommandCode external-overflow capacity."""
+  for peer_host_id, peer_urls in configured_peers().items():
+    if peer_is_quarantined(peer_host_id):
+      continue
+    endpoints = [normalize_text(item) for item in peer_urls.split("|") if normalize_text(item)]
+    if not endpoints:
+      continue
+    try:
+      snapshot = peer_request_json(endpoints[0], "/snapshot", timeout_ms=peer_timeout_ms())
+    except Exception:
+      continue
+    if snapshot.get("commandcodeOverflow"):
+      return {
+        "hostId": peer_host_id,
+        "url": endpoints[0],
+        "deviceId": "commandcode",
+        "runtimeName": "commandcode",
         "available": True,
         "immediate": True,
       }
@@ -6082,6 +6168,7 @@ def make_snapshot(host_id: str) -> Dict[str, Any]:
     "routeThroughputPrior": throughput_prior,
     "routingTable": routing_config(),
     "codexOverflow": codex_auth_available(),
+    "commandcodeOverflow": commandcode_enabled(),
     "accelerator": {
       "memoryBackend": telemetry.get("backend") or accelerator_memory_backend(),
       "memoryModel": (telemetry.get("devices") or [{}])[0].get("memoryModel", "dedicated")
@@ -6148,7 +6235,9 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
   if not peer_url:
     return {"accepted": False, "error": "selected peer has no URL"}
   selected_device = normalize_text(selected.get("deviceId")) or execution_device_id(job)
-  llm_pool_job = is_logical_llm_pool_job(job)
+  job_runtime = normalize_text(job.get("runtimeName")).lower()
+  external_runtime = job_runtime in {"commandcode", "codex-overflow"}
+  llm_pool_job = is_logical_llm_pool_job(job) and not external_runtime
   routing_model_name = normalize_text(job.get("modelRoutingName") or job.get("modelAlias"))
   visited = route_visited_hosts(payload)
   origin = normalize_text((payload.get("routing") or {}).get("originHostId")) if isinstance(payload.get("routing"), dict) else ""
@@ -6218,15 +6307,30 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
     # measure total queue time across hops, not time on the peer alone.
     "firstSubmittedAt": normalize_text(job.get("firstSubmittedAt")) or normalize_text(job.get("submittedAt")),
     "firstSubmittedEpoch": _coerce_epoch(job.get("firstSubmittedEpoch")) or _coerce_epoch(job.get("submittedEpoch")),
+    # Preserve bounded failure-recovery history so a peer cannot bounce a
+    # failed chat job back and forth forever.
+    **({"failureRecovery": copy.deepcopy(job.get("failureRecovery"))}
+       if isinstance(job.get("failureRecovery"), dict) else {}),
+    **({"externalOverflowBackend": normalize_text(job.get("externalOverflowBackend"))}
+       if normalize_text(job.get("externalOverflowBackend")) else {}),
+    **({"failureFailoverBackend": normalize_text(job.get("failureFailoverBackend"))}
+       if normalize_text(job.get("failureFailoverBackend")) else {}),
+    **({"requestedReasoningEffort": normalize_text(job.get("requestedReasoningEffort"))}
+       if normalize_text(job.get("requestedReasoningEffort")) else {}),
     "source": job.get("source") or {"hostId": "unknown"},
     **({"targetHostId": normalize_text(payload.get("targetHostId")).lower()} if normalize_text(payload.get("targetHostId")) else {}),
     "routing": {
       "originHostId": origin,
       "forwardDepth": route_forward_depth(payload) + 1,
       "visitedHosts": list(dict.fromkeys([*visited, normalize_text(state.HOST_ID)])),
-      # A latency-guideline rehome is a deliberate rescue move: the peer
-      # must accept it even when it returns to a visited host.
-      **({"rehome": True} if normalize_text(route.get("selectionPolicy")) == "latency-guideline-rehome" else {})
+      # Rehome and failure failover are deliberate rescue moves: the peer
+      # must accept them even when they return to a visited host.
+      **({"rehome": True}
+         if normalize_text(route.get("selectionPolicy")) in {
+           "latency-guideline-rehome", "failure-failover",
+           "codex-overflow", "commandcode-overflow"
+         }
+         else {})
     }
   }
   upload_stream = payload.get("_pyac_upload_stream")
@@ -6259,9 +6363,19 @@ def forward_job_to_peer(payload: Dict[str, Any], job: Dict[str, Any], route: Dic
       "error": peer_result.get("error") or "peer rejected forwarded job",
       "peerHostId": selected.get("hostId")
     }
+  if peer_result.get("replayed") and peer_result.get("forwarded"):
+    return {
+      "accepted": False,
+      "error": "peer returned an existing forwarded proxy; refusing forwarding cycle",
+      "peerHostId": selected.get("hostId")
+    }
   job["status"] = "running"
   job["message"] = f"forwarded to {selected.get('hostId')}"
   job["forwarded"] = True
+  # Remember the origin's own runtime placement so failure recovery can
+  # re-dispatch locally without inheriting the peer's model/device pin.
+  job.setdefault("preForwardResolvedModel", job.get("resolvedModel") or "")
+  job.setdefault("preForwardDeviceId", job.get("deviceId") or "")
   job["peerUrl"] = peer_url
   job["peerJobId"] = peer_job_id
   job["executionHostId"] = normalize_text(selected.get("hostId"))
@@ -6728,6 +6842,14 @@ def submit_job(
     # is already rewritten to the destination runtime, so this is the
     # only signal that the call originated as an `llm` pool request.
     **({"llmPoolAlias": "llm"} if normalize_text(payload.get("llmPoolAlias")).lower() == "llm" else {}),
+    **({"failureRecovery": payload.get("failureRecovery")}
+       if isinstance(payload.get("failureRecovery"), dict) else {}),
+    **({"externalOverflowBackend": normalize_text(payload.get("externalOverflowBackend"))}
+       if normalize_text(payload.get("externalOverflowBackend")) else {}),
+    **({"failureFailoverBackend": normalize_text(payload.get("failureFailoverBackend"))}
+       if normalize_text(payload.get("failureFailoverBackend")) else {}),
+    **({"requestedReasoningEffort": normalize_text(payload.get("requestedReasoningEffort"))}
+       if normalize_text(payload.get("requestedReasoningEffort")) else {}),
     "priority": priority,
     "jobSpec": job_spec,
     "sessionAffinityId": affinity_id,
@@ -6773,6 +6895,10 @@ def submit_job(
   if pool_origin:
     # Immutable admission-time pool identity; all later rewrites copy it.
     job["poolOrigin"] = pool_origin
+  if not normalize_text(job.get("requestedReasoningEffort")):
+    requested_effort = job_reasoning_effort(job)
+    if requested_effort:
+      job["requestedReasoningEffort"] = requested_effort
 
   # Preserve the inbound path separately from the mutable placement report.
   if isinstance(payload.get("routing"), dict):
@@ -6830,6 +6956,29 @@ def submit_job(
         "candidates": [], "forwarded": False,
         "selectionPolicy": "codex-overflow",
         "reason": "forwarded to the Codex-credential host for external overflow"
+      }
+    elif runtime_name == "commandcode":
+      # A forwarded CommandCode overflow job: only a host holding the API key
+      # may accept it, and it runs locally on the non-GPU external gate.
+      if not commandcode_enabled():
+        return {
+          "accepted": False,
+          "error": "this host has no CommandCode credentials for external overflow"
+        }
+      job["deviceId"] = "commandcode"
+      job["externalOverflowed"] = True
+      if external_overflow_uses_effort_models(job):
+        job["externalOverflowBackend"] = "commandcode"
+      else:
+        job.pop("externalOverflowBackend", None)
+      if isinstance(job.get("jobSpec"), dict):
+        job["jobSpec"] = {**job["jobSpec"], "kind": "commandcode-chat"}
+      route = {
+        "selected": {"hostId": selected_host, "deviceId": "commandcode",
+                     "available": True, "immediate": True, "routePriority": 0},
+        "candidates": [], "forwarded": False,
+        "selectionPolicy": "commandcode-overflow",
+        "reason": "forwarded to the CommandCode-capable host for external overflow"
       }
     elif dispatch_paused() and target_host_id in {"", selected_host}:
       if llm_pool_job:
@@ -7230,6 +7379,100 @@ def expire_forwarded_job_if_stale(remote_job_id: str) -> bool:
   return True
 
 
+def reset_forwarded_job_for_failure_recovery_locked(
+  current: Dict[str, Any],
+  peer_host_id: str,
+  reason: str,
+  remote_recovery: Any = None,
+) -> bool:
+  """Turn a failed forwarded chat proxy back into a local queued job.
+
+  Caller holds _LOCK. Returns False when the job is not recoverable or the
+  bounded recovery budget is exhausted, so the caller finalizes it as failed.
+  """
+  if not failure_recovery_eligible(current):
+    return False
+  recovery = current.get("failureRecovery")
+  if not isinstance(recovery, dict):
+    recovery = {}
+    current["failureRecovery"] = recovery
+  failure_recovery_remember_original(current, recovery)
+  if isinstance(remote_recovery, dict):
+    for key in ("failedHosts", "failedBackends"):
+      remote_values = remote_recovery.get(key)
+      if not isinstance(remote_values, list):
+        continue
+      local_values = recovery.setdefault(key, [])
+      for value in remote_values:
+        normalized = normalize_text(value).lower()
+        if normalized and normalized not in local_values:
+          local_values.append(normalized)
+    try:
+      remote_attempts = int(remote_recovery.get("attempts") or 0)
+    except (TypeError, ValueError):
+      remote_attempts = 0
+    if remote_attempts > int(recovery.get("attempts") or 0):
+      recovery["attempts"] = remote_attempts
+    try:
+      remote_local_retries = int(remote_recovery.get("localRetries") or 0)
+    except (TypeError, ValueError):
+      remote_local_retries = 0
+    recovery["localRetries"] = max(
+      int(recovery.get("localRetries") or 0),
+      max(0, remote_local_retries)
+    )
+  attempts = int(recovery.get("attempts") or 0) + 1
+  if attempts > FAILURE_RECOVERY_MAX_ATTEMPTS:
+    return False
+  recovery["attempts"] = attempts
+  recovery["lastError"] = normalize_text(reason) or "forwarded job failed"
+  failed_hosts = recovery.setdefault("failedHosts", [])
+  failed_host = normalize_text(peer_host_id).lower()
+  if failed_host and failed_host not in failed_hosts:
+    failed_hosts.append(failed_host)
+  # The origin is reclaiming the job; it may route to its own runtime again.
+  # Peer-side failover still excludes the origin via routing.visitedHosts.
+  local_host = normalize_text(state.HOST_ID).lower()
+  if local_host in failed_hosts:
+    failed_hosts.remove(local_host)
+  # Restore the origin's own runtime identity before re-dispatching locally.
+  original = recovery.get("original") if isinstance(recovery.get("original"), dict) else {}
+  for key in ("runtimeName", "profileName"):
+    if key in original:
+      current[key] = original[key]
+  current["forwarded"] = False
+  current["peerJobId"] = ""
+  current["peerUrl"] = ""
+  current["peerFailureCount"] = 0
+  current["status"] = "queued"
+  current["message"] = (
+    f"recovering after forwarded failure on {normalize_text(peer_host_id)}: "
+    f"{normalize_text(reason)[:160]}"
+  )
+  current["result"] = None
+  current["error"] = None
+  current["startedAt"] = ""
+  current["startedEpoch"] = None
+  current["finishedAt"] = ""
+  current["finishedEpoch"] = None
+  current["executionSeconds"] = None
+  if "preForwardResolvedModel" in current:
+    restored_resolved_model = normalize_text(current.get("preForwardResolvedModel"))
+    if restored_resolved_model:
+      current["resolvedModel"] = restored_resolved_model
+    else:
+      current.pop("resolvedModel", None)
+  current["deviceId"] = normalize_text(current.get("preForwardDeviceId")) if "preForwardDeviceId" in current else ""
+  current["route"] = {}
+  current["executionHostId"] = normalize_text(state.HOST_ID).lower()
+  current.pop("failureFailoverBackend", None)
+  current["failureRecovery"] = recovery
+  event = _JOB_STATUS_EVENTS.get(normalize_text(current.get("remoteJobId")))
+  if event is not None:
+    event.set()
+  return True
+
+
 def refresh_forwarded_job(remote_job_id: str, wait_timeout_ms: int = 0, after: Optional[int] = None) -> Optional[list]:
   local_host_id = normalize_text(state.HOST_ID).lower()
   with _LOCK:
@@ -7279,10 +7522,69 @@ def refresh_forwarded_job(remote_job_id: str, wait_timeout_ms: int = 0, after: O
           time.sleep(min(0.15, max(0.0, deadline - time.monotonic())))
     else:
       remote = peer_request_json(peer_url, f"/job/{peer_job_id}", timeout_ms=peer_timeout_ms())
+    remote_points_back = (
+      normalize_text(remote.get("peerJobId")) == remote_job_id
+      or (
+        bool(remote.get("forwarded"))
+        and normalize_text(remote.get("executionHostId")).lower() == local_host_id
+      )
+    )
+    if remote_points_back:
+      # A proxy whose peer job points back to it is a forwarding cycle.
+      # Break it only on the execution side so the origin proxy stays the
+      # client's waiter and both hosts cannot reclaim the same turn.
+      cycle_reclaimed = False
+      with _LOCK:
+        current = _JOBS.get(remote_job_id)
+        if current and bool(current.get("forwarded", False)):
+          routing = current.get("routing") if isinstance(current.get("routing"), dict) else {}
+          route = current.get("route") if isinstance(current.get("route"), dict) else {}
+          source = current.get("source") if isinstance(current.get("source"), dict) else {}
+          origin_host = (
+            normalize_text(routing.get("originHostId")).lower()
+            or normalize_text(route.get("originHostId")).lower()
+            or normalize_text(source.get("hostId")).lower()
+          )
+          if origin_host != local_host_id:
+            current["forwarded"] = False
+            current["status"] = "queued"
+            current["peerJobId"] = ""
+            current["peerUrl"] = ""
+            current["peerFailureCount"] = 0
+            current["startedAt"] = ""
+            current["startedEpoch"] = None
+            current["finishedAt"] = ""
+            current["finishedEpoch"] = None
+            current["result"] = None
+            current["error"] = None
+            current["executionSeconds"] = None
+            current["deviceId"] = ""
+            current["route"] = {}
+            current["executionHostId"] = local_host_id
+            current["message"] = f"reclaimed from forwarding cycle with {peer_host_id}; re-queued locally"
+            _ACTIVE_FORWARDED_JOB_IDS.discard(remote_job_id)
+            try:
+              persist_durable_job(current)
+            except Exception as persist_error:
+              print(
+                f"[gpu-housekeeper] could not persist cycle-reclaimed job {remote_job_id}: "
+                f"{normalize_text(persist_error)}",
+                flush=True
+              )
+            cycle_reclaimed = True
+      if cycle_reclaimed:
+        print(
+          f"[gpu-housekeeper] reclaimed execution-side job {remote_job_id} from "
+          f"forwarding cycle with {peer_host_id}",
+          flush=True
+        )
+        start_registered_job(remote_job_id, state.RUNTIME_REGISTRY)
+        return
     # Job-status reads are job-scoped; placement health comes from peer probes.
+    recovered_forward = False
     with _LOCK:
       current = _JOBS.get(remote_job_id)
-      if not current:
+      if not current or not current.get("forwarded", False):
         return
       status = normalize_text(remote.get("status")).lower()
       if current.get("status") in {"success", "fail", "cancelled"}:
@@ -7290,37 +7592,65 @@ def refresh_forwarded_job(remote_job_id: str, wait_timeout_ms: int = 0, after: O
         return
       if status in {"success", "fail", "cancelled"}:
         _ACTIVE_FORWARDED_JOB_IDS.discard(remote_job_id)
+      if (
+        status == "fail"
+        and reset_forwarded_job_for_failure_recovery_locked(
+          current,
+          peer_host_id,
+          normalize_text(remote.get("message")) or "forwarded peer job failed",
+          remote.get("failureRecovery"),
+        )
+      ):
+        recovered_forward = True
+        current["peerFailureCount"] = 0
+        try:
+          persist_durable_job(current)
+        except Exception as persist_error:
+          print(
+            f"[gpu-housekeeper] could not persist recovered forwarded job {remote_job_id}: "
+            f"{normalize_text(persist_error)}",
+            flush=True
+          )
+        print(
+          f"[gpu-housekeeper] requeued forwarded job {remote_job_id} after peer failure on {peer_host_id}",
+          flush=True
+        )
       chunks = remote.get("chunks") if after is not None and isinstance(remote.get("chunks"), list) else None
       if chunks and status == current.get("status") and status == "running":
         current["peerFailureCount"] = 0
         return chunks  # Do not fsync the entire job for every token.
-      if status in {"queued", "running", "success", "fail", "cancelled"}:
+      if status in {"queued", "running", "success", "fail", "cancelled"} and not recovered_forward:
         current["status"] = status
-      current["message"] = normalize_text(remote.get("message")) or current.get("message") or "forwarded"
-      current["result"] = remote.get("result")
-      current["error"] = remote.get("error")
-      current["startedAt"] = remote.get("startedAt") or current.get("startedAt", "")
-      current["finishedAt"] = remote.get("finishedAt") or current.get("finishedAt", "")
-      current["startedEpoch"] = remote.get("startedEpoch") or current.get("startedEpoch")
-      current["finishedEpoch"] = remote.get("finishedEpoch") or current.get("finishedEpoch")
-      remote_timings = remote.get("timings") if isinstance(remote.get("timings"), dict) else {}
-      remote_runtime_ms = remote_timings.get("runtimeMs")
-      try:
-        current["executionSeconds"] = max(0.0, float(remote_runtime_ms) / 1000) if remote_runtime_ms is not None else current.get("executionSeconds")
-      except (TypeError, ValueError):
-        pass
-      current["peerFailureCount"] = 0
-      try:
-        persist_durable_job(current)
-      except Exception as persist_error:
-        print(f"[gpu-housekeeper] could not persist forwarded job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
-      return chunks
+      if not recovered_forward:
+        current["message"] = normalize_text(remote.get("message")) or current.get("message") or "forwarded"
+        current["result"] = remote.get("result")
+        current["error"] = remote.get("error")
+        current["startedAt"] = remote.get("startedAt") or current.get("startedAt", "")
+        current["finishedAt"] = remote.get("finishedAt") or current.get("finishedAt", "")
+        current["startedEpoch"] = remote.get("startedEpoch") or current.get("startedEpoch")
+        current["finishedEpoch"] = remote.get("finishedEpoch") or current.get("finishedEpoch")
+        remote_timings = remote.get("timings") if isinstance(remote.get("timings"), dict) else {}
+        remote_runtime_ms = remote_timings.get("runtimeMs")
+        try:
+          current["executionSeconds"] = max(0.0, float(remote_runtime_ms) / 1000) if remote_runtime_ms is not None else current.get("executionSeconds")
+        except (TypeError, ValueError):
+          pass
+        current["peerFailureCount"] = 0
+        try:
+          persist_durable_job(current)
+        except Exception as persist_error:
+          print(f"[gpu-housekeeper] could not persist forwarded job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
+      if not recovered_forward:
+        return chunks
+    if recovered_forward:
+      start_registered_job(remote_job_id, state.RUNTIME_REGISTRY)
+      return
   except Exception as err:
     peer_host_id = normalize_text(job.get("executionHostId"))
     missing = isinstance(err, PeerRequestError) and err.status_code == 404
     with _LOCK:
       current = _JOBS.get(remote_job_id)
-      if not current:
+      if not current or not current.get("forwarded", False):
         return
       failures = int(current.get("peerFailureCount") or 0) + 1
       current["peerFailureCount"] = failures
@@ -7368,6 +7698,22 @@ def refresh_forwarded_job(remote_job_id: str, wait_timeout_ms: int = 0, after: O
           "the execution host lost it, most likely because its Housekeeper restarted"
         )
         unavailable_message = current["message"]
+        if reset_forwarded_job_for_failure_recovery_locked(
+          current,
+          peer_host_id,
+          lost_message if lost else unavailable_message,
+          None,
+        ):
+          _ACTIVE_FORWARDED_JOB_IDS.discard(remote_job_id)
+          try:
+            persist_durable_job(current)
+          except Exception as persist_error:
+            print(f"[gpu-housekeeper] could not persist recovered lost job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
+          print(
+            f"[gpu-housekeeper] requeued forwarded job {remote_job_id} after losing it on {peer_host_id}",
+            flush=True
+          )
+          reclaimed = True
     if reclaimed:
       # Forwarded jobs have no worker thread; without one the rehome
       # event nobody waits on and the job would sit queued forever.
@@ -7532,6 +7878,7 @@ def job_status(remote_job_id: str, *, refresh: bool = True) -> Optional[Dict[str
     "result": job.get("result"),
     "error": job.get("error"),
     "submittedAt": job.get("submittedAt") or "",
+    "firstSubmittedAt": job.get("firstSubmittedAt") or job.get("submittedAt") or "",
     "startedAt": job.get("startedAt") or "",
     "finishedAt": job.get("finishedAt") or "",
     "timings": {
@@ -7545,6 +7892,8 @@ def job_status(remote_job_id: str, *, refresh: bool = True) -> Optional[Dict[str
     "deviceId": job.get("deviceId") or "",
     "source": job.get("source") or {"hostId": "unknown"},
     "route": job.get("route") or {},
+    **({"failureRecovery": copy.deepcopy(job.get("failureRecovery"))}
+       if isinstance(job.get("failureRecovery"), dict) else {}),
     "forwarded": bool(job.get("forwarded", False)),
     "snapshotRestore": job.get("snapshotRestore")
   }
@@ -7961,6 +8310,34 @@ def cached_launch_config(container_name: str) -> Dict[str, Any]:
   with _LOCK:
     _LAUNCH_CONFIG_CACHE[name] = (now + _LAUNCH_CONFIG_CACHE_TTL_SEC, config)
   return dict(config)
+
+
+def llama_cpp_launch_context_length(launch_config: Any) -> int:
+  if not isinstance(launch_config, dict):
+    return 0
+  try:
+    return max(0, int(launch_config.get("contextLength") or 0))
+  except (TypeError, ValueError, OverflowError):
+    return 0
+
+
+def llama_cpp_context_capacity(runtime_entry: Dict[str, Any]) -> int:
+  """Effective llama.cpp context: container launch args, then /props, then the
+  configured default. The launch args are readable while the runtime is cold
+  or loading, so a stale parallel default cannot shrink a 256k container."""
+  launch_config = cached_launch_config(normalize_text(runtime_entry.get("containerName")))
+  launch_context = llama_cpp_launch_context_length(launch_config)
+  if launch_context > 0:
+    return launch_context
+  observed_context = llama_cpp_context_from_properties(
+    llama_cpp_runtime_properties(runtime_entry)
+  )
+  if observed_context > 0:
+    return observed_context
+  try:
+    return max(0, int(runtime_entry.get("defaultContextLength") or 0))
+  except (TypeError, ValueError, OverflowError):
+    return 0
 
 
 def parse_runtime_status(runtime_entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -9862,8 +10239,463 @@ def merge_strata_stream_delta(message: Dict[str, Any], delta: Dict[str, Any]) ->
       message[key] = copy.deepcopy(value)
 
 
-def openai_stream_response(lines, on_chunk, runtime_name: str = "OpenAI") -> Dict[str, Any]:
+DSML_TAG_RE = re.compile(
+  r"<\s*(/)?\s*[|\uff5c]\s*DSML\s*[|\uff5c]\s*([A-Za-z_][A-Za-z0-9_.-]*)([^>]*)>",
+  re.IGNORECASE
+)
+DSML_ATTR_RE = re.compile(
+  r"([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')"
+)
+DSML_BLOCK_TAGS = {"calls", "function_calls", "tool_calls"}
+
+
+def dsml_tool_schemas_from_tools(tools: Any) -> Dict[str, Dict[str, Any]]:
+  """Index OpenAI tool declarations by function name."""
+  schemas: Dict[str, Dict[str, Any]] = {}
+  if not isinstance(tools, list):
+    return schemas
+  for tool in tools:
+    if not isinstance(tool, dict):
+      continue
+    function = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+    name = normalize_text(function.get("name"))
+    if name:
+      schemas[name] = function
+  return schemas
+
+
+def _dsml_parse_attrs(raw: str) -> Dict[str, str]:
+  attrs: Dict[str, str] = {}
+  for match in DSML_ATTR_RE.finditer(raw or ""):
+    value = match.group(2) if match.group(2) is not None else match.group(3)
+    attrs[match.group(1).lower()] = value
+  return attrs
+
+
+def _dsml_property_schema(
+  tool_schemas: Dict[str, Dict[str, Any]],
+  tool_name: str,
+  parameter_name: str
+) -> Dict[str, Any]:
+  function = tool_schemas.get(tool_name) if isinstance(tool_schemas, dict) else None
+  parameters = function.get("parameters") if isinstance(function, dict) else None
+  properties = parameters.get("properties") if isinstance(parameters, dict) else None
+  schema = properties.get(parameter_name) if isinstance(properties, dict) else None
+  return schema if isinstance(schema, dict) else {}
+
+
+def _dsml_coerce_parameter(raw: str, attrs: Dict[str, str], schema: Dict[str, Any]) -> Any:
+  """Convert one DSML parameter using its declared tool-schema type.
+
+  DSML declares scalars with string="false"; the tool schema is authoritative
+  when available, so a missing or stale attribute cannot leave a boolean or
+  numeric argument as text.
+  """
+  value_type = schema.get("type") if isinstance(schema, dict) else None
+  if isinstance(value_type, list):
+    value_type = next((item for item in value_type if item != "null"), None)
+  if value_type is None and isinstance(schema, dict):
+    for key in ("anyOf", "oneOf"):
+      alternatives = schema.get(key)
+      if isinstance(alternatives, list):
+        for alternative in alternatives:
+          if isinstance(alternative, dict) and alternative.get("type") not in {None, "null"}:
+            value_type = alternative.get("type")
+            break
+      if value_type is not None:
+        break
+  raw_text = raw
+  stripped = raw.strip()
+  if value_type == "string":
+    return raw_text
+  json_value = value_type in {"boolean", "integer", "number", "object", "array"}
+  if not json_value and (attrs.get("string") or "").strip().lower() != "false":
+    return raw_text
+  try:
+    value = json.loads(stripped)
+  except (TypeError, ValueError):
+    if value_type == "boolean" and stripped.lower() in {"true", "false"}:
+      return stripped.lower() == "true"
+    return raw_text
+  if value_type == "boolean" and not isinstance(value, bool):
+    return raw_text
+  if value_type == "integer" and isinstance(value, float) and value.is_integer():
+    return int(value)
+  return value
+
+
+def _dsml_parse_block(
+  block_text: str,
+  allowed_tools: set,
+  tool_schemas: Dict[str, Dict[str, Any]]
+) -> Optional[List[Dict[str, Any]]]:
+  tags = list(DSML_TAG_RE.finditer(block_text))
+  if len(tags) < 2:
+    return None
+  if tags[0].group(1) or tags[0].group(2).lower() not in DSML_BLOCK_TAGS:
+    return None
+  if tags[-1].group(1) != "/" or tags[-1].group(2).lower() not in DSML_BLOCK_TAGS:
+    return None
+  invokes = []
+  cursor = 1
+  end = len(tags) - 1
+  while cursor < end:
+    tag = tags[cursor]
+    tag_name = tag.group(2).lower()
+    if tag.group(1) is None and tag_name == "invoke":
+      attrs = _dsml_parse_attrs(tag.group(3))
+      tool_name = normalize_text(attrs.get("name"))
+      if not tool_name:
+        return None
+      close_index = cursor + 1
+      while close_index < end and not (
+        tags[close_index].group(1) == "/" and tags[close_index].group(2).lower() == "invoke"
+      ):
+        close_index += 1
+      if close_index >= end:
+        return None
+      arguments: Dict[str, Any] = {}
+      param_cursor = cursor + 1
+      while param_cursor < close_index:
+        param_tag = tags[param_cursor]
+        if param_tag.group(1) is None and param_tag.group(2).lower() == "parameter":
+          param_attrs = _dsml_parse_attrs(param_tag.group(3))
+          parameter_name = normalize_text(param_attrs.get("name"))
+          if not parameter_name:
+            return None
+          param_close = param_cursor + 1
+          while param_close < close_index and not (
+            tags[param_close].group(1) == "/" and tags[param_close].group(2).lower() == "parameter"
+          ):
+            param_close += 1
+          if param_close >= close_index:
+            return None
+          raw_value = block_text[param_tag.end():tags[param_close].start()]
+          schema = _dsml_property_schema(tool_schemas, tool_name, parameter_name)
+          arguments[parameter_name] = _dsml_coerce_parameter(raw_value, param_attrs, schema)
+          param_cursor = param_close + 1
+        else:
+          param_cursor += 1
+      invokes.append((tool_name, arguments))
+      cursor = close_index + 1
+    else:
+      cursor += 1
+  if not invokes:
+    return None
+  if allowed_tools is not None:
+    if not allowed_tools:
+      return None
+    if any(tool_name not in allowed_tools for tool_name, _ in invokes):
+      return None
+  calls = []
+  for tool_name, arguments in invokes:
+    calls.append({
+      "id": f"call_{uuid.uuid4().hex}",
+      "type": "function",
+      "function": {
+        "name": tool_name,
+        "arguments": json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+      }
+    })
+  return calls
+
+
+def _dsml_extract_from_text(
+  text: str,
+  allowed_tools: set,
+  tool_schemas: Dict[str, Dict[str, Any]]
+) -> tuple:
+  """Return text with valid DSML tool blocks removed plus the parsed calls."""
+  if not isinstance(text, str) or "DSML" not in text:
+    return text, []
+  tags = list(DSML_TAG_RE.finditer(text))
+  if not tags:
+    return text, []
+  pieces: List[str] = []
+  calls: List[Dict[str, Any]] = []
+  cursor = 0
+  index = 0
+  while index < len(tags):
+    tag = tags[index]
+    if tag.group(1) is None and tag.group(2).lower() in DSML_BLOCK_TAGS:
+      close_index = None
+      depth = 0
+      probe = index + 1
+      while probe < len(tags):
+        probe_tag = tags[probe]
+        if probe_tag.group(2).lower() in DSML_BLOCK_TAGS:
+          if probe_tag.group(1):
+            if depth == 0:
+              close_index = probe
+              break
+            depth -= 1
+          else:
+            depth += 1
+        probe += 1
+      if close_index is not None:
+        block_text = text[tag.start():tags[close_index].end()]
+        parsed = _dsml_parse_block(block_text, allowed_tools, tool_schemas)
+        if parsed:
+          pieces.append(text[cursor:tag.start()])
+          calls.extend(parsed)
+          cursor = tags[close_index].end()
+        index = close_index + 1
+        continue
+    index += 1
+  if not calls:
+    return text, []
+  pieces.append(text[cursor:])
+  cleaned = "".join(pieces).strip()
+  while "\n\n\n" in cleaned:
+    cleaned = cleaned.replace("\n\n\n", "\n\n")
+  return cleaned, calls
+
+
+def normalize_dsml_message(message: Any, tool_schemas: Dict[str, Dict[str, Any]]) -> bool:
+  if not isinstance(message, dict) or not tool_schemas:
+    return False
+  content = message.get("content")
+  if not isinstance(content, str) or "DSML" not in content:
+    return False
+  allowed_tools = set(tool_schemas)
+  cleaned, calls = _dsml_extract_from_text(content, allowed_tools, tool_schemas)
+  if not calls:
+    return False
+  message["content"] = cleaned
+  existing = message.get("tool_calls")
+  message["tool_calls"] = (existing if isinstance(existing, list) else []) + calls
+  return True
+
+
+def normalize_chat_response_dsml(response: Any, tool_schemas: Dict[str, Dict[str, Any]]) -> Any:
+  if not isinstance(response, dict) or not tool_schemas:
+    return response
+  choices = response.get("choices")
+  if not isinstance(choices, list):
+    return response
+  for choice in choices:
+    if not isinstance(choice, dict):
+      continue
+    if normalize_dsml_message(choice.get("message"), tool_schemas):
+      if choice.get("finish_reason") in {None, "stop"}:
+        choice["finish_reason"] = "tool_calls"
+  return response
+
+
+def normalize_chat_result_dsml(result: Any, job: Dict[str, Any]) -> Any:
+  if not isinstance(result, dict) or not isinstance(job, dict):
+    return result
+  job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  payload = job_spec.get("payload") if isinstance(job_spec.get("payload"), dict) else {}
+  tool_schemas = dsml_tool_schemas_from_tools(payload.get("tools"))
+  return normalize_chat_response_dsml(result, tool_schemas)
+
+
+def _dsml_marker_prefix(text: str) -> bool:
+  if not text.startswith("<"):
+    return False
+  compact = "".join(text.split()).replace("\uff5c", "|")
+  if compact.startswith("</"):
+    return False
+  markers = ("<|DSML|calls>", "<|DSML|function_calls>", "<|DSML|tool_calls>")
+  return any(marker.startswith(compact) for marker in markers)
+
+
+class _DsmlChoiceStreamState:
+  """Incrementally strips DSML blocks from one choice's streamed text."""
+  def __init__(
+    self,
+    allowed_tools: set,
+    tool_schemas: Dict[str, Dict[str, Any]]
+  ) -> None:
+    self.allowed_tools = allowed_tools
+    self.tool_schemas = tool_schemas
+    self.pending = ""
+    self.next_tool_index = 0
+    self.converted = False
+
+  def feed(self, text: str) -> List[tuple]:
+    self.pending += text
+    pieces: List[tuple] = []
+    while True:
+      tags = list(DSML_TAG_RE.finditer(self.pending))
+      handled = False
+      for index, tag in enumerate(tags):
+        if tag.group(1) is not None or tag.group(2).lower() not in DSML_BLOCK_TAGS:
+          continue
+        close_index = None
+        depth = 0
+        probe = index + 1
+        while probe < len(tags):
+          probe_tag = tags[probe]
+          if probe_tag.group(2).lower() in DSML_BLOCK_TAGS:
+            if probe_tag.group(1):
+              if depth == 0:
+                close_index = probe
+                break
+              depth -= 1
+            else:
+              depth += 1
+          probe += 1
+        prefix = self.pending[:tag.start()]
+        if close_index is None:
+          if prefix:
+            pieces.append(("text", prefix))
+          self.pending = self.pending[tag.start():]
+          return pieces
+        block_text = self.pending[tag.start():tags[close_index].end()]
+        parsed = _dsml_parse_block(block_text, self.allowed_tools, self.tool_schemas)
+        if parsed:
+          if prefix:
+            pieces.append(("text", prefix))
+          pieces.append(("calls", parsed))
+          self.converted = True
+        elif prefix + block_text:
+          pieces.append(("text", prefix + block_text))
+        self.pending = self.pending[tags[close_index].end():]
+        handled = True
+        break
+      if handled:
+        continue
+      last_lt = self.pending.rfind("<")
+      hold = last_lt if last_lt >= 0 and _dsml_marker_prefix(self.pending[last_lt:]) else -1
+      if hold >= 0:
+        if hold > 0:
+          pieces.append(("text", self.pending[:hold]))
+          self.pending = self.pending[hold:]
+      elif self.pending:
+        pieces.append(("text", self.pending))
+        self.pending = ""
+      return pieces
+
+  def flush(self) -> List[tuple]:
+    if self.pending:
+      text = self.pending
+      self.pending = ""
+      return [("text", text)]
+    return []
+
+
+class _DsmlOpenAiStreamTransformer:
+  """Transforms streamed OpenAI deltas while preserving reportable chunks."""
+  def __init__(self, tool_schemas: Dict[str, Dict[str, Any]]) -> None:
+    self.tool_schemas = tool_schemas
+    self.allowed_tools = set(tool_schemas)
+    self.states: Dict[int, _DsmlChoiceStreamState] = {}
+
+  @staticmethod
+  def _wrap(metadata: Dict[str, Any], item: Dict[str, Any]) -> Dict[str, Any]:
+    return {**copy.deepcopy(metadata), "choices": [copy.deepcopy(item)]}
+
+  def _piece_outputs(
+    self,
+    metadata: Dict[str, Any],
+    base_item: Dict[str, Any],
+    source_key: str,
+    state: _DsmlChoiceStreamState,
+    pieces: List[tuple]
+  ) -> List[Dict[str, Any]]:
+    outputs: List[Dict[str, Any]] = []
+    for kind, value in pieces:
+      if kind == "text":
+        if not value:
+          continue
+        item = copy.deepcopy(base_item)
+        item["finish_reason"] = None
+        item[source_key] = {"content": value}
+        outputs.append(self._wrap(metadata, item))
+      elif kind == "calls":
+        for call in value:
+          tool_index = state.next_tool_index
+          state.next_tool_index += 1
+          item = copy.deepcopy(base_item)
+          item["finish_reason"] = None
+          item[source_key] = {
+            "tool_calls": [{
+              "index": tool_index,
+              "id": call["id"],
+              "type": "function",
+              "function": copy.deepcopy(call["function"])
+            }]
+          }
+          outputs.append(self._wrap(metadata, item))
+    return outputs
+
+  def process(self, chunk: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if not isinstance(chunk, dict):
+      return [chunk]
+    choices = chunk.get("choices")
+    if not isinstance(choices, list) or not choices:
+      return [chunk]
+    metadata = {key: copy.deepcopy(value) for key, value in chunk.items() if key != "choices"}
+    usage = metadata.pop("usage", None)
+    outputs: List[Dict[str, Any]] = []
+    for item in choices:
+      if not isinstance(item, dict):
+        continue
+      try:
+        index = max(0, int(item.get("index", 0)))
+      except (TypeError, ValueError):
+        index = 0
+      state = self.states.setdefault(
+        index,
+        _DsmlChoiceStreamState(self.allowed_tools, self.tool_schemas)
+      )
+      source_key = "delta" if isinstance(item.get("delta"), dict) else (
+        "message" if isinstance(item.get("message"), dict) else "delta"
+      )
+      delta = item.get(source_key) if isinstance(item.get(source_key), dict) else {}
+      base_item = {
+        key: copy.deepcopy(value)
+        for key, value in item.items()
+        if key not in {"delta", "message", "finish_reason", "logprobs"}
+      }
+      base_item["index"] = index
+      content = delta.get("content")
+      if isinstance(content, str):
+        non_content = {key: copy.deepcopy(value) for key, value in delta.items() if key != "content"}
+      else:
+        non_content = copy.deepcopy(delta)
+      if non_content:
+        for update in non_content.get("tool_calls") or []:
+          if isinstance(update, dict):
+            try:
+              native_index = max(0, int(update.get("index", state.next_tool_index)))
+            except (TypeError, ValueError):
+              native_index = state.next_tool_index
+            state.next_tool_index = max(state.next_tool_index, native_index + 1)
+        item_out = copy.deepcopy(base_item)
+        item_out["finish_reason"] = None
+        item_out[source_key] = non_content
+        outputs.append(self._wrap(metadata, item_out))
+      if isinstance(content, str) and content:
+        outputs.extend(self._piece_outputs(metadata, base_item, source_key, state, state.feed(content)))
+      finish = item.get("finish_reason")
+      if finish is not None:
+        outputs.extend(self._piece_outputs(metadata, base_item, source_key, state, state.flush()))
+        reason = finish
+        if state.converted and reason in {None, "stop"}:
+          reason = "tool_calls"
+        final_item = copy.deepcopy(base_item)
+        final_item["finish_reason"] = reason
+        final_item[source_key] = {}
+        outputs.append(self._wrap(metadata, final_item))
+    if usage is not None:
+      if outputs:
+        outputs[-1]["usage"] = usage
+      else:
+        outputs.append({**copy.deepcopy(metadata), "choices": [], "usage": usage})
+    return outputs
+
+
+def openai_stream_response(
+  lines,
+  on_chunk,
+  runtime_name: str = "OpenAI",
+  tool_schemas: Optional[Dict[str, Dict[str, Any]]] = None
+) -> Dict[str, Any]:
   """Forward OpenAI SSE chunks and assemble the ordinary Chat Completions result."""
+  transformer = _DsmlOpenAiStreamTransformer(tool_schemas) if tool_schemas else None
   metadata: Dict[str, Any] = {}
   choices: Dict[int, Dict[str, Any]] = {}
   usage = None
@@ -9881,45 +10713,44 @@ def openai_stream_response(lines, on_chunk, runtime_name: str = "OpenAI") -> Dic
       error = chunk["error"]
       detail = normalize_text(error.get("message") if isinstance(error, dict) else error)
       raise RuntimeError(f"{runtime_name} streaming request failed: {detail or 'upstream error'}")
-
-    event_count += 1
-    on_chunk(chunk)
-    for key in ("id", "created", "model", "system_fingerprint", "service_tier"):
-      if key in chunk:
-        metadata[key] = copy.deepcopy(chunk[key])
-    if isinstance(chunk.get("usage"), dict):
-      usage = copy.deepcopy(chunk["usage"])
-
-    chunk_choices = chunk.get("choices")
-    if not isinstance(chunk_choices, list):
-      continue
-    for item in chunk_choices:
-      if not isinstance(item, dict):
+    outgoing = transformer.process(chunk) if transformer is not None else [chunk]
+    for outgoing_chunk in outgoing:
+      event_count += 1
+      on_chunk(outgoing_chunk)
+      for key in ("id", "created", "model", "system_fingerprint", "service_tier"):
+        if key in outgoing_chunk:
+          metadata[key] = copy.deepcopy(outgoing_chunk[key])
+      if isinstance(outgoing_chunk.get("usage"), dict):
+        usage = copy.deepcopy(outgoing_chunk["usage"])
+      chunk_choices = outgoing_chunk.get("choices")
+      if not isinstance(chunk_choices, list):
         continue
-      try:
-        index = max(0, int(item.get("index", 0)))
-      except (TypeError, ValueError):
-        index = 0
-      choice = choices.setdefault(index, {
-        "message": {"role": "assistant"},
-        "finish_reason": None
-      })
-      delta = item.get("delta")
-      if not isinstance(delta, dict):
-        delta = item.get("message")
-      if isinstance(delta, dict):
-        merge_strata_stream_delta(choice["message"], delta)
-      if item.get("finish_reason") is not None:
-        choice["finish_reason"] = item["finish_reason"]
-      logprobs = item.get("logprobs")
-      if isinstance(logprobs, dict):
-        target_logprobs = choice.setdefault("logprobs", {})
-        for key, value in logprobs.items():
-          if key == "content" and isinstance(value, list):
-            target_logprobs.setdefault(key, []).extend(copy.deepcopy(value))
-          else:
-            target_logprobs[key] = copy.deepcopy(value)
-
+      for item in chunk_choices:
+        if not isinstance(item, dict):
+          continue
+        try:
+          index = max(0, int(item.get("index", 0)))
+        except (TypeError, ValueError):
+          index = 0
+        choice = choices.setdefault(index, {
+          "message": {"role": "assistant"},
+          "finish_reason": None
+        })
+        delta = item.get("delta")
+        if not isinstance(delta, dict):
+          delta = item.get("message")
+        if isinstance(delta, dict):
+          merge_strata_stream_delta(choice["message"], delta)
+        if item.get("finish_reason") is not None:
+          choice["finish_reason"] = item["finish_reason"]
+        logprobs = item.get("logprobs")
+        if isinstance(logprobs, dict):
+          target_logprobs = choice.setdefault("logprobs", {})
+          for key, value in logprobs.items():
+            if key == "content" and isinstance(value, list):
+              target_logprobs.setdefault(key, []).extend(copy.deepcopy(value))
+            else:
+              target_logprobs[key] = copy.deepcopy(value)
   if not event_count:
     raise RuntimeError(f"{runtime_name} returned an empty OpenAI streaming response")
   if not choices or any(choice["finish_reason"] is None for choice in choices.values()):
@@ -9966,6 +10797,9 @@ def request_strata_json(pathname: str, payload: Optional[Dict[str, Any]] = None,
   request_payload = dict(payload) if isinstance(payload, dict) else payload
   if isinstance(request_payload, dict):
     request_payload = normalize_chat_message_roles(request_payload)
+  tool_schemas = dsml_tool_schemas_from_tools(
+    request_payload.get("tools") if isinstance(request_payload, dict) else None
+  )
   if request_payload is not None:
     if streaming:
       stream_options = request_payload.get("stream_options")
@@ -9992,7 +10826,7 @@ def request_strata_json(pathname: str, payload: Optional[Dict[str, Any]] = None,
     try:
       with urlopen(request, timeout=max(1, int(timeout_sec))) as response:
         if streaming:
-          return openai_stream_response(response, callback, "Strata")
+          return openai_stream_response(response, callback, "Strata", tool_schemas=tool_schemas)
         raw = response.read().decode("utf-8")
     except HTTPError as err:
       detail = err.read().decode("utf-8", errors="replace")
@@ -10005,7 +10839,7 @@ def request_strata_json(pathname: str, payload: Optional[Dict[str, Any]] = None,
       raise RuntimeError("Strata API returned invalid JSON") from err
     if not isinstance(response, dict):
       raise RuntimeError("Strata API response must be a JSON object")
-    return response
+    return normalize_chat_response_dsml(response, tool_schemas)
 
   helper_image = normalize_text(os.environ.get("GPU_HOUSEKEEPER_STRATA_HELPER_IMAGE")) or "liberit/gpu-housekeeper:latest"
   if streaming:
@@ -10078,7 +10912,7 @@ def request_strata_json(pathname: str, payload: Optional[Dict[str, Any]] = None,
       process.stdin.write(body.encode("utf-8"))
       process.stdin.close()
       try:
-        response = openai_stream_response(process.stdout, callback, "Strata")
+        response = openai_stream_response(process.stdout, callback, "Strata", tool_schemas=tool_schemas)
       except Exception:
         if process.poll() is None:
           process.kill()
@@ -10134,7 +10968,7 @@ def request_strata_json(pathname: str, payload: Optional[Dict[str, Any]] = None,
   if status is not None:
     detail = normalize_text(response.pop("_httpBody", ""))
     raise RuntimeError(f"Strata API request failed ({status}): {detail or 'HTTP error'}")
-  return response
+  return normalize_chat_response_dsml(response, tool_schemas)
 
 
 def clear_job_strata_status_cache() -> None:
@@ -10223,7 +11057,15 @@ def llama_cpp_runtime_url(runtime_entry: Optional[Dict[str, Any]] = None) -> str
   ).rstrip("/")
 
 
-def cancellable_llama_cpp_stream(url, body, headers, timeout_sec, callback, cancel_event):
+def cancellable_llama_cpp_stream(
+  url,
+  body,
+  headers,
+  timeout_sec,
+  callback,
+  cancel_event,
+  tool_schemas: Optional[Dict[str, Dict[str, Any]]] = None
+):
   if cancel_event.is_set():
     raise CancelledJobError("llama.cpp inference cancelled")
   parsed = urlsplit(url)
@@ -10258,7 +11100,7 @@ def cancellable_llama_cpp_stream(url, body, headers, timeout_sec, callback, canc
       if response.status >= 400:
         detail = response.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"llama.cpp API request failed ({response.status}): {detail or 'HTTP error'}")
-      result = openai_stream_response(response, callback, "llama.cpp")
+      result = openai_stream_response(response, callback, "llama.cpp", tool_schemas=tool_schemas)
     if cancel_event.is_set():
       raise CancelledJobError("llama.cpp inference cancelled")
     return result
@@ -10295,6 +11137,9 @@ def request_llama_cpp_json(
   request_payload = dict(payload) if isinstance(payload, dict) else payload
   if isinstance(request_payload, dict):
     request_payload = normalize_chat_message_roles(request_payload)
+  tool_schemas = dsml_tool_schemas_from_tools(
+    request_payload.get("tools") if isinstance(request_payload, dict) else None
+  )
   streaming = bool(
     request_payload
     and request_payload.get("stream") is True
@@ -10317,7 +11162,7 @@ def request_llama_cpp_json(
     if status is not None:
       detail = normalize_text(response.pop("_httpBody", ""))
       raise RuntimeError(f"llama.cpp API request failed ({status}): {detail or 'HTTP error'}")
-    return response
+    return normalize_chat_response_dsml(response, tool_schemas)
 
   if direct_access:
     headers = {"Content-Type": "application/json"}
@@ -10327,7 +11172,10 @@ def request_llama_cpp_json(
       headers["Authorization"] = f"Bearer {api_key}"
     cancel_event = getattr(_JOB_CONTEXT, "cancel_event", None)
     if streaming and cancel_event is not None:
-      return cancellable_llama_cpp_stream(url, body.encode("utf-8"), headers, timeout_sec, callback, cancel_event)
+      return cancellable_llama_cpp_stream(
+        url, body.encode("utf-8"), headers, timeout_sec, callback, cancel_event,
+        tool_schemas=tool_schemas
+      )
     request = Request(
       url,
       data=None if payload is None else body.encode("utf-8"),
@@ -10337,7 +11185,7 @@ def request_llama_cpp_json(
     try:
       with urlopen(request, timeout=max(1, int(timeout_sec))) as response:
         if streaming:
-          return openai_stream_response(response, callback, "llama.cpp")
+          return openai_stream_response(response, callback, "llama.cpp", tool_schemas=tool_schemas)
         raw = response.read().decode("utf-8")
     except HTTPError as err:
       detail = err.read().decode("utf-8", errors="replace")
@@ -10687,6 +11535,11 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
     entry = runtime_registry[runtime_name]
     status = parse_runtime_status(entry)
     normalized_runtime_name = normalize_text(runtime_name).lower()
+    launch_config = status.get("launchConfig") if isinstance(status.get("launchConfig"), dict) else {}
+    if not launch_config and normalized_runtime_name in {"llama.cpp", "glimmer"}:
+      launch_config = cached_launch_config(normalize_text(entry.get("containerName")))
+      if launch_config:
+        status["launchConfig"] = launch_config
     if normalized_runtime_name in LLM_POOL_RUNTIME_JOB_KINDS:
       status["runtimeMode"] = normalize_text(entry.get("runtimeMode")).lower()
       status["canStart"] = bool(entry.get("beginAction") or entry.get("containerName"))
@@ -10698,10 +11551,19 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
         observed_context = max(0, int(status.get("contextLength") or 0))
       except (TypeError, ValueError, OverflowError):
         observed_context = 0
+      launch_context = (
+        llama_cpp_launch_context_length(launch_config)
+        if normalized_runtime_name in {"llama.cpp", "glimmer"}
+        else 0
+      )
+      effective_default_context = launch_context or default_context
       if not observed_context:
-        observed_context = default_context
+        observed_context = launch_context or default_context
       status["contextLength"] = observed_context
-      status["defaultContextLength"] = default_context
+      # When the container launch args declare a context, they replace the
+      # parallel env default as the admission ceiling too; otherwise a stale
+      # env value would still min() away the container's real 256k window.
+      status["defaultContextLength"] = effective_default_context
       configured_capabilities = normalize_llm_capabilities(entry.get("llmCapabilities"))
       if configured_capabilities is not None:
         status["llmCapabilities"] = sorted(configured_capabilities)
@@ -10743,7 +11605,6 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
         status["stage"] = job_stage
       elif telemetry and telemetry.get("stage"):
         status["stage"] = telemetry["stage"]
-    launch_config = status.get("launchConfig") if isinstance(status.get("launchConfig"), dict) else {}
     if launch_config:
       # Effective settings verified from the container launch args.
       if "cacheRamMb" in launch_config:
@@ -12763,6 +13624,308 @@ def convert_job_to_external(job: Dict[str, Any], runtime_name: str) -> Dict[str,
   }
 
 
+FAILURE_RECOVERY_CHAT_KINDS = frozenset({
+  "llm-chat", "glimmer-chat", "llama.cpp-chat", "strata-chat", "qwen4-fast-chat"
+})
+FAILURE_RECOVERY_RUNTIMES = frozenset({"llm", "glimmer", "llama.cpp", "strata", "qwen4_fast"})
+FAILURE_RECOVERY_MAX_ATTEMPTS = 6
+
+
+def failure_recovery_eligible(job: Dict[str, Any]) -> bool:
+  """Whether this is a chat job whose failed execution may be retried or moved."""
+  if compaction.protected(job):
+    return False
+  if normalize_text(job.get("targetHostId")):
+    return False
+  spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  if normalize_text(spec.get("kind")).lower() not in FAILURE_RECOVERY_CHAT_KINDS:
+    return False
+  if normalize_text(job.get("runtimeName")).lower() not in FAILURE_RECOVERY_RUNTIMES:
+    return False
+  payload = spec.get("payload")
+  return isinstance(payload, dict) and isinstance(payload.get("messages"), list) and bool(payload.get("messages"))
+
+
+def failure_recovery_error_recoverable(err: BaseException) -> bool:
+  message = normalize_text(err).lower()
+  if not message:
+    return True
+  for marker in ("unsupported ", "payload must be a map", "requires a model", "must be a map", "invalid job"):
+    if marker in message:
+      return False
+  return True
+
+
+def failure_recovery_state(job: Dict[str, Any]) -> Dict[str, Any]:
+  recovery = job.get("failureRecovery")
+  if not isinstance(recovery, dict):
+    recovery = {}
+    job["failureRecovery"] = recovery
+  return recovery
+
+
+def failure_recovery_remember_original(job: Dict[str, Any], recovery: Dict[str, Any]) -> None:
+  if isinstance(recovery.get("original"), dict):
+    return
+  recovery["original"] = {
+    key: job.get(key)
+    for key in ("runtimeName", "profileName", "deviceId", "jobSpec", "resolvedModel")
+    if key in job
+  }
+
+
+def failure_recovery_restore_original(job: Dict[str, Any], recovery: Dict[str, Any]) -> None:
+  original = recovery.get("original")
+  if isinstance(original, dict):
+    for key in ("runtimeName", "profileName", "deviceId", "jobSpec", "resolvedModel"):
+      if key in original:
+        job[key] = original[key]
+      else:
+        job.pop(key, None)
+  job.pop("failureFailoverBackend", None)
+
+
+def failure_recovery_record_error(
+  job: Dict[str, Any],
+  err: BaseException,
+  *,
+  host: str = "",
+  backend: str = "",
+) -> Dict[str, Any]:
+  recovery = failure_recovery_state(job)
+  failure_recovery_remember_original(job, recovery)
+  recovery["attempts"] = int(recovery.get("attempts") or 0) + 1
+  recovery["lastError"] = normalize_text(err) or "job failed"
+  if host:
+    hosts = recovery.setdefault("failedHosts", [])
+    normalized_host = normalize_text(host).lower()
+    if normalized_host and normalized_host not in hosts:
+      hosts.append(normalized_host)
+  if backend:
+    backends = recovery.setdefault("failedBackends", [])
+    normalized_backend = normalize_text(backend).lower()
+    if normalized_backend and normalized_backend not in backends:
+      backends.append(normalized_backend)
+  return recovery
+
+
+def failure_recovery_peer_candidates(
+  job: Dict[str, Any],
+  runtime_registry: Dict[str, Dict[str, Any]],
+  host_id: str,
+  failed_hosts: Any,
+) -> List[Dict[str, Any]]:
+  local_host_id = normalize_text(host_id).lower()
+  failed = {
+    normalize_text(item).lower()
+    for item in (failed_hosts if isinstance(failed_hosts, list) else [])
+    if normalize_text(item)
+  }
+  # Never bounce a failed forwarded job back to a host that already holds a
+  # proxy for the same handleId (the origin): that peer rejects the duplicate
+  # handle and wastes a recovery attempt. Let the origin recover it instead.
+  routing = job.get("routing") if isinstance(job.get("routing"), dict) else {}
+  for host in routing.get("visitedHosts") or []:
+    normalized_host = normalize_text(host).lower()
+    if normalized_host:
+      failed.add(normalized_host)
+  source = job.get("source") if isinstance(job.get("source"), dict) else {}
+  source_host = normalize_text(source.get("hostId")).lower()
+  if source_host and source_host != "unknown":
+    failed.add(source_host)
+  candidates: List[Dict[str, Any]] = []
+  if is_logical_llm_pool_job(job):
+    try:
+      raw_candidates = llm_pool_route_candidates({}, job, runtime_registry, host_id)
+    except Exception:
+      return []
+    for candidate in raw_candidates:
+      if not isinstance(candidate, dict):
+        continue
+      candidate_host = normalize_text(candidate.get("hostId")).lower()
+      if not candidate_host or candidate_host == local_host_id or candidate_host in failed:
+        continue
+      if not candidate.get("available") or llm_pool_tier(candidate) >= 2:
+        continue
+      if not rehome_allowed(job, candidate_host):
+        continue
+      candidates.append(candidate)
+  else:
+    for peer_host_id, peer_urls in configured_peers().items():
+      peer_name = normalize_text(peer_host_id).lower()
+      if not peer_name or peer_name == local_host_id or peer_name in failed:
+        continue
+      if not rehome_allowed(job, peer_host_id):
+        continue
+      try:
+        candidate = peer_route_candidate_with_fallback(peer_host_id, peer_urls, job)
+      except Exception:
+        continue
+      if not isinstance(candidate, dict) or not candidate.get("available"):
+        continue
+      if not normalize_text(candidate.get("url")):
+        candidate = {**candidate, "url": normalize_text(peer_urls).split("|")[0]}
+      candidates.append(candidate)
+  candidates.sort(key=lambda item: (
+    0 if item.get("immediate") else 1,
+    int(item.get("queueDepth") or 0),
+    -int(item.get("score") or 0),
+    normalize_text(item.get("hostId")).lower()
+  ))
+  return candidates
+
+
+def select_recovery_pool_execution(
+  job: Dict[str, Any],
+  runtime_registry: Dict[str, Dict[str, Any]],
+  host_id: str,
+) -> Optional[Dict[str, Any]]:
+  """Pick the next route for a recovering logical llm job via pool routing."""
+  recovery = job.get("failureRecovery") if isinstance(job.get("failureRecovery"), dict) else {}
+  failed = {
+    normalize_text(item).lower()
+    for item in (recovery.get("failedHosts") if isinstance(recovery.get("failedHosts"), list) else [])
+    if normalize_text(item)
+  }
+  try:
+    candidates = llm_pool_route_candidates({}, job, runtime_registry, host_id)
+  except Exception:
+    return None
+  available = [
+    candidate for candidate in candidates
+    if isinstance(candidate, dict)
+    and candidate.get("available")
+    and llm_pool_tier(candidate) < 2
+    and normalize_text(candidate.get("hostId")).lower() not in failed
+  ]
+  if not available:
+    return None
+  selected, _policy = select_llm_pool_candidate(
+    available,
+    normalize_text(host_id).lower(),
+    max_queue_depth=routing_config()["maxQueueDepth"],
+  )
+  return selected
+
+
+def forward_failed_chat_job(
+  job: Dict[str, Any],
+  runtime_registry: Dict[str, Dict[str, Any]],
+  host_id: str,
+  error: BaseException,
+) -> bool:
+  """Forward a failed local chat job to an alternate local peer."""
+  remote_job_id = normalize_text(job.get("remoteJobId"))
+  recovery = failure_recovery_state(job)
+  local_host = normalize_text(host_id).lower()
+  if local_host:
+    hosts = recovery.setdefault("failedHosts", [])
+    if local_host not in hosts:
+      hosts.append(local_host)
+  candidates = failure_recovery_peer_candidates(
+    job, runtime_registry, host_id, recovery.get("failedHosts") or []
+  )
+  for candidate in candidates:
+    host = normalize_text(candidate.get("hostId"))
+    route = {
+      "selected": candidate,
+      "candidates": candidates,
+      "forwarded": True,
+      "selectionPolicy": "failure-failover",
+      "reason": f"failed over after runtime error: {normalize_text(error)[:240]}"
+    }
+    payload = {"routing": job.get("routing") or {}}
+    try:
+      result = forward_job_to_peer(payload, job, route)
+    except Exception as err:
+      result = {"accepted": False, "error": normalize_text(err)}
+    if result.get("accepted"):
+      with _LOCK:
+        current = _JOBS.get(remote_job_id) if remote_job_id else None
+        tracked = current or job
+        tracked["failureRecovery"] = recovery
+        tracked["message"] = (
+          f"failed over to {host} after runtime error: {normalize_text(error)[:160]}"
+        )
+        try:
+          persist_durable_job(tracked)
+        except Exception as persist_error:
+          print(
+            f"[gpu-housekeeper] could not persist failed-over job {remote_job_id}: "
+            f"{normalize_text(persist_error)}",
+            flush=True
+          )
+      print(
+        f"[gpu-housekeeper] failed over job {remote_job_id} to {host} after: "
+        f"{normalize_text(error)}",
+        flush=True
+      )
+      return True
+    hosts = recovery.setdefault("failedHosts", [])
+    failed_host = host.lower()
+    if failed_host and failed_host not in hosts:
+      hosts.append(failed_host)
+    print(
+      f"[gpu-housekeeper] failed-over attempt for {remote_job_id} to {host} rejected: "
+      f"{normalize_text(result.get('error')) or 'peer rejected'}",
+      flush=True
+    )
+  return False
+
+
+def failure_recovery_external_backends(job: Dict[str, Any], recovery: Dict[str, Any]) -> List[str]:
+  if dispatch_paused() or compaction.protected(job) or normalize_text(job.get("targetHostId")):
+    return []
+  spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  payload = spec.get("payload") if isinstance(spec.get("payload"), dict) else {}
+  if _payload_contains_image(payload):
+    return []
+  failed = {
+    normalize_text(item).lower()
+    for item in (recovery.get("failedBackends") if isinstance(recovery.get("failedBackends"), list) else [])
+    if normalize_text(item)
+  }
+  preferred = external_overflow_backend_for_job(job)
+  has_tools = isinstance(payload.get("tools"), list) and bool(payload.get("tools"))
+  backends: List[str] = []
+  if preferred == "codex":
+    if codex_auth_available():
+      backends.append("codex-overflow")
+    if commandcode_enabled():
+      backends.append("commandcode")
+  else:
+    if commandcode_enabled():
+      backends.append("commandcode")
+    # Codex responses input drops tool definitions/results; only use it as a
+    # fallback for text-only requests unless the request's effort partition
+    # explicitly targets Codex.
+    if codex_auth_available() and not has_tools:
+      backends.append("codex-overflow")
+  return [backend for backend in backends if backend not in failed]
+
+
+def prepare_failure_external_job(job: Dict[str, Any], backend: str) -> None:
+  runtime_name = "commandcode" if backend == "commandcode" else "codex-overflow"
+  convert_job_to_external(job, runtime_name)
+  if backend == "commandcode" and not external_overflow_uses_effort_models(job):
+    job.pop("failureFailoverBackend", None)
+  else:
+    job["failureFailoverBackend"] = backend
+
+
+def execute_failure_external_job(
+  job: Dict[str, Any],
+  runtime_registry: Dict[str, Any],
+  backend: str,
+  cancel_event=None
+) -> Dict[str, Any]:
+  if backend == "commandcode":
+    return execute_commandcode_job(job, runtime_registry, cancel_event=cancel_event)
+  if backend == "codex-overflow":
+    return execute_codex_overflow_job(job, runtime_registry, cancel_event=cancel_event)
+  raise RuntimeError(f"unknown failure failover backend: {backend}")
+
+
 def execute_commandcode_job(
   job: Dict[str, Any],
   runtime_registry: Dict[str, Any],
@@ -12782,13 +13945,20 @@ def execute_commandcode_job(
     "max_tokens": max(requested, 256),
     "stream": False,
   }
+  for key in ("tools", "tool_choice", "parallel_tool_calls", "stop"):
+    if payload.get(key) is not None:
+      request[key] = payload[key]
   session_id = normalize_text(job.get("sessionAffinityId")) or str(uuid.uuid4())
   errors = []
   started = time.monotonic()
   # Effort-based overflow (e.g. xhigh past the queue-wait guideline) uses
   # the paid effort model list; submission-time low-tier overflow uses
   # the free list.
-  models = config["effortModels"] if job.get("externalOverflowBackend") == "commandcode" else config["models"]
+  use_effort_models = (
+    job.get("externalOverflowBackend") == "commandcode"
+    or job.get("failureFailoverBackend") == "commandcode"
+  )
+  models = (config["effortModels"] if use_effort_models else []) or config["models"]
   for model in models:
     if cancel_event is not None and cancel_event.is_set():
       raise CancelledJobError("job cancelled before commandcode execution")
@@ -12841,9 +14011,9 @@ DEFAULT_CODEX_MODEL = "gpt-6-luna"
 DEFAULT_CODEX_EFFORT = "xhigh"
 DEFAULT_CODEX_SERVICE_TIER = ""
 # Match the peer-rehome queue-wait guideline: with no idle local destination
-# after 30s of queueing, a high/xhigh job should overflow to an external
-# provider instead of waiting for a GPU.
-DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS = 30.0
+# After 2 minutes from first arrival (across forwarding hops), a high/xhigh
+# job should overflow to an external provider instead of waiting for a GPU.
+DEFAULT_EXTERNAL_OVERFLOW_QUEUE_WAIT_SECONDS = 120.0
 
 
 def external_overflow_queue_wait_seconds() -> float:
@@ -14508,7 +15678,84 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
       return
     cancel_event = _JOB_CANCEL_EVENTS.setdefault(remote_job_id, threading.Event())
     rehome_event = _JOB_REHOME_EVENTS.setdefault(remote_job_id, threading.Event())
-    runtime_name = normalize_text(initial.get("runtimeName")).lower()
+  execution_job = initial
+  local_host_id = normalize_text(state.HOST_ID).lower()
+  if (
+    is_logical_llm_pool_job(initial)
+    and normalize_text(initial.get("runtimeName")).lower() == "llm"
+    and not bool(initial.get("forwarded", False))
+  ):
+    selected = select_recovery_pool_execution(initial, runtime_registry, local_host_id)
+    if not selected:
+      with _LOCK:
+        current = _JOBS.get(remote_job_id)
+        if current:
+          message = "no executable llm-pool route remained for recovery"
+          current.update(status="fail", message=message, error={"message": message},
+                         finishedAt=utc_now_iso(), finishedEpoch=time.time())
+          try:
+            persist_durable_job(current)
+          except Exception:
+            pass
+      return
+    selected_host = normalize_text(selected.get("hostId")).lower()
+    if selected_host and selected_host != local_host_id:
+      route = {
+        "selected": selected,
+        "candidates": [selected],
+        "forwarded": True,
+        "selectionPolicy": "failure-failover",
+        "reason": "recovering logical llm job on an idle pool peer",
+      }
+      try:
+        forwarded = forward_job_to_peer({"routing": initial.get("routing") or {}}, initial, route)
+      except Exception as err:
+        forwarded = {"accepted": False, "error": normalize_text(err)}
+      if forwarded.get("accepted"):
+        with _LOCK:
+          current = _JOBS.get(remote_job_id)
+          if current:
+            current["message"] = f"recovering on peer {selected_host}"
+            try:
+              persist_durable_job(current)
+            except Exception:
+              pass
+        return
+      with _LOCK:
+        current = _JOBS.get(remote_job_id)
+        if current:
+          message = normalize_text(forwarded.get("error")) or "peer rejected recovered llm job"
+          current.update(status="fail", message=message, error={"message": message},
+                         finishedAt=utc_now_iso(), finishedEpoch=time.time())
+          try:
+            persist_durable_job(current)
+          except Exception:
+            pass
+      return
+    try:
+      execution_job = llm_pool_job_for_runtime(
+        initial,
+        normalize_text(selected.get("runtimeName")),
+        normalize_text(selected.get("resolvedModel") or selected.get("modelName")),
+      )
+      selected_device = normalize_text(selected.get("deviceId"))
+      if selected_device:
+        execution_job["deviceId"] = selected_device
+      execution_job["failureRecovery"] = initial.get("failureRecovery")
+    except Exception as err:
+      with _LOCK:
+        current = _JOBS.get(remote_job_id)
+        if current:
+          message = normalize_text(err) or "could not materialize recovered llm route"
+          current.update(status="fail", message=message, error={"message": message},
+                         finishedAt=utc_now_iso(), finishedEpoch=time.time())
+          try:
+            persist_durable_job(current)
+          except Exception:
+            pass
+      return
+  with _LOCK:
+    runtime_name = normalize_text(execution_job.get("runtimeName")).lower()
     if runtime_name == "commandcode":
       # External HTTP capacity: no GPU gate, unlimited concurrency.
       device_id = "commandcode"
@@ -14520,10 +15767,10 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
       vram_required_mb = 0
       shared = True
     else:
-      device_id = execution_device_id(initial)
+      device_id = execution_device_id(execution_job)
     pause_event = _RUNTIME_PAUSE_EVENTS.setdefault(runtime_name, threading.Event())
     if runtime_name not in {"commandcode", "codex-overflow"}:
-      vram_required_mb = declared_vram_mb(initial)
+      vram_required_mb = declared_vram_mb(execution_job)
       shared = bool(
         (runtime_registry.get(runtime_name) or {}).get("concurrencySafe", False)
         and vram_required_mb > 0
@@ -14558,8 +15805,11 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
         gate.acquire(
           shared,
           vram_required_mb,
-          can_share=lambda reserved: shared_vram_can_admit(device_id, vram_required_mb, reserved)
-          if shared else None,
+          can_share=(
+            (lambda reserved: True if vram_required_mb <= 0
+             else shared_vram_can_admit(device_id, vram_required_mb, reserved))
+            if shared else None
+          ),
           cancel_event=cancel_event,
           pause_event=pause_event,
           rehome_event=rehome_event,
@@ -14650,8 +15900,8 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
             return
           _RUNNING_JOB_IDS.setdefault(device_id, set()).add(remote_job_id)
           state._RUNNING_JOB_ID = remote_job_id
-          runtime_name = normalize_text(job.get("runtimeName"))
-          call_identity = job_call_identity(job)
+          runtime_name = normalize_text(execution_job.get("runtimeName"))
+          call_identity = job_call_identity(execution_job)
           execution_host_id = normalize_text(job.get("executionHostId"))
       if not pause_before_start:
         break
@@ -14829,11 +16079,11 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
         record_job_progress(remote_job_id)
       record_queue_transition(execution_host_id, "started")
       execution_started = time.monotonic()
-    if normalize_text(job.get("runtimeName")).lower() == "glimmer":
+    if normalize_text(execution_job.get("runtimeName")).lower() == "glimmer":
       # Gate held and slot idle: save the previous session's KV, then
       # restore this session's snapshot when one exists. Best-effort.
       try:
-        snapshot_result = glimmer_snapshot_switch(job, runtime_registry)
+        snapshot_result = glimmer_snapshot_switch(execution_job, runtime_registry)
         if snapshot_result:
           with _LOCK:
             current = _JOBS.get(remote_job_id)
@@ -14846,15 +16096,186 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
       except Exception as err:
         print(f"[gpu-housekeeper] glimmer snapshot switch failed (continuing cold): {normalize_text(err)}", flush=True)
 
+    if compacted:
+      active_chat_job = dict(execution_job)
+      active_spec = dict(execution_job.get("jobSpec") if isinstance(execution_job.get("jobSpec"), dict) else {})
+      active_payload = dict(active_spec.get("payload") if isinstance(active_spec.get("payload"), dict) else {})
+      compact_spec = compacted.get("jobSpec") if isinstance(compacted.get("jobSpec"), dict) else {}
+      compact_payload = compact_spec.get("payload") if isinstance(compact_spec.get("payload"), dict) else {}
+      if isinstance(compact_payload.get("messages"), list):
+        active_payload["messages"] = compact_payload["messages"]
+      active_spec["payload"] = active_payload
+      active_chat_job["jobSpec"] = active_spec
+    else:
+      active_chat_job = execution_job
     try:
-      result = execute_job(
-        compacted or job,
-        runtime_registry,
-        on_capacity_wait=wait_for_capacity,
-        on_capacity_ready=capacity_ready,
-        cancel_event=cancel_event,
-        pause_event=pause_event
-      )
+      recovery_external_backends: Optional[List[str]] = None
+      result = None
+      while True:
+        try:
+          result = execute_job(
+            active_chat_job,
+            runtime_registry,
+            on_capacity_wait=wait_for_capacity,
+            on_capacity_ready=capacity_ready,
+            cancel_event=cancel_event,
+            pause_event=pause_event
+          )
+          break
+        except (RuntimePausedError, CancelledJobError, RehomeRequestedError):
+          raise
+        except Exception as err:
+          if cancel_event.is_set():
+            raise CancelledJobError("job cancelled during execution") from err
+          if (
+            not failure_recovery_eligible(active_chat_job)
+            or not failure_recovery_error_recoverable(err)
+          ):
+            raise
+          recovery = failure_recovery_record_error(active_chat_job, err)
+          recovery["lastError"] = normalize_text(err) or "job failed"
+          attempts = int(recovery.get("attempts") or 0)
+          print(
+            f"[gpu-housekeeper] chat job {remote_job_id} attempt failed: "
+            f"{normalize_text(err)}; recovery attempt {attempts}",
+            flush=True
+          )
+
+          # 1. One local retry: a transient stream close or a runtime that
+          # needs its start action can succeed without moving the job.
+          if int(recovery.get("localRetries") or 0) < 1 and attempts <= FAILURE_RECOVERY_MAX_ATTEMPTS:
+            recovery["localRetries"] = 1
+            with _LOCK:
+              current = _JOBS.get(remote_job_id)
+              if current:
+                current["failureRecovery"] = recovery
+                current["message"] = (
+                  f"recovering after runtime error: {normalize_text(err)[:160]} (local retry)"
+                )
+                current["phase"] = "recovering"
+                current["phaseAt"] = utc_now_iso()
+                _JOB_PROGRESS.pop(remote_job_id, None)
+                record_job_progress(remote_job_id)
+                try:
+                  persist_durable_job(current)
+                except Exception as persist_error:
+                  print(
+                    f"[gpu-housekeeper] could not persist recovery attempt {remote_job_id}: "
+                    f"{normalize_text(persist_error)}",
+                    flush=True
+                  )
+            print(
+              f"[gpu-housekeeper] retrying {remote_job_id} locally after: {normalize_text(err)}",
+              flush=True
+            )
+            continue
+
+          # 2. Transfer to another local peer when one can serve the request.
+          forward_target = active_chat_job
+          if (
+            is_logical_llm_pool_job(initial)
+            and normalize_text(initial.get("runtimeName")).lower() == "llm"
+          ):
+            # Keep the origin's pool contract: the proxy record stays logical
+            # llm (forward_job_to_peer rewrites only the peer envelope).
+            forward_target = dict(initial)
+            forward_target["failureRecovery"] = recovery
+          if attempts <= FAILURE_RECOVERY_MAX_ATTEMPTS and forward_failed_chat_job(
+            forward_target,
+            runtime_registry,
+            normalize_text(state.HOST_ID) or execution_host_id,
+            err
+          ):
+            outcome = "rehomed"
+            return
+
+          # 3. Fail over to a configured external provider. Each backend is
+          # tried once and the job keeps its id/chunk history; DSH reconciles
+          # the canonical final response over any partial attempt output.
+          if recovery_external_backends is None:
+            recovery_external_backends = failure_recovery_external_backends(active_chat_job, recovery)
+          external_succeeded = False
+          while recovery_external_backends:
+            backend = recovery_external_backends.pop(0)
+            prepare_failure_external_job(active_chat_job, backend)
+            with _LOCK:
+              current = _JOBS.get(remote_job_id)
+              if current:
+                if current is not active_chat_job and normalize_text(current.get("runtimeName")).lower() != "llm":
+                  for key in ("runtimeName", "profileName", "deviceId", "failureFailoverBackend"):
+                    if key in active_chat_job:
+                      current[key] = active_chat_job.get(key)
+                current["failureRecovery"] = recovery
+                current["message"] = (
+                  f"failed over to external provider {backend} after runtime error: "
+                  f"{normalize_text(err)[:140]}"
+                )
+                current["phase"] = "recovering"
+                current["phaseAt"] = utc_now_iso()
+                try:
+                  persist_durable_job(current)
+                except Exception as persist_error:
+                  print(
+                    f"[gpu-housekeeper] could not persist external failover {remote_job_id}: "
+                    f"{normalize_text(persist_error)}",
+                    flush=True
+                  )
+            if gate_held:
+              gate.release(shared, vram_required_mb)
+              gate_held = False
+            print(
+              f"[gpu-housekeeper] failing over {remote_job_id} to {backend} after: "
+              f"{normalize_text(err)}",
+              flush=True
+            )
+            try:
+              result = execute_failure_external_job(
+                active_chat_job, runtime_registry, backend, cancel_event=cancel_event
+              )
+              if cancel_event.is_set():
+                raise CancelledJobError("job cancelled during execution")
+              external_succeeded = True
+              break
+            except (RuntimePausedError, CancelledJobError, RehomeRequestedError):
+              raise
+            except Exception as external_err:
+              if cancel_event.is_set():
+                raise CancelledJobError("job cancelled during external failover") from external_err
+              failure_recovery_record_error(active_chat_job, external_err, backend=backend)
+              recovery["lastError"] = normalize_text(external_err) or "external provider failed"
+              print(
+                f"[gpu-housekeeper] external failover {backend} failed for {remote_job_id}: "
+                f"{normalize_text(external_err)}",
+                flush=True
+              )
+          if external_succeeded:
+            break
+          failure_recovery_restore_original(active_chat_job, recovery)
+          with _LOCK:
+            current = _JOBS.get(remote_job_id)
+            if current:
+              original = recovery.get("original") if isinstance(recovery.get("original"), dict) else {}
+              if current is not active_chat_job and normalize_text(current.get("runtimeName")).lower() != "llm":
+                for key in ("runtimeName", "profileName", "deviceId"):
+                  if key in original:
+                    current[key] = original[key]
+                current.pop("failureFailoverBackend", None)
+              current["failureRecovery"] = recovery
+              try:
+                persist_durable_job(current)
+              except Exception:
+                pass
+          failed_backends = recovery.get("failedBackends") if isinstance(
+            recovery.get("failedBackends"), list
+          ) else []
+          summary = normalize_text(err) or "job failed"
+          if failed_backends:
+            summary = f"{summary}; failover exhausted ({', '.join(failed_backends)})"
+          raise RuntimeError(summary) from err
+      # Some local and external chat backends occasionally emit DSML tool-call
+      # markup as message text. Normalize it here for non-streaming routes and
+      # for streams whose provider did not go through openai_stream_response.
+      result = normalize_chat_result_dsml(result, active_chat_job)
       if cancel_event.is_set():
         raise CancelledJobError("job cancelled during execution")
       call_result = result
@@ -14897,8 +16318,8 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
             except Exception as persist_error:
               print(f"[gpu-housekeeper] could not persist failed job {remote_job_id}: {normalize_text(persist_error)}", flush=True)
     finally:
-      if normalize_text(job.get("runtimeName")).lower() == "glimmer":
-        note_glimmer_job_outcome(normalize_text(job.get("runtimeName")).lower(), job, outcome)
+      if normalize_text(execution_job.get("runtimeName")).lower() == "glimmer":
+        note_glimmer_job_outcome(normalize_text(execution_job.get("runtimeName")).lower(), execution_job, outcome)
       if execution_started is not None and call_identity:
         try:
           generation = ollama_generation_metrics(call_result) if call_identity["runtimeName"] == "ollama" else {}
@@ -15945,18 +17366,12 @@ def main() -> None:
           ).start()
         set_startup_status("restoring", phase="restoring queued jobs")
         restored_job_ids = restore_persisted_jobs()
-        set_startup_status("restoring", phase="backfilling call observations from durable job records")
-        try:
-          backfill_call_observations_from_durable_jobs()
-        except Exception as err:
-          print(f"[gpu-housekeeper] call-observation backfill failed: {normalize_text(err)}", flush=True)
-        set_startup_status("restoring", phase="warming metrics cache")
         global _metrics_cache
+        # Expose peer capability and dispatch immediately; the expensive
+        # historical observation scans run after ready in the background so
+        # external offload/recovery never waits for local metrics warming.
         _metrics_cache = MetricsCache(pya_loading_dir())
-        _metrics_cache.refresh()
-        invalidate_routing_estimate_snapshot()
         set_startup_status("restoring", phase="starting background loops")
-        threading.Thread(target=_metrics_cache.reconcile, name="metrics-refresh", daemon=True).start()
         threading.Thread(
           target=ollama_gpu_watchdog_loop,
           args=(state.RUNTIME_REGISTRY,),
@@ -15998,6 +17413,24 @@ def main() -> None:
         for remote_job_id in restored_job_ids:
           start_registered_job(remote_job_id, state.RUNTIME_REGISTRY)
         set_startup_status("ready", restored_jobs=len(minimal_jobs()))
+
+        def warm_startup_observations() -> None:
+          try:
+            backfill_call_observations_from_durable_jobs()
+          except Exception as err:
+            print(f"[gpu-housekeeper] call-observation backfill failed: {normalize_text(err)}", flush=True)
+          try:
+            _metrics_cache.refresh()
+            invalidate_routing_estimate_snapshot()
+          except Exception as err:
+            print(f"[gpu-housekeeper] startup metrics warm failed: {normalize_text(err)}", flush=True)
+          threading.Thread(target=_metrics_cache.reconcile, name="metrics-refresh", daemon=True).start()
+
+        threading.Thread(
+          target=warm_startup_observations,
+          name="gpu-startup-observations",
+          daemon=True
+        ).start()
         ollama_entry = state.RUNTIME_REGISTRY.get("ollama") or {}
         if normalize_text(ollama_entry.get("runtimeMode")).lower() == "native-ollama":
           threading.Thread(
