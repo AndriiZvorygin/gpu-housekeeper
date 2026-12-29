@@ -93,6 +93,8 @@ from state import (
   _NATIVE_RUNTIME_LOCK,
   _NATIVE_RUNTIME_PROCESSES,
   _OLLAMA_MODEL_CATALOG_CACHE,
+  _DISCOVERED_PEERS,
+  _DISCOVERED_PEERS_LOCK,
   _PEER_HEALTH,
   _PEER_QWEN4_MODELS,
   _PEER_QWEN4_MODELS_LOCK,
@@ -199,6 +201,8 @@ DEFAULT_LATENCY_GUIDELINE_INTERVAL_SECONDS = 5.0
 # overflow instead of retrying a rejecting peer every sweep interval.
 REHOME_FAILED_PEER_COOLDOWN_SECONDS = 30.0
 DEFAULT_PEER_TIMEOUT_MS = 5000
+MAX_DISCOVERED_PEERS = 64
+MAX_PEER_ENDPOINTS_PER_HOST = 8
 DEFAULT_PEER_SUBMIT_RETRY_SECONDS = 300
 DEFAULT_PEER_FAILURE_LIMIT = 3
 DEFAULT_PEER_COOLDOWN_SECONDS = 60
@@ -2516,6 +2520,7 @@ def probe_peer_health(peer_host_id: str, peer_urls: str) -> Dict[str, Any]:
       response = peer_request_json(peer_url, "/health", timeout_ms=peer_timeout_ms())
       if normalize_text(response.get("status")).lower() not in {"ok", "healthy"}:
         raise RuntimeError(normalize_text(response.get("status")) or "peer health check returned no healthy status")
+      learn_peers_from_snapshot(peer_host_id, response)
       record_peer_success(peer_host_id)
       return {"hostId": peer_host_id, "status": "available", "url": peer_url}
     except Exception as err:
@@ -2549,8 +2554,107 @@ def parse_peer_registry(raw: str = "") -> Dict[str, str]:
   return peers
 
 
+def _peer_host_id_valid(host_id: str) -> bool:
+  return bool(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", host_id))
+
+
+def _peer_url_endpoints(value: Any) -> List[str]:
+  """Validate and normalize one peer's advertised http(s) endpoints."""
+  if isinstance(value, str):
+    candidates = value.split("|")
+  elif isinstance(value, (list, tuple)):
+    candidates = list(value)
+  else:
+    return []
+  endpoints: List[str] = []
+  for candidate in candidates:
+    url = normalize_text(candidate).rstrip("/")
+    if not url or len(url) > 512 or any(character.isspace() for character in url):
+      continue
+    if not url.startswith(("http://", "https://")):
+      continue
+    if url not in endpoints:
+      endpoints.append(url)
+    if len(endpoints) >= MAX_PEER_ENDPOINTS_PER_HOST:
+      break
+  return endpoints
+
+
+def _merge_peer_urls(existing: str, advertised: List[str]) -> tuple[str, bool]:
+  endpoints = _peer_url_endpoints(existing)
+  changed = False
+  for url in advertised:
+    if url not in endpoints:
+      endpoints.append(url)
+      changed = True
+  return "|".join(endpoints), changed
+
+
 def configured_peers() -> Dict[str, str]:
-  return parse_peer_registry(os.environ.get("GPU_HOUSEKEEPER_PEERS", ""))
+  """Return seed peers merged with peers discovered from other peers."""
+  peers = parse_peer_registry(os.environ.get("GPU_HOUSEKEEPER_PEERS", ""))
+  with state._DISCOVERED_PEERS_LOCK:
+    discovered = dict(state._DISCOVERED_PEERS)
+  for host_id, url in discovered.items():
+    merged, _ = _merge_peer_urls(peers.get(host_id, ""), _peer_url_endpoints(url))
+    if merged:
+      peers[host_id] = merged
+  return peers
+
+
+def federation_peer_entries(peers: Optional[Dict[str, str]] = None) -> List[Dict[str, str]]:
+  known = peers if isinstance(peers, dict) else configured_peers()
+  return [
+    {"hostId": host_id, "url": url}
+    for host_id, url in known.items()
+    if url
+  ]
+
+
+def learn_peers_from_snapshot(source_host_id: str, payload: Any) -> List[str]:
+  """Merge peers advertised in a peer's /health or /snapshot federation map.
+
+  The configured seed list is only a hint: any known peer can introduce more
+  peers, and every host re-advertises its merged set so discovery is
+  transitive. Self, malformed host ids/URLs and duplicate endpoints are
+  ignored; the discovered map only grows and is bounded.
+  """
+  if not isinstance(payload, dict):
+    return []
+  federation = payload.get("federation") if isinstance(payload.get("federation"), dict) else {}
+  raw_peers = federation.get("peers")
+  if not isinstance(raw_peers, list):
+    raw_peers = payload.get("peers") if isinstance(payload.get("peers"), list) else []
+  self_host = normalize_text(state.HOST_ID).lower()
+  added: List[str] = []
+  with state._DISCOVERED_PEERS_LOCK:
+    known = configured_peers()
+    for item in raw_peers:
+      if not isinstance(item, dict):
+        continue
+      host_id = normalize_text(item.get("hostId")).lower()
+      if not host_id or host_id == self_host or not _peer_host_id_valid(host_id):
+        continue
+      advertised = _peer_url_endpoints(item.get("url"))
+      if not advertised:
+        continue
+      existing = known.get(host_id, "")
+      merged, changed = _merge_peer_urls(existing, advertised)
+      if not merged or (existing and not changed):
+        continue
+      if host_id not in state._DISCOVERED_PEERS and len(state._DISCOVERED_PEERS) >= MAX_DISCOVERED_PEERS:
+        continue
+      state._DISCOVERED_PEERS[host_id] = merged
+      known[host_id] = merged
+      if host_id not in added:
+        added.append(host_id)
+  if added:
+    print(
+      f"[gpu-housekeeper] learned peers from {normalize_text(source_host_id) or 'peer'}: "
+      f"{', '.join(added)}",
+      flush=True
+    )
+  return added
 
 
 def peer_route_candidate_with_fallback(
@@ -4027,6 +4131,7 @@ def peer_route_candidate(
   snapshot_data: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
   snapshot = snapshot_data if isinstance(snapshot_data, dict) else peer_request_json(peer_url, "/snapshot", timeout_ms=peer_timeout_ms())
+  learn_peers_from_snapshot(peer_host_id, snapshot)
   peer_queue_depth = peer_snapshot_queue_depth(snapshot)
   runtime_name = normalize_text(job.get("runtimeName")).lower()
   candidate_job = job
@@ -5408,6 +5513,7 @@ def codex_overflow_peer_target(job: Dict[str, Any]) -> Dict[str, Any]:
       snapshot = peer_request_json(endpoints[0], "/snapshot", timeout_ms=peer_timeout_ms())
     except Exception:
       continue
+    learn_peers_from_snapshot(peer_host_id, snapshot)
     if snapshot.get("codexOverflow"):
       return {
         "hostId": peer_host_id,
@@ -5431,6 +5537,7 @@ def commandcode_overflow_peer_target(job: Dict[str, Any]) -> Dict[str, Any]:
       snapshot = peer_request_json(endpoints[0], "/snapshot", timeout_ms=peer_timeout_ms())
     except Exception:
       continue
+    learn_peers_from_snapshot(peer_host_id, snapshot)
     if snapshot.get("commandcodeOverflow"):
       return {
         "hostId": peer_host_id,
@@ -5657,6 +5764,7 @@ def llm_pool_route_candidates(
       record_peer_failure(peer_name, reason)
       candidates.append({"hostId": peer_name, "available": False, "immediate": False, "reason": reason})
       continue
+    learn_peers_from_snapshot(peer_name, endpoint_snapshot)
     record_peer_success(peer_name)
     statuses = endpoint_snapshot.get("runtimes") if isinstance(endpoint_snapshot.get("runtimes"), list) else []
     ollama_catalog = endpoint_snapshot.get("ollamaModelCatalog") if isinstance(endpoint_snapshot.get("ollamaModelCatalog"), dict) else {}
@@ -6229,10 +6337,7 @@ def make_snapshot(host_id: str) -> Dict[str, Any]:
       "enabled": bool(configured_peers()),
       "acceptsForwarded": parse_bool_env("GPU_HOUSEKEEPER_ACCEPT_FORWARDED", True),
       "peerHealth": peer_health_snapshot(),
-      "peers": [
-        {"hostId": peer_host_id, "url": peer_url}
-        for peer_host_id, peer_url in configured_peers().items()
-      ],
+      "peers": federation_peer_entries(),
       "qwen4HostAliases": qwen4_host_alias_report()
     },
     "routingMetrics": routing_metrics(),
@@ -15610,6 +15715,7 @@ def summary_capacity(registry, host):
         snapshot = peer_request_json(url, "/snapshot", timeout_ms=peer_timeout_ms())
       except Exception:
         continue
+      learn_peers_from_snapshot(peer, snapshot)
       for entry in snapshot.get("runtimes", []):
         if entry.get("status") == "running":
           consider(entry.get("runtimeName"), entry.get("openaiModelId") or entry.get("model"), entry.get("contextLength"))
@@ -16886,6 +16992,10 @@ class Handler(BaseHTTPRequestHandler):
         "dispatchPaused": dispatch_paused(),
         "acceptingJobs": True,
         "startup": startup,
+        "federation": {
+          "enabled": bool(configured_peers()),
+          "peers": federation_peer_entries()
+        },
         "timestamp": utc_now_iso()
       })
       return

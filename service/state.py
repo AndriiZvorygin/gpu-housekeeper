@@ -139,6 +139,11 @@ _ROUTING_ESTIMATE_CACHE_LOCK = threading.Lock()
 _ROUTING_ESTIMATE_CACHE: Dict[str, Dict[str, Any]] = {}
 _ROUTING_ESTIMATE_CACHE_TTL_SEC = 5.0
 _PEER_HEALTH: Dict[str, Dict[str, Any]] = {}
+# Peers learned from other peers' federation advertisements. The configured
+# GPU_HOUSEKEEPER_PEERS list is only a seed/hint; this map lets the fleet mesh
+# itself without every host naming every other host upfront.
+_DISCOVERED_PEERS: Dict[str, str] = {}
+_DISCOVERED_PEERS_LOCK = threading.RLock()
 
 DEFAULT_OLLAMA_MODEL_STORE_PATH = "/root/.ollama"
 DEFAULT_OLLAMA_GPU_STARTUP_GRACE_SECONDS = 60

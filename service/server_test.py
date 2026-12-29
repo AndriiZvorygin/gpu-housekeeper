@@ -5440,10 +5440,12 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.orig_persist_durable_job = server.persist_durable_job
     self.orig_host_id = server.state.HOST_ID
     self.orig_peer_health = {key: dict(value) for key, value in server._PEER_HEALTH.items()}
+    self.orig_discovered_peers = {key: value for key, value in server._DISCOVERED_PEERS.items()}
     self.orig_accept_forwarded = os.environ.get("GPU_HOUSEKEEPER_ACCEPT_FORWARDED")
     self.orig_peer_failure_limit = os.environ.get("GPU_HOUSEKEEPER_PEER_FAILURE_LIMIT")
     self.orig_peer_cooldown = os.environ.get("GPU_HOUSEKEEPER_PEER_COOLDOWN_SEC")
     server._JOBS.clear()
+    server._DISCOVERED_PEERS.clear()
     server._PEER_HEALTH.clear()
     server._PEER_ROUTE_CACHE.clear()
     server._PEER_ROUTE_INFLIGHT.clear()
@@ -5479,6 +5481,8 @@ class HousekeeperFederationTests(unittest.TestCase):
     server.state.HOST_ID = self.orig_host_id
     server._PEER_HEALTH.clear()
     server._PEER_HEALTH.update(self.orig_peer_health)
+    server._DISCOVERED_PEERS.clear()
+    server._DISCOVERED_PEERS.update(self.orig_discovered_peers)
     if self.orig_accept_forwarded is None:
       os.environ.pop("GPU_HOUSEKEEPER_ACCEPT_FORWARDED", None)
     else:
@@ -5981,6 +5985,82 @@ class HousekeeperFederationTests(unittest.TestCase):
         "macstudio": "http://[eb22::1]:18886|http://host-gateway:18887"
       }
     )
+
+  def test_configured_peers_merge_seed_hints_with_discovered_peers(self):
+    with patch.dict(os.environ, {"GPU_HOUSEKEEPER_PEERS": "seed=http://seed:18886"}, clear=False):
+      server._DISCOVERED_PEERS.update({
+        "swac": "http://swac:18886",
+        "macstudio": "http://macstudio:18886",
+        "seed": "http://seed:18886|http://seed-alt:18886"
+      })
+      peers = server.configured_peers()
+    self.assertEqual(peers["seed"], "http://seed:18886|http://seed-alt:18886")
+    self.assertEqual(peers["swac"], "http://swac:18886")
+    self.assertEqual(peers["macstudio"], "http://macstudio:18886")
+
+  def test_learn_peers_from_snapshot_is_transitive_and_filters_invalid_entries(self):
+    with patch.dict(os.environ, {"GPU_HOUSEKEEPER_PEERS": "seed=http://seed:18886"}, clear=False):
+      added = server.learn_peers_from_snapshot("seed", {
+        "federation": {"peers": [
+          {"hostId": "swac", "url": "http://swac:18886"},
+          {"hostId": "mriczo", "url": "http://mriczo:18886"},
+          {"hostId": "macstudio", "url": "http://macstudio:18886/"},
+          {"hostId": "bad host", "url": "http://bad:18886"},
+          {"hostId": "evil", "url": "ftp://evil"},
+          {"hostId": "swac", "url": "http://swac:18886"}
+        ]}
+      })
+      self.assertEqual(added, ["swac", "macstudio"])
+      self.assertNotIn("mriczo", server._DISCOVERED_PEERS)
+      self.assertNotIn("bad host", server._DISCOVERED_PEERS)
+      self.assertNotIn("evil", server._DISCOVERED_PEERS)
+      # A peer discovered in the first hop advertises another peer in its own
+      # snapshot; the seed-only host then learns it transitively.
+      second = server.learn_peers_from_snapshot("swac", {
+        "federation": {"peers": [
+          {"hostId": "peer3", "url": "http://peer3:18886"},
+          {"hostId": "macstudio", "url": "http://macstudio:18886"}
+        ]}
+      })
+      self.assertEqual(second, ["peer3"])
+      peers = server.configured_peers()
+    self.assertEqual(set(peers), {"seed", "swac", "macstudio", "peer3"})
+    self.assertEqual(peers["macstudio"], "http://macstudio:18886")
+
+  def test_peer_health_response_teaches_discovered_peers(self):
+    server._DISCOVERED_PEERS.clear()
+    server.peer_request_json = lambda *_args, **_kwargs: {
+      "status": "ok",
+      "peerHealth": [],
+      "federation": {"enabled": True, "peers": [
+        {"hostId": "swac", "url": "http://swac:18886"},
+        {"hostId": "mriczo", "url": "http://mriczo:18886"}
+      ]}
+    }
+    with patch.dict(os.environ, {"GPU_HOUSEKEEPER_PEERS": "seed=http://seed:18886"}, clear=False):
+      result = server.probe_peer_health("seed", "http://seed:18886")
+      peers = server.configured_peers()
+    self.assertEqual(result["status"], "available")
+    self.assertIn("swac", peers)
+    self.assertNotIn("mriczo", server._DISCOVERED_PEERS)
+
+  def test_health_endpoint_advertises_seed_and_discovered_peers(self):
+    listener = server.create_housekeeper_server("127.0.0.1", 0)
+    listener_thread = threading.Thread(target=listener.serve_forever, daemon=True)
+    listener_thread.start()
+    root = f"http://127.0.0.1:{listener.server_address[1]}"
+    try:
+      with patch.dict(os.environ, {"GPU_HOUSEKEEPER_PEERS": "seed=http://seed:18886"}, clear=False), \
+           patch.object(server, "parse_nvidia_smi", return_value={"available": True, "backend": "nvidia", "devices": []}):
+        server._DISCOVERED_PEERS.update({"swac": "http://swac:18886"})
+        health = json.loads(urlopen(f"{root}/health", timeout=2).read().decode("utf-8"))
+    finally:
+      listener.shutdown()
+      listener.server_close()
+      listener_thread.join(timeout=2)
+    peers = {item["hostId"]: item["url"] for item in health["federation"]["peers"]}
+    self.assertEqual(peers["seed"], "http://seed:18886")
+    self.assertEqual(peers["swac"], "http://swac:18886")
 
   def test_peer_route_tries_ipv6_endpoint_before_ipv4_fallback(self):
     ipv6_url = "http://[eb22:3b21:3111:aca8::1]:18886"
