@@ -16,5 +16,6 @@ su name codex overflow efforts ob text "[\"high\"]" ya
 su name commandcode overflow models ob text "[\"command-code-latest\"]" ya
 su name commandcode overflow efforts ob text "[\"xhigh\"]" ya
 su name commandcode overflow effort models ob text "[\"deepseek/deepseek-v4.1-flash\"]" ya
+su name commandcode overflow blacklist ob text "[\"gpt-*\"]" ya
 su name commandcode overflow threshold ob num 3 ya
 prah

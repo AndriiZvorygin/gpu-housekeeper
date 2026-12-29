@@ -487,6 +487,7 @@ class RoutingTableTests(unittest.TestCase):
     "commandcodeOverflowModels": ["default-model"],
     "commandcodeOverflowEfforts": ["xhigh"],
     "commandcodeOverflowEffortModels": ["deepseek/deepseek-v4.1-flash"],
+    "commandcodeOverflowBlacklist": ["gpt-*"],
     "commandcodeOverflowThreshold": 3,
   }
 
@@ -500,7 +501,8 @@ class RoutingTableTests(unittest.TestCase):
     self.assertEqual(table["codexOverflow"], {"model": "gpt-6-luna", "effort": "xhigh", "efforts": ["high"]})
     self.assertEqual(table["commandcodeOverflow"], {
       "models": ["default-model"], "efforts": ["xhigh"],
-      "effortModels": ["deepseek/deepseek-v4.1-flash"], "threshold": 3})
+      "effortModels": ["deepseek/deepseek-v4.1-flash"],
+      "blacklist": ["gpt-*"], "threshold": 3})
     self.assertIsNone(table["poolRuntimes"])
 
   def test_overflow_effort_partitions_and_effort_models(self):
@@ -517,6 +519,23 @@ class RoutingTableTests(unittest.TestCase):
     table = self.build({"codex overflow efforts": "[]", "commandcode overflow efforts": "[]"})
     self.assertEqual(table["codexOverflow"]["efforts"], [])
     self.assertEqual(table["commandcodeOverflow"]["efforts"], [])
+
+  def test_commandcode_blacklist_filters_gpt_ids_from_all_lists(self):
+    table = self.build({
+      "commandcode overflow models": '["deepseek/deepseek-v4.1-flash", "gpt-6-luna", "gpt-5.6-sol"]',
+      "commandcode overflow effort models": '["deepseek/deepseek-v4.1-flash", "gpt-6-luna"]',
+    })
+    self.assertEqual(table["commandcodeOverflow"]["models"], ["deepseek/deepseek-v4.1-flash"])
+    self.assertEqual(table["commandcodeOverflow"]["effortModels"], ["deepseek/deepseek-v4.1-flash"])
+    self.assertEqual(table["commandcodeOverflow"]["blacklist"], ["gpt-*"])
+
+  def test_commandcode_blacklist_field_overrides_fallback(self):
+    table = self.build({
+      "commandcode overflow blacklist": '["stealth/*"]',
+    })
+    self.assertEqual(table["commandcodeOverflow"]["blacklist"], ["stealth/*"])
+    self.assertEqual(table["commandcodeOverflow"]["models"], ["default-model"])
+    self.assertEqual(table["commandcodeOverflow"]["effortModels"], ["deepseek/deepseek-v4.1-flash"])
 
   def test_table_wins_over_fallbacks(self):
     table = self.build({

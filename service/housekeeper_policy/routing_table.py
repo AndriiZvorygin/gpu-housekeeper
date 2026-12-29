@@ -82,6 +82,25 @@ def _list_field(fields: Dict[str, Any], key: str, fallback: Optional[List[str]])
     return parsed if parsed is not None else fallback
 
 
+def _drop_blacklisted(models: List[str], blacklist: List[str]) -> List[str]:
+    """Drop model ids named by ``blacklist`` (exact id or ``prefix*`` glob).
+
+    CommandCode serves GPT ids (``gpt-6-luna``) at CommandCode rates; the
+    GPT ids belong to the OpenAI Codex route, so overflow must never pick
+    them from the CommandCode lists even when a field or env adds them.
+    """
+    if not blacklist:
+        return list(models)
+    kept: List[str] = []
+    for model in models:
+        if any(model == pattern
+               or (pattern.endswith("*") and model.startswith(pattern[:-1]))
+               for pattern in blacklist):
+            continue
+        kept.append(model)
+    return kept
+
+
 def build_routing_table(fields: Dict[str, Any], fallbacks: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize routing.pya ``fields`` over ``fallbacks`` (env/defaults).
 
@@ -109,6 +128,15 @@ def build_routing_table(fields: Dict[str, Any], fallbacks: Dict[str, Any]) -> Di
     commandcode_effort_models = _list_field(
         fields, "commandcode overflow effort models",
         list(fallback("commandcodeOverflowEffortModels") or []))
+    commandcode_blacklist = _list_field(
+        fields, "commandcode overflow blacklist",
+        list(fallback("commandcodeOverflowBlacklist") or []))
+    commandcode_models = _drop_blacklisted(
+        commandcode_models or list(fallback("commandcodeOverflowModels") or []),
+        commandcode_blacklist)
+    commandcode_effort_models = _drop_blacklisted(
+        commandcode_effort_models or list(fallback("commandcodeOverflowEffortModels") or []),
+        commandcode_blacklist)
     return {
         "routePriority": _integer(
             fields.get("route priority"), int(fallback("routePriority", 0) or 0),
@@ -140,12 +168,12 @@ def build_routing_table(fields: Dict[str, Any], fallbacks: Dict[str, Any]) -> Di
                 list(fallback("codexOverflowEfforts") or [])),
         },
         "commandcodeOverflow": {
-            "models": commandcode_models or list(fallback("commandcodeOverflowModels") or []),
+            "models": commandcode_models,
             "efforts": _list_field(
                 fields, "commandcode overflow efforts",
                 list(fallback("commandcodeOverflowEfforts") or [])),
-            "effortModels": commandcode_effort_models
-                or list(fallback("commandcodeOverflowEffortModels") or []),
+            "effortModels": commandcode_effort_models,
+            "blacklist": commandcode_blacklist,
             "threshold": _integer(
                 fields.get("commandcode overflow threshold"),
                 int(fallback("commandcodeOverflowThreshold", 3) or 3), minimum=1),

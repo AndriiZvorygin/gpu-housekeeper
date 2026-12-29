@@ -1224,6 +1224,13 @@ def routing_config() -> Dict[str, Any]:
           os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_EFFORT_MODELS")).split(",")
       if item.strip()
     ] or list(DEFAULT_COMMANDCODE_EFFORT_MODELS),
+    # CommandCode serves GPT ids (gpt-6-luna) at CommandCode rates; the GPT
+    # ids belong to the OpenAI Codex route, so overflow never picks them.
+    "commandcodeOverflowBlacklist": [
+      item.strip() for item in normalize_text(
+          os.environ.get("GPU_HOUSEKEEPER_COMMANDCODE_OVERFLOW_BLACKLIST")).split(",")
+      if item.strip()
+    ] or ["gpt-*"],
     "commandcodeOverflowThreshold": commandcode_overflow_threshold_env(),
   })
   if mtime is not None:
