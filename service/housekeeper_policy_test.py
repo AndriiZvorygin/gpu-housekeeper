@@ -537,6 +537,11 @@ class RoutingTableTests(unittest.TestCase):
     self.assertEqual(table["commandcodeOverflow"]["models"], ["default-model"])
     self.assertEqual(table["commandcodeOverflow"]["effortModels"], ["deepseek/deepseek-v4.1-flash"])
 
+  def test_empty_commandcode_list_still_falls_back_before_blacklist(self):
+    table = self.build({"commandcode overflow models": "[]", "commandcode overflow effort models": "[]"})
+    self.assertEqual(table["commandcodeOverflow"]["models"], ["default-model"])
+    self.assertEqual(table["commandcodeOverflow"]["effortModels"], ["deepseek/deepseek-v4.1-flash"])
+
   def test_table_wins_over_fallbacks(self):
     table = self.build({
       "queue wait seconds": 45,

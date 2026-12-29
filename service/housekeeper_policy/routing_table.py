@@ -131,12 +131,6 @@ def build_routing_table(fields: Dict[str, Any], fallbacks: Dict[str, Any]) -> Di
     commandcode_blacklist = _list_field(
         fields, "commandcode overflow blacklist",
         list(fallback("commandcodeOverflowBlacklist") or []))
-    commandcode_models = _drop_blacklisted(
-        commandcode_models or list(fallback("commandcodeOverflowModels") or []),
-        commandcode_blacklist)
-    commandcode_effort_models = _drop_blacklisted(
-        commandcode_effort_models or list(fallback("commandcodeOverflowEffortModels") or []),
-        commandcode_blacklist)
     return {
         "routePriority": _integer(
             fields.get("route priority"), int(fallback("routePriority", 0) or 0),
@@ -168,11 +162,15 @@ def build_routing_table(fields: Dict[str, Any], fallbacks: Dict[str, Any]) -> Di
                 list(fallback("codexOverflowEfforts") or [])),
         },
         "commandcodeOverflow": {
-            "models": commandcode_models,
+            "models": _drop_blacklisted(
+                commandcode_models or list(fallback("commandcodeOverflowModels") or []),
+                commandcode_blacklist),
             "efforts": _list_field(
                 fields, "commandcode overflow efforts",
                 list(fallback("commandcodeOverflowEfforts") or [])),
-            "effortModels": commandcode_effort_models,
+            "effortModels": _drop_blacklisted(
+                commandcode_effort_models or list(fallback("commandcodeOverflowEffortModels") or []),
+                commandcode_blacklist),
             "blacklist": commandcode_blacklist,
             "threshold": _integer(
                 fields.get("commandcode overflow threshold"),
