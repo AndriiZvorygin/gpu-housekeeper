@@ -14170,15 +14170,20 @@ def read_codex_auth_file(path: Optional[str] = None) -> Dict[str, Any]:
   return data if isinstance(data, dict) else {}
 
 
-def _jwt_claim_account_id(token: str) -> str:
+def _jwt_claims(token: str) -> Dict[str, Any]:
   try:
     import base64
     payload = token.split(".")[1]
     payload += "=" * (-len(payload) % 4)
     claims = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8"))
-    return normalize_text((claims.get("https://api.openai.com/auth") or {}).get("chatgpt_account_id"))
+    return claims if isinstance(claims, dict) else {}
   except Exception:
-    return ""
+    return {}
+
+
+def _jwt_claim_account_id(token: str) -> str:
+  claims = _jwt_claims(token)
+  return normalize_text((claims.get("https://api.openai.com/auth") or {}).get("chatgpt_account_id"))
 
 
 def codex_credentials() -> Dict[str, str]:
@@ -14195,7 +14200,19 @@ def codex_credentials() -> Dict[str, str]:
 
 
 def codex_auth_available() -> bool:
-  return bool(codex_credentials().get("accessToken"))
+  """True when this host holds a Codex access token that is still usable.
+
+  A token that exists but is expired must not count: a stale token makes
+  the local overflow path execute and fail with 403 instead of forwarding
+  the job to a peer whose key is still valid."""
+  access_token = codex_credentials().get("accessToken")
+  if not access_token:
+    return False
+  exp = _jwt_claims(access_token).get("exp")
+  if isinstance(exp, (int, float)):
+    # Small skew: a token about to expire is no better than an expired one.
+    return float(exp) > time.time() + 60
+  return True
 
 
 def _persist_refreshed_codex_tokens(new_tokens: Dict[str, str]) -> None:

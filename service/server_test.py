@@ -13324,6 +13324,58 @@ class CodexOverflowTests(unittest.TestCase):
     ids = {job["remoteJobId"] for job in server.external_overflow_eligible_jobs()}
     self.assertEqual(ids, {"low"})
 
+  def _jwt_with_exp(self, exp):
+    import base64
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode("utf-8")).decode("ascii")
+    return f"header.{payload}.sig"
+
+  def test_codex_auth_available_rejects_expired_token(self):
+    # A stale access token must not count as available: the host would
+    # execute locally and fail with 403 instead of forwarding to a peer
+    # whose key is still valid.
+    with patch.object(server, "codex_credentials", return_value={
+      "accessToken": self._jwt_with_exp(time.time() - 300)}), \
+         patch.object(server, "read_codex_auth_file", return_value={
+           "tokens": {"access_token": self._jwt_with_exp(time.time() - 300)}}):
+      self.assertFalse(server.codex_auth_available())
+
+  def test_codex_auth_available_accepts_fresh_token(self):
+    with patch.object(server, "codex_credentials", return_value={
+      "accessToken": self._jwt_with_exp(time.time() + 3600)}), \
+         patch.object(server, "read_codex_auth_file", return_value={
+           "tokens": {"access_token": self._jwt_with_exp(time.time() + 3600)}}):
+      self.assertTrue(server.codex_auth_available())
+
+  def test_codex_auth_available_without_exp_claim_stays_available(self):
+    with patch.object(server, "codex_credentials", return_value={
+      "accessToken": "header.eyJhdWQiOiJ4In0.sig"}):
+      self.assertTrue(server.codex_auth_available())
+
+  def test_stale_codex_token_overflows_to_capable_peer(self):
+    # End-to-end shape of the stale-key case: local auth is not usable,
+    # so the flagged job is forwarded to a peer advertising codex capacity.
+    flagged = {**self.job, "externalOverflow": True}
+    server._JOBS[self.job["remoteJobId"]] = flagged
+    target = {"hostId": "mriczo", "url": "http://mriczo:18886",
+              "deviceId": "codex-overflow", "available": True, "immediate": True}
+    forwarded = []
+    def fake_forward(payload, job, route):
+      forwarded.append((payload, job, route))
+      job["status"] = "running"
+      job["forwarded"] = True
+      server._JOBS[job["remoteJobId"]] = job
+      return {"accepted": True, "remoteJobId": job["remoteJobId"], "peerHostId": "mriczo"}
+    with patch.object(server, "codex_auth_available", return_value=False), \
+         patch.object(server, "codex_overflow_peer_target", return_value=target), \
+         patch.object(server, "forward_job_to_peer", side_effect=fake_forward), \
+         patch.object(server, "persist_durable_job"):
+      taken = server.try_external_overflow_job(self.job["remoteJobId"], {})
+    self.assertTrue(taken)
+    self.assertEqual(len(forwarded), 1)
+    stored = server._JOBS[self.job["remoteJobId"]]
+    self.assertTrue(stored["forwarded"])
+    self.assertEqual(forwarded[0][1]["runtimeName"], "codex-overflow")
+
   def test_llm_low_effort_overflows_to_commandcode_free_tier(self):
     job = {
       "remoteJobId": "llm-low-free-1", "status": "queued",
