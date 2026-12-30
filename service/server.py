@@ -47,6 +47,8 @@ from housekeeper_policy.models import (
   strata_model_aliases,
   host_pinned_pool_alias,
   host_strata_model_target,
+  host_pinned_glimmer_alias,
+  host_glimmer_model_target,
   resolve_glimmer_model,
   resolve_strata_model,
   job_with_resolved_model,
@@ -1695,6 +1697,10 @@ def openai_alias_route(model: str, runtime_registry: Dict[str, Dict[str, Any]]) 
   glimmer_model = normalize_text(glimmer_entry.get("openaiModelId")).lower()
   if normalized == "glimmer" or (glimmer_model and normalized == glimmer_model):
     return ("glimmer", "glimmer-chat", "glimmer")
+  if normalized.startswith("glimmer-"):
+    # A `glimmer-<host>` pin names its execution host; the alias itself is the
+    # profile name so the pin resolves after the envelope is rewritten.
+    return ("glimmer", "glimmer-chat", normalized)
   if normalized == "qwen4" or normalized.startswith("qwen4-"):
     return ("strata", "strata-chat", normalized)
   return None
@@ -4918,6 +4924,7 @@ def rehome_allowed(job: Dict[str, Any], host: str) -> bool:
   return (
     (not target_host_id or target_host_id == normalize_text(state.HOST_ID).lower())
     and not host_strata_model_target(job)
+    and not host_glimmer_model_target(job)
   )
 
 
@@ -5845,7 +5852,7 @@ def select_route(payload: Dict[str, Any], job: Dict[str, Any], runtime_registry:
   }
   # The envelope records the serving host as `executionHostId` before routing, so a
   # pin can be judged even when the caller passed no explicit host.
-  pinned_host_id = normalize_text(host_strata_model_target(job))
+  pinned_host_id = normalize_text(host_strata_model_target(job) or host_glimmer_model_target(job))
   local_host_id = normalize_text(host_id).lower() or normalize_text(job.get("executionHostId")).lower()
   if pinned_host_id and pinned_host_id != local_host_id and pinned_host_id not in configured_peers():
     return {
@@ -7029,7 +7036,7 @@ def submit_job(
       "originHostId": normalize_text(payload["routing"].get("originHostId")),
       "forwardDepth": route_forward_depth(payload), "visitedHosts": route_visited_hosts(payload)
     }
-  pin = host_strata_model_target(job)
+  pin = host_strata_model_target(job) or host_glimmer_model_target(job)
   if pin and not target_host_id:
     job["targetHostId"] = target_host_id = pin
     payload = {**payload, "targetHostId": pin}

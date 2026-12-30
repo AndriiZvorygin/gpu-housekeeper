@@ -103,6 +103,32 @@ def host_strata_model_target(job: Dict[str, Any]) -> Optional[str]:
   return pinned.pop() if len(pinned) == 1 else None
 
 
+def host_pinned_glimmer_alias(name: str) -> str:
+  """`<host>` from a `glimmer-<host>` pin, or "" for the bare alias and exact model IDs."""
+  text = normalize_text(name).lower()
+  if not text.startswith("glimmer-") or re.search(r"\d", text[8:]):
+    # Provider IDs such as `glimmer-1.5-30b` carry a quantization suffix.
+    return ""
+  return text[8:].replace("-", ".")
+
+
+def host_glimmer_model_target(job: Dict[str, Any]) -> Optional[str]:
+  """Return the host named by a `glimmer-<host>` request, or None for pool/exact requests."""
+  if normalize_text(job.get("runtimeName")).lower() != "glimmer":
+    return None
+  if any(normalize_text(name).lower() == "glimmer" for name in (
+    job.get("modelAlias"), job.get("modelRoutingName")
+  )):
+    return None
+  job_spec = job.get("jobSpec") if isinstance(job.get("jobSpec"), dict) else {}
+  payload = job_spec.get("payload") if isinstance(job_spec.get("payload"), dict) else {}
+  hosts = [host_pinned_glimmer_alias(job.get("profileName")), host_pinned_glimmer_alias(payload.get("model"))]
+  pinned = {host for host in hosts if host}
+  # Ambiguous pins (a profile naming one host and a payload model naming another)
+  # keep the normal pool path instead of guessing.
+  return pinned.pop() if len(pinned) == 1 else None
+
+
 def resolve_strata_model(
   profile_name: str,
   payload_model: str,

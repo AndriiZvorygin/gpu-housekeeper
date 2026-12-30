@@ -438,6 +438,7 @@ class HousekeeperOpenAIEndpointTests(unittest.TestCase):
     cases = [
       ("llm", "llm", "llm-chat", "llm"),
       ("glimmer", "glimmer", "glimmer-chat", "glimmer"),
+      ("glimmer-mriczo", "glimmer", "glimmer-chat", "glimmer-mriczo"),
       ("meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K", "glimmer", "glimmer-chat", "glimmer"),
       ("qwen4", "strata", "strata-chat", "qwen4"),
       ("qwen4-swac", "strata", "strata-chat", "qwen4-swac"),
@@ -6491,7 +6492,7 @@ class HousekeeperFederationTests(unittest.TestCase):
          patch.object(server, "peer_route_candidate_quick", return_value=peer), \
          patch.object(server, "routing_config", return_value={"maxQueueDepth": cap}):
       return server.select_route(
-        {}, {"runtimeName": "glimmer", "profileName": "glimmer-model", "jobSpec": {}},
+        {}, {"runtimeName": "glimmer", "profileName": "glimmer-30b", "jobSpec": {}},
         {"glimmer": {}}, "mriczo"
       )
 
@@ -8998,6 +8999,29 @@ class HousekeeperLatencyAndAffinityTests(unittest.TestCase):
       route = server.select_route({"targetHostId": "mriczo"}, job, {}, "mriczo")
     self.assertEqual(route["selected"]["hostId"], "mriczo")
     self.assertEqual(route["selectionPolicy"], "explicit-target")
+
+  def test_glimmer_host_pin_targets_only_pinned_host(self):
+    # `glimmer-mriczo` names its execution host: it queues locally even when
+    # busy (the exclusive queue), and is never rehomed to a peer.
+    job = {
+      "runtimeName": "glimmer", "profileName": "glimmer-mriczo",
+      "jobSpec": {"kind": "glimmer-chat", "payload": {"model": "glimmer"}}
+    }
+    self.assertEqual(server.host_glimmer_model_target(job), "mriczo")
+    busy_local = {"hostId": "mriczo", "available": True, "immediate": False, "busy": True}
+    with patch.object(server, "local_route_state", return_value=busy_local):
+      route = server.select_route({}, job, {"glimmer": {}}, "mriczo")
+    # Busy-but-available: the job queues on the pinned host's gate instead of
+    # being forwarded to a peer.
+    self.assertEqual(route["selected"]["hostId"], "mriczo")
+    self.assertEqual(route["selectionPolicy"], "explicit-target")
+    self.assertFalse(route["forwarded"])
+    self.assertFalse(server.rehome_allowed(job, "mriczo"))
+
+  def test_bare_glimmer_remains_rehomeable(self):
+    job = {"runtimeName": "glimmer", "profileName": "glimmer"}
+    self.assertIsNone(server.host_glimmer_model_target(job))
+    self.assertTrue(server.rehome_allowed(job, "mriczo"))
 
   def test_qwen4_busy_local_waits_for_warm_idle_peer_route_probe(self):
     job = {
