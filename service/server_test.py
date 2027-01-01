@@ -7085,6 +7085,33 @@ class HousekeeperFederationTests(unittest.TestCase):
     self.assertEqual(window["outputTokens"], 28)
     self.assertEqual(window["totalTokens"], 148)
 
+  def test_token_usage_canonicalizes_request_aliases_to_labelled_runtime_model(self):
+    recent = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    label = "Muse-Glimmer Ora 2.5bpw + DFlash-2 (Strata, 524k)"
+    observations = [
+      {
+        "outcome": "success", "observed timestamp": recent,
+        "host id": "mriczo", "runtime name": "glimmer", "model name": "glimmer-mriczo",
+        "job kind": "glimmer-chat", "prompt tokens": 100, "cached prompt tokens": 20, "output tokens": 10,
+      },
+      {
+        "outcome": "success", "observed timestamp": recent,
+        "host id": "mriczo", "runtime name": "glimmer", "model name": "glimmer",
+        "job kind": "glimmer-chat", "prompt tokens": 200, "cached prompt tokens": 50, "output tokens": 30,
+      },
+    ]
+    with patch.object(server.state, "RUNTIME_REGISTRY", {
+      "glimmer": {"openaiModelId": "muse-glimmer", "modelLabel": label}
+    }):
+      window = server.token_usage_window(observations=observations)
+    self.assertEqual(len(window["byModel"]), 1)
+    row = window["byModel"][0]
+    self.assertEqual(row["runtimeName"], "glimmer")
+    self.assertEqual(row["modelName"], "muse-glimmer")
+    self.assertEqual(row["modelLabel"], label)
+    self.assertEqual(row["jobCount"], 2)
+    self.assertEqual(row["totalTokens"], 340)
+
   def _write_call_observation_file(self, root, stamp, *, runtime="glimmer",
                                    model="meta-models/Muse-Glimmer-1.5-30B-INT4-Q4_K",
                                    outcome="success", observed_at=None, output=10,
@@ -12085,7 +12112,8 @@ class HousekeeperGlimmerRuntimeTests(unittest.TestCase):
   def test_status_advertises_configured_chat_capabilities_and_context(self):
     entries = {"glimmer": {
       **self.glimmer_entry(), "defaultContextLength": 131072,
-      "llmCapabilities": ["text", "tools"]
+      "llmCapabilities": ["text", "tools"],
+      "modelLabel": "Muse-Glimmer Ora 1.9bpw EXL3 (TabbyAPI, 131k)"
     }}
     with patch.object(
       server, "parse_runtime_status",
@@ -12100,6 +12128,7 @@ class HousekeeperGlimmerRuntimeTests(unittest.TestCase):
     self.assertEqual(glimmer["runtimeMode"], "llama.cpp-openai")
     self.assertTrue(glimmer["canStart"])
     self.assertIs(glimmer["visionAvailable"], False)
+    self.assertEqual(glimmer["modelLabel"], "Muse-Glimmer Ora 1.9bpw EXL3 (TabbyAPI, 131k)")
 
   def test_glimmer_runtime_is_not_a_qwen4_pool_member(self):
     self.assertEqual(server.runtime_qwen4_pool_model(self.glimmer_entry()), "")

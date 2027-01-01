@@ -894,11 +894,14 @@ def token_usage_window(
       bucket["outputTokens"] += output
     model_name = normalize_text(record.get("model name"))
     if model_name:
+      model_name, model_label = usage_model_identity(runtime_name, model_name)
       key = (runtime_name, model_name)
       bucket = by_model.setdefault(key, {
         "runtimeName": runtime_name, "modelName": model_name, "jobCount": 0,
         "promptTokens": 0, "cachedPromptTokens": 0, "outputTokens": 0
       })
+      if model_label:
+        bucket["modelLabel"] = model_label
       bucket["jobCount"] += 1
       bucket["promptTokens"] += prompt
       bucket["cachedPromptTokens"] += cached
@@ -952,6 +955,28 @@ def job_call_identity(job: Dict[str, Any]) -> Dict[str, str]:
       or normalize_text(payload.get("model")) or normalize_text(job.get("profileName")),
     "jobKind": normalize_text(job_spec.get("kind")).lower() or "unknown"
   }
+
+
+def usage_model_identity(runtime_name: str, recorded_model: str) -> tuple[str, str]:
+  """Canonical model id and optional display label for usage grouping.
+
+  Request aliases (glimmer, glimmer-swac, glimmer-mriczo) all resolve to the
+  single model served by that runtime. When the runtime declares a modelLabel,
+  group its usage under the configured exact model id and expose the label,
+  instead of fragmenting the status list across request aliases.
+  """
+  entry = ((getattr(state, "RUNTIME_REGISTRY", None) or {}).get(
+    normalize_text(runtime_name).lower()
+  ) or {})
+  label = normalize_text(entry.get("modelLabel"))
+  if not label:
+    return recorded_model, ""
+  canonical = (
+    normalize_text(entry.get("openaiModelId"))
+    or normalize_text(entry.get("model"))
+    or recorded_model
+  )
+  return canonical, label
 
 
 def strata_disabled_models() -> List[str]:
@@ -11664,6 +11689,9 @@ def list_runtime_statuses(runtime_registry: Dict[str, Dict[str, Any]]) -> List[D
   for runtime_name in sorted(runtime_registry.keys()):
     entry = runtime_registry[runtime_name]
     status = parse_runtime_status(entry)
+    model_label = normalize_text(entry.get("modelLabel"))
+    if model_label:
+      status["modelLabel"] = model_label
     normalized_runtime_name = normalize_text(runtime_name).lower()
     launch_config = status.get("launchConfig") if isinstance(status.get("launchConfig"), dict) else {}
     if not launch_config and normalized_runtime_name in {"llama.cpp", "glimmer"}:
@@ -15398,6 +15426,7 @@ def load_runtime_registry() -> Dict[str, Dict[str, Any]]:
         "runtimeReadyTimeoutSec": runtime_ready_timeout_sec,
         "runtimeUrl": runtime_url,
         "openaiModelId": normalize_text(item.get("openaiModelId")),
+        "modelLabel": normalize_text(item.get("modelLabel")),
         "llmCapabilities": sorted(llm_capabilities) if llm_capabilities is not None else None,
         "kubernetesApiUrl": normalize_text(item.get("kubernetesApiUrl")),
         "kubernetesTokenFile": normalize_text(item.get("kubernetesTokenFile")),
