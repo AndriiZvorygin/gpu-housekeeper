@@ -2262,6 +2262,26 @@ class HousekeeperOllamaTests(unittest.TestCase):
     self.assertEqual(plan["decision"], "fits")
     self.assertTrue(plan["targetProfileLoaded"])
 
+  def test_host_pinned_glimmer_job_reuses_loaded_runtime_model(self):
+    server.parse_nvidia_smi = lambda: {
+      "available": True,
+      "devices": [{"deviceId": "gpu0", "vramTotalMb": 24576, "vramUsedMb": 16809, "vramFreeMb": 7316}],
+    }
+    entry = {"runtimeName": "glimmer", "openaiModelId": "muse-glimmer"}
+    job = {
+      "runtimeName": "glimmer",
+      "profileName": "glimmer-mriczo",
+      "jobSpec": {
+        "kind": "glimmer-chat",
+        "resourceRequest": {"vramRequiredMb": 10000},
+        "payload": {"model": "glimmer-mriczo", "messages": []},
+      },
+    }
+    with patch.object(server, "llama_cpp_model_names", return_value=["muse-glimmer"]):
+      plan = server.capacity_plan_for_job(job, {"glimmer": entry})
+    self.assertEqual(plan["decision"], "fits")
+    self.assertTrue(plan["targetProfileLoaded"])
+
   def test_loaded_external_strata_target_is_admitted_after_housekeeper_restart(self):
     server.parse_nvidia_smi = lambda: {
       "available": True,

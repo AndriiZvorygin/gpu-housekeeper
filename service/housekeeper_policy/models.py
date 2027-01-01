@@ -47,7 +47,9 @@ def normalize_model_aliases(value: Any) -> Dict[str, str]:
 def resolve_glimmer_model(requested_model: str, runtime_entry: Dict[str, Any]) -> str:
   """Resolve the logical Glimmer route to its exact llama.cpp model ID."""
   requested = normalize_text(requested_model)
-  if requested != "glimmer" or not isinstance(runtime_entry, dict):
+  if not isinstance(runtime_entry, dict):
+    return requested
+  if requested.lower() != "glimmer" and not host_pinned_glimmer_alias(requested):
     return requested
   return normalize_text(runtime_entry.get("openaiModelId")) or requested
 
