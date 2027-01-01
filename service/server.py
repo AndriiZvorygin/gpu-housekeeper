@@ -8,6 +8,7 @@ import copy
 from collections import OrderedDict, deque
 from hashlib import sha256
 import hmac
+import html
 import http.client
 import ipaddress
 import json
@@ -10474,13 +10475,23 @@ def merge_strata_stream_delta(message: Dict[str, Any], delta: Dict[str, Any]) ->
 
 
 DSML_TAG_RE = re.compile(
-  r"<\s*(/)?\s*[|\uff5c]\s*DSML\s*[|\uff5c]\s*([A-Za-z_][A-Za-z0-9_.-]*)([^>]*)>",
+  r"<\s*(/)?\s*(?:(?:[|\uff5c]\s*DSML\s*[|\uff5c]\s*)|(?:atem:))\s*"
+  r"([A-Za-z_][A-Za-z0-9_.-]*)([^>]*)>",
   re.IGNORECASE
 )
 DSML_ATTR_RE = re.compile(
   r"([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')"
 )
 DSML_BLOCK_TAGS = {"calls", "function_calls", "tool_calls"}
+
+
+def _tool_markup_is_atem(text: str, tag: Any) -> bool:
+  raw = text[tag.start():tag.end()].lstrip()
+  return raw.lstrip("<").lstrip("/").lstrip().lower().startswith("atem:")
+
+
+def _has_tool_markup(text: Any) -> bool:
+  return isinstance(text, str) and ("DSML" in text or "<atem:" in text.lower())
 
 
 def dsml_tool_schemas_from_tools(tools: Any) -> Dict[str, Dict[str, Any]]:
@@ -10498,11 +10509,11 @@ def dsml_tool_schemas_from_tools(tools: Any) -> Dict[str, Dict[str, Any]]:
   return schemas
 
 
-def _dsml_parse_attrs(raw: str) -> Dict[str, str]:
+def _dsml_parse_attrs(raw: str, unescape: bool = False) -> Dict[str, str]:
   attrs: Dict[str, str] = {}
   for match in DSML_ATTR_RE.finditer(raw or ""):
     value = match.group(2) if match.group(2) is not None else match.group(3)
-    attrs[match.group(1).lower()] = value
+    attrs[match.group(1).lower()] = html.unescape(value) if unescape else value
   return attrs
 
 
@@ -10570,6 +10581,7 @@ def _dsml_parse_block(
     return None
   if tags[-1].group(1) != "/" or tags[-1].group(2).lower() not in DSML_BLOCK_TAGS:
     return None
+  block_is_atem = _tool_markup_is_atem(block_text, tags[0])
   invokes = []
   cursor = 1
   end = len(tags) - 1
@@ -10577,7 +10589,7 @@ def _dsml_parse_block(
     tag = tags[cursor]
     tag_name = tag.group(2).lower()
     if tag.group(1) is None and tag_name == "invoke":
-      attrs = _dsml_parse_attrs(tag.group(3))
+      attrs = _dsml_parse_attrs(tag.group(3), unescape=block_is_atem)
       tool_name = normalize_text(attrs.get("name"))
       if not tool_name:
         return None
@@ -10593,7 +10605,7 @@ def _dsml_parse_block(
       while param_cursor < close_index:
         param_tag = tags[param_cursor]
         if param_tag.group(1) is None and param_tag.group(2).lower() == "parameter":
-          param_attrs = _dsml_parse_attrs(param_tag.group(3))
+          param_attrs = _dsml_parse_attrs(param_tag.group(3), unescape=block_is_atem)
           parameter_name = normalize_text(param_attrs.get("name"))
           if not parameter_name:
             return None
@@ -10605,6 +10617,8 @@ def _dsml_parse_block(
           if param_close >= close_index:
             return None
           raw_value = block_text[param_tag.end():tags[param_close].start()]
+          if block_is_atem:
+            raw_value = html.unescape(raw_value)
           schema = _dsml_property_schema(tool_schemas, tool_name, parameter_name)
           arguments[parameter_name] = _dsml_coerce_parameter(raw_value, param_attrs, schema)
           param_cursor = param_close + 1
@@ -10640,7 +10654,7 @@ def _dsml_extract_from_text(
   tool_schemas: Dict[str, Dict[str, Any]]
 ) -> tuple:
   """Return text with valid DSML tool blocks removed plus the parsed calls."""
-  if not isinstance(text, str) or "DSML" not in text:
+  if not _has_tool_markup(text):
     return text, []
   tags = list(DSML_TAG_RE.finditer(text))
   if not tags:
@@ -10689,7 +10703,7 @@ def normalize_dsml_message(message: Any, tool_schemas: Dict[str, Dict[str, Any]]
   if not isinstance(message, dict) or not tool_schemas:
     return False
   content = message.get("content")
-  if not isinstance(content, str) or "DSML" not in content:
+  if not _has_tool_markup(content):
     return False
   allowed_tools = set(tool_schemas)
   cleaned, calls = _dsml_extract_from_text(content, allowed_tools, tool_schemas)
@@ -10731,7 +10745,10 @@ def _dsml_marker_prefix(text: str) -> bool:
   compact = "".join(text.split()).replace("\uff5c", "|")
   if compact.startswith("</"):
     return False
-  markers = ("<|DSML|calls>", "<|DSML|function_calls>", "<|DSML|tool_calls>")
+  markers = (
+    "<|DSML|calls>", "<|DSML|function_calls>", "<|DSML|tool_calls>",
+    "<atem:calls>", "<atem:function_calls>", "<atem:tool_calls>",
+  )
   return any(marker.startswith(compact) for marker in markers)
 
 

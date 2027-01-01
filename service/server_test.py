@@ -14290,6 +14290,101 @@ class HousekeeperDsmlNormalizationTests(unittest.TestCase):
       for chunk in chunks for item in chunk.get("choices", [])
     ))
 
+  @staticmethod
+  def atem_block(command="echo hi\n echo bye"):
+    return (
+      '<atem:function_calls>\n'
+      '<atem:invoke name="bash">\n'
+      '<atem:parameter name="command">' + command + '</atem:parameter>\n'
+      '<atem:parameter name="description">Check blood help &amp; cache</atem:parameter>\n'
+      '<atem:parameter name="timeout_ms">180000</atem:parameter>\n'
+      '<atem:parameter name="wait">true</atem:parameter>\n'
+      '</atem:invoke>\n'
+      '</atem:function_calls>'
+    )
+
+  def test_normalizes_atem_plaintext_tool_block_from_glimmer_content(self):
+    schemas = server.dsml_tool_schemas_from_tools(self.tools())
+    message = {"role": "assistant", "content": self.atem_block()}
+    self.assertTrue(server.normalize_dsml_message(message, schemas))
+    self.assertEqual(message["content"], "")
+    self.assertEqual(len(message["tool_calls"]), 1)
+    call = message["tool_calls"][0]
+    self.assertEqual(call["function"]["name"], "bash")
+    self.assertEqual(json.loads(call["function"]["arguments"]), {
+      "command": "echo hi\n echo bye",
+      "description": "Check blood help & cache",
+      "timeout_ms": 180000,
+      "wait": True,
+    })
+    self.assertNotIn("atem:", json.dumps(message["tool_calls"]))
+
+  def test_atem_final_response_sets_tool_calls_finish_reason(self):
+    job = {"jobSpec": {"kind": "llm-chat", "payload": {"tools": self.tools()}}}
+    result = {
+      "id": "chatcmpl-atem",
+      "choices": [{
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": self.atem_block(),
+          "reasoning_content": "Try env var guess",
+        },
+        "finish_reason": "stop",
+      }],
+    }
+    normalized = server.normalize_chat_result_dsml(result, job)
+    self.assertIs(normalized, result)
+    message = result["choices"][0]["message"]
+    self.assertEqual(message["content"], "")
+    self.assertEqual(message["reasoning_content"], "Try env var guess")
+    self.assertEqual(message["tool_calls"][0]["function"]["name"], "bash")
+    self.assertEqual(result["choices"][0]["finish_reason"], "tool_calls")
+
+  def test_atem_unknown_tool_is_left_as_text(self):
+    schemas = server.dsml_tool_schemas_from_tools(self.tools())
+    unknown = self.atem_block().replace('name="bash"', 'name="not_offered"')
+    message = {"role": "assistant", "content": unknown}
+    self.assertFalse(server.normalize_dsml_message(message, schemas))
+    self.assertEqual(message["content"], unknown)
+    self.assertNotIn("tool_calls", message)
+
+  def test_streaming_normalizer_handles_split_atem_tool_call(self):
+    schemas = server.dsml_tool_schemas_from_tools(self.tools())
+    def event(delta, finish=None):
+      return "data: " + json.dumps({
+        "id": "chatcmpl-atem-stream",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "muse-glimmer",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+      }, ensure_ascii=False) + "\n\n"
+    block = self.atem_block()
+    cut = block.index("atem:invoke")
+    lines = [
+      event({"reasoning_content": "Try env var guess"}),
+      event({"content": "Try run\n\n<"}),
+      event({"content": block[1:cut]}),
+      event({"content": block[cut:]}),
+      event({}, "stop"),
+      "data: [DONE]\n\n",
+    ]
+    chunks = []
+    result = server.openai_stream_response(
+      io.BytesIO("".join(lines).encode()), chunks.append, "Strata", tool_schemas=schemas
+    )
+    message = result["choices"][0]["message"]
+    self.assertEqual(message["content"], "Try run\n\n")
+    self.assertEqual(message["tool_calls"][0]["function"]["name"], "bash")
+    self.assertEqual(result["choices"][0]["finish_reason"], "tool_calls")
+    self.assertNotIn("atem:", json.dumps(chunks))
+    streamed_content = "".join(
+      item.get("delta", {}).get("content", "")
+      for chunk in chunks
+      for item in chunk.get("choices", [])
+    )
+    self.assertEqual(streamed_content, message["content"])
+
   def test_llama_cpp_request_normalizes_nonstream_and_stream_responses(self):
     block = self.bash_block()
     class Provider(server.BaseHTTPRequestHandler):
