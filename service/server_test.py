@@ -13173,6 +13173,49 @@ class DischargeSafetyTests(unittest.TestCase):
     self.assertIn('if "," in raw_peers:', begin)
     self.assertIn("GPU_HOUSEKEEPER_PEERS must use ';' as separator", begin)
 
+  def test_capacity_plan_preempts_preemptible_keep_warm_runtime_during_cooldown(self):
+    original_smi = server.parse_nvidia_smi
+    original_view = server.managed_gpu_processes
+    original_activity = server.observe_runtime_activity
+    try:
+      server.parse_nvidia_smi = lambda: {
+        "available": True,
+        "devices": [{"deviceId": "gpu0", "vramTotalMb": 24576,
+                     "vramUsedMb": 16900, "vramFreeMb": 7300}],
+      }
+      server.managed_gpu_processes = lambda registry: {
+        "available": True,
+        "runtimes": {"glimmer": {"usedMemoryMb": 16800}},
+      }
+      server.observe_runtime_activity = lambda name, entry: {
+        "state": "cooldown",
+        "reason": "idle grace has not elapsed",
+      }
+      plan = server.capacity_plan_for_job({
+        "runtimeName": "comfyui",
+        "profileName": "qwen_image_edit_2511",
+        "dischargeAllowed": True,
+        "jobSpec": {
+          "kind": "comfyui-draw",
+          "prompt": {"1": {"class_type": "SaveImage", "inputs": {}}},
+          "resourceRequest": {"vramRequiredMb": 12000},
+        },
+      }, {
+        "comfyui": {"runtimeName": "comfyui", "containerName": "comfyui"},
+        "glimmer": {
+          "runtimeName": "glimmer", "containerName": "glimmer",
+          "dischargeKind": "llama.cpp",
+          "keepWarm": True,
+          "allowCapacityPreemption": True,
+        },
+      })
+    finally:
+      server.parse_nvidia_smi = original_smi
+      server.managed_gpu_processes = original_view
+      server.observe_runtime_activity = original_activity
+    self.assertEqual(plan["decision"], "reclaim-available")
+    self.assertIn("glimmer", [c["runtimeName"] for c in plan["candidates"]])
+
 
 class CommandCodeOverflowTests(unittest.TestCase):
   def setUp(self):

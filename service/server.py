@@ -9911,7 +9911,8 @@ def capacity_plan_for_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[
     if runtime_name == target_runtime:
       continue
     entry = runtime_registry[runtime_name]
-    if entry.get("keepWarm") is True:
+    preemptible = bool(entry.get("allowCapacityPreemption"))
+    if entry.get("keepWarm") is True and not preemptible:
       # keepWarm runtimes stay resident unless a human discharges them; the
       # idle reaper honors this, and capacity admission must too.
       common["candidateDiagnostics"].append({
@@ -9931,7 +9932,8 @@ def capacity_plan_for_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[
       })
       continue
     activity = observe_runtime_activity(runtime_name, entry)
-    if activity.get("state") != "idle":
+    activity_state = activity.get("state")
+    if activity_state != "idle" and not (preemptible and activity_state == "cooldown"):
       if activity.get("state") in {"active", "cooldown"}:
         waiting_for_activity = True
       common["candidateDiagnostics"].append({
@@ -9947,7 +9949,7 @@ def capacity_plan_for_job(job: Dict[str, Any], runtime_registry: Dict[str, Dict[
       discharge_kind == "comfyui"
       and normalize_text(entry.get("runtimeMode")).lower() == "native-comfyui"
     )
-    if (discharge_kind in {"strata", "llama.cpp", "qwen4_fast"} or native_comfyui) and activity.get("state") == "idle" and used_memory <= 0:
+    if (discharge_kind in {"strata", "llama.cpp", "qwen4_fast"} or native_comfyui) and activity_state in {"idle", "cooldown"} and used_memory <= 0:
       # Host-managed model servers may not map to a Docker container PID.
       # Credit only the current deficit here; ensure_capacity_for_job checks
       # actual free VRAM after the provider's stop/unload action.
@@ -10054,7 +10056,7 @@ def discharge_runtime(runtime_name: str, runtime_entry: Dict[str, Any]) -> Dict[
     }
   if kind == "llama.cpp":
     activity = observe_runtime_activity(runtime_name, runtime_entry)
-    if activity.get("state") != "idle":
+    if activity.get("state") != "idle" and not (runtime_entry.get("allowCapacityPreemption") and activity.get("state") == "cooldown"):
       return {
         "success": False,
         "runtimeName": runtime_name,
@@ -10095,7 +10097,7 @@ def discharge_runtime(runtime_name: str, runtime_entry: Dict[str, Any]) -> Dict[
     }
   if kind == "qwen4_fast":
     activity = observe_runtime_activity(runtime_name, runtime_entry)
-    if activity.get("state") != "idle":
+    if activity.get("state") != "idle" and not (runtime_entry.get("allowCapacityPreemption") and activity.get("state") == "cooldown"):
       return {
         "success": False,
         "runtimeName": runtime_name,
@@ -12970,6 +12972,24 @@ def ensure_runtime_ready(runtime_registry: Dict[str, Dict[str, Any]], runtime_na
       )
       raise RuntimeError(status.get("message") or f"{label} did not become available after start")
 
+  if runtime_name == "comfyui" and runtime_mode != "native-comfyui" and needs_start:
+    # Default container ComfyUI reports "running" as soon as Docker starts the
+    # container, while its HTTP API needs another ~15-30s to boot. Probe the
+    # API before submitting; otherwise the first job after an idle discharge
+    # fails with connection refused.
+    timeout_sec = max(1, int(entry.get("runtimeReadyTimeoutSec") or 90))
+    deadline = time.monotonic() + timeout_sec
+    while True:
+      try:
+        request_comfyui_json("/system_stats", None, timeout_sec=2)
+        break
+      except Exception as err:
+        if time.monotonic() >= deadline:
+          raise RuntimeError(
+            f"ComfyUI did not become ready after start: {normalize_text(err) or 'timeout'}"
+          ) from err
+        time.sleep(0.5)
+
   if runtime_mode == "native-comfyui" and status.get("gpuObserved") is not True:
     raise RuntimeError(status.get("message") or "native ComfyUI has no verified Apple Metal/MPS device")
 
@@ -15448,6 +15468,7 @@ def load_runtime_registry() -> Dict[str, Dict[str, Any]]:
         "dischargeKind": discharge_kind,
         "concurrencySafe": parse_bool_value(item.get("concurrencySafe", False), False),
         "keepWarm": parse_bool_value(item.get("keepWarm", False), False),
+        "allowCapacityPreemption": parse_bool_value(item.get("allowCapacityPreemption", False), False),
         "modelStorePath": normalize_text(item.get("modelStorePath")) or DEFAULT_OLLAMA_MODEL_STORE_PATH
       }
       if runtime_name == "strata":
