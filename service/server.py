@@ -6387,6 +6387,16 @@ def make_snapshot(host_id: str) -> Dict[str, Any]:
   configured_queue_cap = soft_queue_cap()
   throughput_prior = route_throughput_prior()
   profiles = project_strata_profile_residency(profile_list(), runtime_statuses, loading_observations)
+  snapshot_devices = telemetry.get("devices") if isinstance(telemetry.get("devices"), list) else []
+  usage = token_usage_window()
+  gpu_device_count = sum(1 for item in snapshot_devices if isinstance(item, dict))
+  available_gpu_seconds = gpu_device_count * float(usage.get("windowHours") or 0) * 3600.0
+  usage["gpuDeviceCount"] = gpu_device_count
+  usage["availableGpuSeconds"] = round(available_gpu_seconds, 3)
+  usage["utilizationPercent"] = (
+    round(float(usage.get("gpuSeconds") or 0) / available_gpu_seconds * 100.0, 2)
+    if available_gpu_seconds > 0 else None
+  )
   return {
     "hostId": host_id,
     "routePriority": route_priority(),
@@ -6424,7 +6434,7 @@ def make_snapshot(host_id: str) -> Dict[str, Any]:
     "softQueueCap": configured_queue_cap,
     "queueOverSoftCap": local_counts["queuedCount"] > configured_queue_cap,
     "queueMetrics": queue_metrics(queue_samples),
-    "devices": telemetry["devices"],
+    "devices": snapshot_devices,
     "profiles": profiles,
     "modelLoadEstimates": route_estimates["loadingEstimates"],
     "modelCallEstimates": route_estimates["callEstimates"],
@@ -6447,7 +6457,7 @@ def make_snapshot(host_id: str) -> Dict[str, Any]:
       "qwen4HostAliases": qwen4_host_alias_report()
     },
     "routingMetrics": routing_metrics(),
-    "tokenUsage24h": token_usage_window()
+    "tokenUsage24h": usage
   }
 
 
