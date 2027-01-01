@@ -5251,6 +5251,87 @@ class HousekeeperComfyuiTests(unittest.TestCase):
     self.assertEqual(poll_count["value"], 2)
 
 
+class HousekeeperComfyuiWorkloadTests(unittest.TestCase):
+  def test_comfyui_workload_estimates_image_tokens_and_megapixels(self):
+    graph = {
+      "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "krea2_turbo_fp8_scaled.safetensors"}},
+      "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3vl_4b_fp8_scaled.safetensors"}},
+      "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "a red apple on a wooden table"}},
+      "7": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 1}},
+      "8": {"class_type": "KSampler", "inputs": {"steps": 4, "seed": 0}},
+    }
+    result = {
+      "promptId": "prompt-1",
+      "kind": "comfyui-draw",
+      "history": {
+        "prompt": [0, "prompt-1", graph, {}, ["10"]],
+        "outputs": {
+          "10": {"images": [{
+            "filename": "housekeeper_00003_.png", "subfolder": "", "type": "output",
+            "metadata": {"kind": "image", "width": 512, "height": 512},
+          }]}
+        },
+      },
+    }
+    metrics = server.comfyui_workload_metrics(result)
+    self.assertEqual(metrics["output images"], 1)
+    self.assertAlmostEqual(metrics["output megapixels"], 0.262144)
+    self.assertEqual(metrics["sampler steps"], 4)
+    self.assertEqual(metrics["diffusion token steps"], 4096)
+    self.assertGreater(metrics["text encoder tokens"], 0)
+
+  def test_comfyui_workload_estimates_video_frames_and_output_counts(self):
+    graph = {
+      "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "ltx-2.5-22b-test.safetensors"}},
+      "7": {"class_type": "EmptyLTXVLatentVideo", "inputs": {
+        "width": 768, "height": 512, "length": 97, "batch_size": 1
+      }},
+      "8": {"class_type": "KSampler", "inputs": {"steps": 8}},
+    }
+    result = {"history": {
+      "prompt": [0, "p", graph, {}, ["10"]],
+      "outputs": {"10": {"images": [{"filename": "clip.mp4", "metadata": {"width": 768, "height": 512}}]}},
+    }}
+    metrics = server.comfyui_workload_metrics(result)
+    self.assertEqual(metrics["output videos"], 1)
+    self.assertEqual(metrics["sampler steps"], 8)
+    # LTX estimate: 24 x 16 spatial patches x ceil(97/8) frames x 8 steps.
+    self.assertEqual(metrics["diffusion token steps"], 24 * 16 * 13 * 8)
+
+  def test_comfyui_workload_observation_is_stored_and_aggregated(self):
+    now = datetime.now(timezone.utc)
+    with tempfile.TemporaryDirectory() as observation_dir, patch.dict(os.environ, {
+      "GPU_HOUSEKEEPER_PYA_DIR": observation_dir
+    }):
+      server.record_runtime_call(
+        host_id="mriczo", runtime_name="comfyui", model_name="comfyui-draw",
+        job_kind="comfyui-draw", execution_seconds=21.5, outcome="success",
+        workload_metrics={
+          "output images": 1, "output megapixels": 0.262144,
+          "sampler steps": 4, "diffusion token steps": 4096,
+          "text encoder tokens": 3,
+        },
+        observed_at=now.isoformat().replace("+00:00", "Z"),
+      )
+      window = server.token_usage_window()
+    self.assertEqual(window["jobCount"], 1)
+    self.assertEqual(window["totalTokens"], 0)
+    self.assertEqual(window["gpuSeconds"], 21.5)
+    self.assertEqual(window["outputImages"], 1)
+    self.assertEqual(window["outputMegapixels"], 0.262144)
+    self.assertEqual(window["diffusionTokenSteps"], 4096)
+    self.assertEqual(window["workloadTokens"], 4099)
+    row = window["byRuntime"][0]
+    self.assertEqual(row["runtimeName"], "comfyui")
+    self.assertEqual(row["jobCount"], 1)
+    self.assertEqual(row["gpuSeconds"], 21.5)
+    self.assertEqual(row["outputImages"], 1)
+    self.assertEqual(row["diffusionTokenSteps"], 4096)
+    model = window["byModel"][0]
+    self.assertEqual(model["modelName"], "comfyui-draw")
+    self.assertEqual(model["workloadTokens"], 4099)
+
+
 class HousekeeperKatagoTests(unittest.TestCase):
   def setUp(self):
     self.orig_parse_runtime_status = server.parse_runtime_status

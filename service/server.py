@@ -63,7 +63,8 @@ from housekeeper_policy.metrics import (
   MAX_DECODE_TOKENS_PER_SECOND,
   valid_decode_sample,
   ollama_generation_metrics,
-  chat_generation_metrics
+  chat_generation_metrics,
+  comfyui_workload_metrics
 )
 from housekeeper_policy.routing import (
   MIN_ROUTE_THROUGHPUT_SAMPLES,
@@ -836,6 +837,39 @@ def _nonnegative_token_count(value: Any) -> int:
     return 0
 
 
+_COMFYUI_WORKLOAD_FIELDS = (
+  ("outputImages", "output images", "int"),
+  ("outputVideos", "output videos", "int"),
+  ("outputAudio", "output audio", "int"),
+  ("outputMegapixels", "output megapixels", "float"),
+  ("samplerSteps", "sampler steps", "int"),
+  ("diffusionTokenSteps", "diffusion token steps", "int"),
+  ("textEncoderTokens", "text encoder tokens", "int"),
+)
+
+
+def _nonnegative_metric(value: Any) -> float:
+  try:
+    parsed = float(value)
+  except (TypeError, ValueError, OverflowError):
+    return 0.0
+  return parsed if math.isfinite(parsed) and parsed > 0 else 0.0
+
+
+def _accumulate_usage_workload(bucket: Dict[str, Any], record: Dict[str, Any]) -> None:
+  seconds = _nonnegative_metric(record.get("execution seconds"))
+  if seconds > 0:
+    bucket["gpuSeconds"] = round(float(bucket.get("gpuSeconds") or 0.0) + seconds, 3)
+  for output_key, observation_key, kind in _COMFYUI_WORKLOAD_FIELDS:
+    value = _nonnegative_metric(record.get(observation_key))
+    if value <= 0:
+      continue
+    if kind == "int":
+      bucket[output_key] = int(bucket.get(output_key) or 0) + int(value)
+    else:
+      bucket[output_key] = round(float(bucket.get(output_key) or 0.0) + value, 6)
+
+
 def token_usage_window(
   observations: Optional[List[Dict[str, Any]]] = None, window_hours: float = 24
 ) -> Dict[str, Any]:
@@ -865,6 +899,10 @@ def token_usage_window(
   prompt_tokens = 0
   cached_prompt_tokens = 0
   output_tokens = 0
+  gpu_seconds = 0.0
+  workload_totals = {
+    output_key: 0.0 for output_key, _observation_key, _kind in _COMFYUI_WORKLOAD_FIELDS
+  }
   by_runtime: Dict[str, Dict[str, int]] = {}
   by_model: Dict[tuple, Dict[str, int]] = {}
   for record in records:
@@ -882,6 +920,9 @@ def token_usage_window(
     prompt_tokens += prompt
     cached_prompt_tokens += cached
     output_tokens += output
+    gpu_seconds += _nonnegative_metric(record.get("execution seconds"))
+    for output_key, observation_key, _kind in _COMFYUI_WORKLOAD_FIELDS:
+      workload_totals[output_key] += _nonnegative_metric(record.get(observation_key))
     runtime_name = normalize_text(record.get("runtime name")).lower()
     if runtime_name:
       bucket = by_runtime.setdefault(runtime_name, {
@@ -892,6 +933,7 @@ def token_usage_window(
       bucket["promptTokens"] += prompt
       bucket["cachedPromptTokens"] += cached
       bucket["outputTokens"] += output
+      _accumulate_usage_workload(bucket, record)
     model_name = normalize_text(record.get("model name"))
     if model_name:
       model_name, model_label = usage_model_identity(runtime_name, model_name)
@@ -906,8 +948,13 @@ def token_usage_window(
       bucket["promptTokens"] += prompt
       bucket["cachedPromptTokens"] += cached
       bucket["outputTokens"] += output
+      _accumulate_usage_workload(bucket, record)
   def with_total(bucket: Dict[str, Any]) -> Dict[str, Any]:
     bucket["totalTokens"] = bucket["promptTokens"] + bucket["outputTokens"]
+    if "diffusionTokenSteps" in bucket or "textEncoderTokens" in bucket:
+      bucket["workloadTokens"] = int(bucket.get("diffusionTokenSteps") or 0) + int(
+        bucket.get("textEncoderTokens") or 0
+      )
     return bucket
   return {
     "windowHours": hours,
@@ -920,6 +967,15 @@ def token_usage_window(
     "cachedPromptShare": cached_prompt_tokens / prompt_tokens if prompt_tokens else None,
     "outputTokens": output_tokens,
     "totalTokens": prompt_tokens + output_tokens,
+    "gpuSeconds": round(gpu_seconds, 3),
+    "outputImages": int(workload_totals["outputImages"]),
+    "outputVideos": int(workload_totals["outputVideos"]),
+    "outputAudio": int(workload_totals["outputAudio"]),
+    "outputMegapixels": round(workload_totals["outputMegapixels"], 6),
+    "samplerSteps": int(workload_totals["samplerSteps"]),
+    "diffusionTokenSteps": int(workload_totals["diffusionTokenSteps"]),
+    "textEncoderTokens": int(workload_totals["textEncoderTokens"]),
+    "workloadTokens": int(workload_totals["diffusionTokenSteps"] + workload_totals["textEncoderTokens"]),
     "byRuntime": sorted(
       (with_total(bucket) for bucket in by_runtime.values()),
       key=lambda item: (-item["totalTokens"], item["runtimeName"])
@@ -1341,7 +1397,8 @@ def record_runtime_call(
   *, host_id: str, runtime_name: str, model_name: str, job_kind: str,
   execution_seconds: Any, outcome: str, observed_at: str = "",
   output_tokens: Any = None, generation_seconds: Any = None,
-  prompt_tokens: Any = None, cached_prompt_tokens: Any = None, prompt_seconds: Any = None
+  prompt_tokens: Any = None, cached_prompt_tokens: Any = None, prompt_seconds: Any = None,
+  workload_metrics: Optional[Dict[str, Any]] = None
 ) -> Optional[Dict[str, Any]]:
   try:
     seconds = float(execution_seconds)
@@ -1395,6 +1452,16 @@ def record_runtime_call(
     if valid_decode_sample(prompt_count, prompt_time):
       record["prompt seconds"] = prompt_time
       record["prompt tokens per second"] = prompt_count / prompt_time
+  if isinstance(workload_metrics, dict):
+    for key in (
+      "output images", "output videos", "output audio", "output megapixels",
+      "sampler steps", "diffusion token steps", "text encoder tokens"
+    ):
+      raw = workload_metrics.get(key)
+      if isinstance(raw, bool):
+        continue
+      if isinstance(raw, (int, float)) and math.isfinite(float(raw)) and float(raw) > 0:
+        record[key] = round(float(raw), 6) if key == "output megapixels" else int(raw)
   write_pya_observation("call", MODEL_CALL_OBSERVATION_ROOT, record, METRIC_OBSERVATION_RETENTION)
   return record
 
@@ -16539,7 +16606,11 @@ def execute_registered_job(remote_job_id: str, runtime_registry: Dict[str, Dict[
             generation_seconds=generation.get("generation_seconds") or usage.get("generation_seconds"),
             prompt_tokens=generation.get("prompt_tokens") or usage.get("prompt_tokens"),
             cached_prompt_tokens=usage.get("cached_prompt_tokens"),
-            prompt_seconds=generation.get("prompt_seconds") or usage.get("prompt_seconds")
+            prompt_seconds=generation.get("prompt_seconds") or usage.get("prompt_seconds"),
+            workload_metrics=(
+              comfyui_workload_metrics(call_result)
+              if call_identity["runtimeName"] == "comfyui" else None
+            )
           )
           record_housekeeper_latency(
             "runtime",
